@@ -174,18 +174,16 @@ def to_json(m):
     return j
 
 
-def _is_number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
 def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
 def _in_range(v, lo, hi, hi_open=False):
-    """Whether a JSON number is finite and within [lo, hi] (or [lo, hi)).
-    An int is compared as an int, so an arbitrarily long one cannot
-    overflow the way a conversion to float would."""
+    """Whether a JSON number, never a bool, is finite and within [lo, hi]
+    (or [lo, hi)). An int is compared as an int, so an arbitrarily long one
+    cannot overflow the way a conversion to float would."""
+    if isinstance(v, bool):
+        return False
     if isinstance(v, int):
         return lo <= v < hi if hi_open else lo <= v <= hi
     if not isinstance(v, float) or not math.isfinite(v):

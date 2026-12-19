@@ -78,6 +78,8 @@ class JsonTests(unittest.TestCase):
         self.assertFalse(m.whole)
         self.assertEqual(m.rtt_ms, 0.0)
         self.assertEqual(cluster.from_json({"stage_port": -3}).stage_port, 0)
+        m = cluster.from_json({"ram_gb": True, "tok_s": True, "since": True})
+        self.assertEqual((m.ram_gb, m.tok_s, m.since), (0.0, 0.0, 0.0))
 
     def test_huge_integers_do_not_overflow(self):
         huge = b"1" + b"0" * 400
