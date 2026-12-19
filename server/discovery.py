@@ -396,6 +396,10 @@ class Advertiser:
         deallocated. Idempotent."""
         self._closed.set()
         self._thread.join(3.0)
+        if self._thread.is_alive():
+            # It will notice the close within a second and deallocate the
+            # ref itself; touching the ref from here could race it.
+            return
         with self._lock:
             ref, self._ref = self._ref, None
         if ref:
@@ -588,11 +592,12 @@ class Browser:
         callback = lib.ResolveReply(reply)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None or self._closed:
-                self._end_resolve(key)
-                return
-            name = entry.name.encode()
-            domain = entry.domain.encode()
+            gone = entry is None or self._closed
+            name = entry.name.encode() if not gone else b""
+            domain = entry.domain.encode() if not gone else b""
+        if gone:
+            self._end_resolve(key)
+            return
         ref = ctypes.c_void_p()
         err = lib.DNSServiceResolve(
             ctypes.byref(ref),
@@ -744,6 +749,9 @@ class Browser:
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
+                return
+            if self._closed:
+                entry.reading = False
                 return
             entry.reading = False
             entry.read_at = time.monotonic()
@@ -899,6 +907,10 @@ class Browser:
             if t is me:
                 continue
             t.join(min(left, 0.5))
+        if any(t.is_alive() and t is not me for t in threads):
+            # A live thread still owns its ref; it cleans up when it sees
+            # the close, and touching the ref from here could race it.
+            return
         with self._lock:
             ref, self._browse_ref = self._browse_ref, None
         if ref:
