@@ -4,6 +4,7 @@ module in dialects/."""
 
 import argparse
 import errno
+import importlib.metadata
 import json
 import math
 import os
@@ -27,7 +28,7 @@ from urllib.parse import unquote
 from install import assembly
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import cluster, dialects, json_codec, serve_options, serve_record, unix_socket
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -122,6 +123,15 @@ CHAT_ASSETS = {
 # The chat page's brand mark, in its text colors, which the page shows too.
 # Browsers, and other clients, ask for a site's icon at /favicon.ico.
 FAVICON_SVG = Path(__file__).with_name("favicon.svg").read_bytes()
+
+
+def _version():
+    """The installed Splash version, or "" when it is not installed (a
+    checkout run in place)."""
+    try:
+        return importlib.metadata.version("splash")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
 
 
 def _content_length(value):
@@ -551,6 +561,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def _get_health(self):
         self.send_json(200, {"status": "ok"})
+
+    def _get_cluster(self):
+        if self.server.private:
+            self.safe_error(APIError(404, "not found", "not_found"))
+        else:
+            self.send_json(200, cluster.to_json(self.server.cluster_info()))
 
     def _get_ready(self):
         ready = self.app.backend.is_ready()
@@ -1011,6 +1027,7 @@ ROUTES = {
         for path in ("/", "/index.html", "/favicon.ico", *CHAT_ASSETS)
     },
     ("GET", "/health"): Route(FrontendHandler._get_health, public=True),
+    ("GET", "/cluster"): Route(FrontendHandler._get_cluster, public=True),
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
     ("GET", "/metrics"): Route(FrontendHandler._get_metrics),
@@ -1112,6 +1129,7 @@ class FrontendServer(HTTPServer):
         webui=True,
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         allowed_origins=(),
+        private=False,
     ):
         if (
             isinstance(max_request_bytes, bool)
@@ -1125,6 +1143,10 @@ class FrontendServer(HTTPServer):
         )
         self.api_key = api_key
         self.webui = webui
+        # A private server answers no cluster question about itself.
+        self.private = bool(private)
+        # What routes requests to peers, which a clustered server sets.
+        self.router = None
         path = unix_socket.path(address[0])
         if path is not None:
             self.address_family = socket.AF_UNIX
@@ -1176,7 +1198,85 @@ class FrontendServer(HTTPServer):
             "connections": self.connections.stats(),
         }
         status["console"] = console_stats()
+        status["cluster"] = {
+            "private": self.private,
+            "peer": cluster.to_json(self.cluster_info(status)),
+        }
         return status
+
+    def _host_address(self):
+        """The address peers reach this server at: the one it bound when that
+        is not loopback, else loopback."""
+        address = self.server_address
+        if isinstance(address, tuple):
+            host = address[0]
+            if host not in ("127.0.0.1", "localhost", "::1") and not host.startswith(
+                "127."
+            ):
+                return host
+        return "127.0.0.1"
+
+    def cluster_info(self, status=None):
+        """This server's peer record: what /cluster serves and /status's
+        cluster section carries, read from the engine's `status` document
+        (fetched when not given)."""
+        if status is None:
+            status = self.app.status()
+        whole = (
+            not status.get("streamed_experts")
+            and not status.get("streamed_table")
+            and status.get("ready") is True
+        )
+        model = self.app.model
+        memory_plan = status.get("memory_plan")
+        if not isinstance(memory_plan, dict):
+            memory_plan = {}
+        device = memory_plan.get("device") or {}
+        budget = memory_plan.get("budget") or {}
+        actual = status.get("memory_actual") or {}
+
+        def gigabytes(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return 0.0
+            return value / 1024**3 if math.isfinite(value) else 0.0
+
+        ram_gb = round(gigabytes(device.get("physical_memory_bytes")))
+        budget_gb = round(gigabytes(budget.get("hard_budget_bytes")), 1)
+        free_gb = (
+            max(0.0, budget_gb - round(gigabytes(actual.get("allocated_bytes")), 1))
+            if budget_gb > 0
+            else 0.0
+        )
+        chip = device.get("device_name")
+        if not isinstance(chip, str) or chip == "unknown":
+            chip = ""
+        metrics = status.get("metrics") or {}
+        tok_s = metrics.get("decode_tokens_per_second")
+        if (
+            isinstance(tok_s, bool)
+            or not isinstance(tok_s, (int, float))
+            or not math.isfinite(tok_s)
+            or tok_s < 0
+        ):
+            tok_s = 0.0
+        return cluster.PeerInfo(
+            proto=cluster.PROTO,
+            id=self.instance_id,
+            name=socket.gethostname().removesuffix(".local"),
+            chip=chip,
+            ram_gb=ram_gb,
+            budget_gb=budget_gb,
+            free_gb=free_gb,
+            model=model,
+            whole=whole,
+            tok_s=tok_s,
+            version=_version(),
+            port=self.server_port or 0,
+            host=self._host_address(),
+            routes_to="",
+            link="",
+            since=self.started_at,
+        )
 
     @property
     def host(self):

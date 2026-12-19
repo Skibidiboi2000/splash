@@ -1109,6 +1109,7 @@ class Harness:
         thinking_codec=None,
         api_key=None,
         webui=True,
+        private=False,
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         host="127.0.0.1",
         allowed_hosts=(),
@@ -1150,6 +1151,7 @@ class Harness:
             max_request_bytes=max_request_bytes,
             allowed_hosts=allowed_hosts,
             allowed_origins=map(parse_allowed_origin, allowed_origins),
+            private=private,
         )
         # The server reads HTTP_IO_TIMEOUT per connection. A harness given its
         # own holds it until close(); patching only once setup has succeeded
