@@ -28,7 +28,16 @@ from urllib.parse import unquote
 from install import assembly
 from install.models import ModelError
 
-from . import cluster, dialects, json_codec, serve_options, serve_record, unix_socket
+from . import (
+    cluster,
+    dialects,
+    discovery,
+    json_codec,
+    serve_options,
+    serve_record,
+    unix_socket,
+)
+from . import router as routing
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -436,8 +445,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # Inactivity allowed at any point, plus the body at the upload rate.
         return HTTP_IO_TIMEOUT + length / HTTP_UPLOAD_BYTES_PER_SECOND
 
-    def _read_json_body(self, deadline):
-        """The request's body, a JSON object, read by `deadline`."""
+    def _read_body(self, deadline):
+        """The request's raw body bytes, read by `deadline`."""
         if self.headers.get_all("Transfer-Encoding"):
             raise APIError(400, "transfer encoding is not supported")
         encodings = self.headers.get_all("Content-Encoding", [])
@@ -489,9 +498,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
         finally:
             self._unread_body = length - len(payload)
             self.connection.settimeout(HTTP_IO_TIMEOUT)
+        return bytes(payload)
+
+    def _read_json_body(self, deadline):
+        """The request's body, a JSON object, read by `deadline`."""
+        payload = self._read_body(deadline)
         try:
             text = payload.decode(json.detect_encoding(payload), "surrogatepass")
-            payload.clear()
             body = json_codec.loads(text)
         except ValueError:
             # Text that is not JSON, or JSON nested past json_codec.MAX_DEPTH.
@@ -534,10 +547,21 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._dispatch("DELETE")
 
+    def _forwardable(self):
+        """Whether the request is a /v1 one a peer serves: this server routes,
+        and the path is an API's, not this Mac's memory release."""
+        return (
+            self.server.router is not None
+            and self.route.startswith("/v1/")
+            and self.route != "/v1/memory/release"
+        )
+
     def _dispatch(self, method):
         """Serve a request of `method`, which carries no body, by its route."""
         route, captured = find_route(self.route, method)
-        if route is None:
+        if route is not None and self._forwardable():
+            self._forward(self.command, None)
+        elif route is None:
             # A read of a path no route serves is a client probing for an API
             # it might speak (Hermes tries five at each start): it is
             # answered 404 without a console line. A DELETE, or a read of a
@@ -546,6 +570,141 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.safe_error(APIError(404, "not found", "not_found"), log=not probe)
         else:
             route.handler(self, *captured)
+
+    # Headers of the peer's reply that belong to its connection or describe
+    # its body, which the relay's own response replaces.
+    _RELAYED_AWAY = frozenset(
+        {
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "date",
+            "server",
+            "trailer",
+            "upgrade",
+            "te",
+            "proxy-connection",
+        }
+    )
+
+    def _relay_headers(self, status, headers, length=None):
+        """Start the response with the peer's `status` and its headers, but
+        those the relay answers itself; `length` gives a Content-Length."""
+        self.send_response(status)
+        for name, value in headers.items():
+            if name.lower() not in self._RELAYED_AWAY:
+                self.send_header(name, value)
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+        self.response_started = True
+
+    def _forward(self, method, body):
+        """Relay the request to a peer that serves it, writing its answer
+        back: headers, then the body as it arrives, an event stream flushed
+        chunk by chunk with a keepalive while the peer is silent. A client
+        that leaves cancels the peer's request."""
+        if self.command == "HEAD":
+            # A HEAD is read as GET, whose body is sent but never written.
+            method = "GET"
+        started = {"stream": False, "status": 0, "headers": {}, "chunks": []}
+        last = [time.monotonic()]
+        try:
+            self.server.router.forward(
+                method,
+                self.path,
+                dict(self.headers.items()),
+                body,
+                on_headers=lambda status, headers: self._forward_headers(
+                    started, status, headers
+                ),
+                on_chunk=lambda chunk: self._forward_chunk(started, last, chunk),
+                on_done=lambda err: self._forward_done(started, last, err),
+                on_idle=lambda: self._forward_idle(started, last),
+            )
+        except APIError as error:
+            self.safe_error(error, log=error.status >= 500)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # The client is gone: nothing to write, and the router has
+            # cancelled the peer's request.
+            pass
+
+    def _forward_headers(self, started, status, headers):
+        started["status"], started["headers"] = status, headers
+        content_type = next(
+            (v for k, v in headers.items() if k.lower() == "content-type"), ""
+        )
+        if "text/event-stream" in content_type.lower():
+            started["stream"] = True
+            self._relay_headers(status, headers)
+            started["chunks"].clear()
+
+    def _forward_chunk(self, started, last, chunk):
+        if started["stream"]:
+            self.wfile.write(chunk)
+            self.wfile.flush()
+            last[0] = time.monotonic()
+            self._last_sse_write = last[0]
+        else:
+            started["chunks"].append(chunk)
+
+    def _forward_idle(self, started, last):
+        if self.client_disconnected():
+            raise ConnectionResetError
+        if started["stream"] and time.monotonic() - last[0] >= SSE_KEEPALIVE_SECONDS:
+            self.wfile.write(b": splash-keepalive\n\n")
+            self.wfile.flush()
+            last[0] = time.monotonic()
+            self._last_sse_write = last[0]
+
+    def _forward_done(self, started, last, err):
+        if started["stream"]:
+            if err is not None and err != "cancelled":
+                self.wfile.write(self._stream_error(err))
+                self.wfile.flush()
+            return
+        if err is not None:
+            self.safe_error(APIError(502, self._peer_error(err), "server_error"))
+            return
+        payload = b"".join(started["chunks"])
+        self._relay_headers(started["status"], started["headers"], length=len(payload))
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+    def _peer_error(self, err):
+        model = cluster.model_base(self.server.router.model)
+        return (
+            f"The Mac running {model} stopped answering in the middle of the "
+            f"reply ({err})."
+        )
+
+    def _stream_error(self, err):
+        """The error event a stream that ended early sends, in its API's
+        dialect."""
+        error = APIError(502, self._peer_error(err), "server_error")
+        if self.route == "/v1/messages":
+            return (
+                b"event: error\ndata: "
+                + json_codec.encode(self.errors.payload(error))
+                + b"\n\n"
+            )
+        if self.route == "/v1/responses":
+            return (
+                b"event: error\ndata: "
+                + json_codec.encode(
+                    {"type": "error", "code": "server_error", "message": error.message}
+                )
+                + b"\n\n"
+            )
+        return (
+            b"data: "
+            + json_codec.encode(self.errors.payload(error))
+            + b"\n\ndata: [DONE]\n\n"
+        )
 
     def _get_page(self):
         path = self.route
@@ -644,6 +803,24 @@ class FrontendHandler(BaseHTTPRequestHandler):
         route, _ = find_route(self.route, "POST")
         if route is None:
             self.safe_error(APIError(404, "not found", "not_found"))
+            return
+        if self._forwardable():
+            # The peer does its own admission and refuses what it cannot serve.
+            self._body_reservation = None
+            try:
+                with self.app.latencies.measure("upload"):
+                    body = self._read_body(started_at + self.app.request_timeout)
+                self._forward("POST", body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except TimeoutError:
+                self.safe_error(APIError(408, "HTTP I/O timed out", "request_timeout"))
+            except APIError as error:
+                self.safe_error(error, log=error.status >= 500)
+            finally:
+                if self._body_reservation is not None:
+                    self._body_reservation.release()
+                    self._body_reservation = None
             return
         refusal = None if route.prompt_only else self.app.backend.refusal()
         if refusal is not None:
@@ -1206,10 +1383,13 @@ class FrontendServer(HTTPServer):
 
     def _host_address(self):
         """The address peers reach this server at: the one it bound when that
-        is not loopback, else loopback."""
+        is not loopback, else loopback. A wildcard bind is reached at this
+        Mac's address on the local network, or loopback without one."""
         address = self.server_address
         if isinstance(address, tuple):
             host = address[0]
+            if host in ("0.0.0.0", "::"):
+                return discovery.lan_address() or "127.0.0.1"
             if host not in ("127.0.0.1", "localhost", "::1") and not host.startswith(
                 "127."
             ):
@@ -1259,6 +1439,17 @@ class FrontendServer(HTTPServer):
             or tok_s < 0
         ):
             tok_s = 0.0
+        routes_to = ""
+        if self.router is not None:
+            # A server that routes serves no model itself: peers see where
+            # its requests go, and how fast the Mac there decodes.
+            whole = False
+            last = self.router.last()
+            if last is not None:
+                routes_to = last.name or last.host
+                tok_s = last.tok_s
+            else:
+                tok_s = 0.0
         return cluster.PeerInfo(
             proto=cluster.PROTO,
             id=self.instance_id,
@@ -1273,7 +1464,7 @@ class FrontendServer(HTTPServer):
             version=_version(),
             port=self.server_port or 0,
             host=self._host_address(),
-            routes_to="",
+            routes_to=routes_to,
             link="",
             since=self.started_at,
         )
@@ -1378,6 +1569,35 @@ def parse_args(argv=None):
     # The launcher's, not a serve option: where the app follows a start and
     # reads why one failed (serve_record).
     parser.add_argument("--serve-record", type=Path, metavar="PATH")
+    # The cluster options, which the launcher passes on and the app does not
+    # offer (launcher-only, like --model): nothing listens for peers unless
+    # asked to.
+    parser.add_argument(
+        "--private",
+        action="store_true",
+        default=False,
+        help="answer no cluster question and advertise nothing",
+    )
+    parser.add_argument(
+        "--peer",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="another Splash server to reach by address (repeatable)",
+    )
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        default=False,
+        help="run the model here and route nothing to peers",
+    )
+    parser.add_argument(
+        "--cluster-route",
+        action="store_true",
+        default=os.environ.get("SPLASH_CLUSTER_ROUTE") == "1",
+        help="route /v1 requests to a peer even when this Mac runs the model "
+        "whole (default: SPLASH_CLUSTER_ROUTE=1)",
+    )
     serve_options.add_serve_arguments(parser)
     args = parser.parse_args(argv)
     serve_options.check_serve_arguments(parser, args)
@@ -1564,6 +1784,44 @@ def _drain(server, backend, seconds):
     server.serve_forever()
 
 
+def _advertises(host, private):
+    """Whether this server advertises itself over Bonjour: not when it is
+    private, listens on loopback or a UNIX socket, or nowhere peers reach."""
+    if private:
+        return False
+    if host in ("127.0.0.1", "localhost", "::1") or host.startswith("127."):
+        return False
+    return unix_socket.path(host) is None
+
+
+def _start_cluster(args, server):
+    """Start this server's part in the cluster, once it listens and its engine
+    is ready: the peers named on the command line, the router that sends /v1
+    requests to a Mac that serves the model whole when this one does not
+    (unless --local or --private), and the Bonjour advertisement when the
+    address is one peers reach. Returns (advertiser, router), either None."""
+    for p in args.peer:
+        discovery.add_peer(p)
+    whole = server.cluster_info().whole
+    routes = not args.private and not args.local and (args.cluster_route or not whole)
+    router = None
+    if routes:
+        browser = discovery.Browser(peers=discovery.named_peers())
+        browser.wait(1.5)
+        candidate = routing.Router(browser, args.model, False)
+        if candidate.peer() is None:
+            candidate.close()
+        else:
+            router = candidate
+    server.router = router
+    advertiser = (
+        discovery.Advertiser(server.server_port, server.cluster_info)
+        if _advertises(args.host, args.private)
+        else None
+    )
+    return advertiser, router
+
+
 class ListenError(Exception):
     """The HTTP server cannot listen at its address."""
 
@@ -1591,6 +1849,9 @@ def main():
     # (finally, below): the engine's warm-up, which records its steps from the
     # reader thread, would otherwise record over it.
     failure = None
+    # This server's part in the cluster, once it serves.
+    advertiser = None
+    router = None
 
     def stop_serving(reason):
         nonlocal stopped
@@ -1794,6 +2055,7 @@ def main():
         serve_record.ready(args.serve_record)
         # Told at once of an engine that failed since its Ready.
         backend.follow(engine_recovering)
+        advertiser, router = _start_cluster(args, server)
         address = (
             server.host
             if server.address_family == socket.AF_UNIX
@@ -1857,6 +2119,11 @@ def main():
             signal.SIG_IGN if runtime is None else lambda *_: runtime.kill(),
         )
         try:
+            # Stop the cluster's threads before the engine's resources.
+            if router is not None:
+                router.close()
+            if advertiser is not None:
+                advertiser.close()
             # Stop accepting before the engine stops, which can take seconds:
             # a client that connects meanwhile is refused at once instead of
             # waiting in the backlog to be reset. server_close still answers

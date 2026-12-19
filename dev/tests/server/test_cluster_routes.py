@@ -1,7 +1,20 @@
 import json
+import time
+from unittest import mock
 
-from dev.tests.server_fixtures import HarnessTestCase
+from dev.tests.native_peer import status_event
+from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, Plan
 from server import cluster
+from server import router as router_mod
+from server import server as api
+
+
+class _Fixed:
+    def __init__(self, peers):
+        self._p = peers
+
+    def peers(self):
+        return list(self._p)
 
 
 class ClusterRouteTests(HarnessTestCase):
@@ -38,3 +51,273 @@ class ClusterRouteTests(HarnessTestCase):
         parsed = cluster.parse_cluster(payload)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.id, harness.server.instance_id)
+
+    def test_a_streamed_engine_is_not_whole(self):
+        runtime = FakeRuntime()
+        runtime.status_event = status_event(
+            streamed_experts={"shrinks": 0, "regrows": 0}
+        )
+        harness = self.harness(runtime)
+        status, _, payload = harness.request("GET", "/cluster")
+        self.assertEqual(status, 200)
+        self.assertIs(json.loads(payload)["whole"], False)
+
+    def test_an_attached_router_reports_what_it_routes_to(self):
+        info = cluster.PeerInfo(
+            id="p1",
+            name="OtherMac",
+            model="test-model",
+            whole=True,
+            host="10.0.0.2",
+            port=8000,
+            tok_s=42.0,
+            rtt_ms=1.0,
+        )
+        router = router_mod.Router(_Fixed([info]), "test-model", False)
+        self.addCleanup(router.close)
+        harness = self.harness(router=router)
+        # The last peer is picked by the forwarding of a request; /cluster
+        # reports this Mac's own record as routed once one is.
+        router.peer()
+        _, _, payload = harness.request("GET", "/cluster")
+        body = json.loads(payload)
+        self.assertIs(body["whole"], False)
+        self.assertEqual(body["routes_to"], "OtherMac")
+        self.assertEqual(body["tok_s"], 42.0)
+
+
+class AdvertisesTests(HarnessTestCase):
+    def test_advertises_only_on_a_reachable_address(self):
+        for host, private, expected in (
+            ("127.0.0.1", False, False),
+            ("localhost", False, False),
+            ("::1", False, False),
+            ("unix:/tmp/s", False, False),
+            ("0.0.0.0", False, True),
+            ("192.168.1.5", False, True),
+            ("0.0.0.0", True, False),
+        ):
+            with self.subTest(host=host, private=private):
+                self.assertIs(api._advertises(host, private), expected)
+
+
+class ClusterStartupTests(HarnessTestCase):
+    def server(self, whole=True, port=8000):
+        info = cluster.PeerInfo(
+            proto=cluster.PROTO,
+            id="me",
+            name="ThisMac",
+            chip="Apple M5 Max",
+            ram_gb=128,
+            model="test-model",
+            whole=whole,
+            host="127.0.0.1",
+            port=port,
+            link="this Mac",
+        )
+        return mock.Mock(server_port=port, cluster_info=mock.Mock(return_value=info))
+
+    def whole_peer(self, port=8001):
+        return cluster.PeerInfo(
+            proto=cluster.PROTO,
+            id="p1",
+            name="OtherMac",
+            chip="Apple M5 Pro",
+            ram_gb=48,
+            model="test-model",
+            whole=True,
+            host="127.0.0.1",
+            port=port,
+            rtt_ms=1.0,
+        )
+
+    def start(self, args, server, peers=(), browser=None):
+        browser = browser or mock.MagicMock()
+        browser.peers.return_value = list(peers)
+        with (
+            mock.patch.dict("os.environ"),
+            mock.patch.object(
+                api.discovery, "Browser", return_value=browser
+            ) as browser_type,
+            mock.patch.object(api.discovery, "Advertiser") as advertiser_type,
+            mock.patch.object(api.discovery, "named_peers", return_value=[]),
+        ):
+            advertiser, router = api._start_cluster(args, server)
+        self.addCleanup(lambda: router is not None and router.close())
+        return advertiser, router, advertiser_type, browser_type
+
+    def test_advertises_on_a_wildcard_address_only(self):
+        from dev.tests.server_fixtures import main_args
+
+        for host, private, advertised in (
+            ("0.0.0.0", False, True),
+            ("127.0.0.1", False, False),
+            ("0.0.0.0", True, False),
+        ):
+            with self.subTest(host=host, private=private):
+                advertiser, _, advertiser_type, _ = self.start(
+                    main_args(host=host, private=private), self.server()
+                )
+                self.assertEqual(advertiser_type.called, advertised)
+                self.assertEqual(advertiser is not None, advertised)
+
+    def test_routes_to_a_whole_peer_when_not_whole_here(self):
+        from dev.tests.server_fixtures import main_args
+
+        args = main_args()
+        server = self.server(whole=False)
+        advertiser, router, _, browser_type = self.start(
+            args, server, [self.whole_peer()]
+        )
+        self.assertIsNotNone(router)
+        self.assertIs(server.router, router)
+        browser_type.assert_called_once()
+
+    def test_no_router_when_whole_here(self):
+        from dev.tests.server_fixtures import main_args
+
+        server = self.server(whole=True)
+        _, router, _, browser_type = self.start(
+            main_args(), server, [self.whole_peer()]
+        )
+        self.assertIsNone(router)
+        self.assertIsNone(server.router)
+        browser_type.assert_not_called()
+
+    def test_no_router_for_local_or_private(self):
+        from dev.tests.server_fixtures import main_args
+
+        for flags in ({"local": True}, {"private": True}):
+            with self.subTest(**flags):
+                server = self.server(whole=False)
+                _, router, _, browser_type = self.start(
+                    main_args(**flags), server, [self.whole_peer()]
+                )
+                self.assertIsNone(router)
+                self.assertIsNone(server.router)
+                browser_type.assert_not_called()
+
+    def test_cluster_route_routes_even_when_whole(self):
+        from dev.tests.server_fixtures import main_args
+
+        server = self.server(whole=True)
+        _, router, _, _ = self.start(
+            main_args(cluster_route=True), server, [self.whole_peer()]
+        )
+        self.assertIsNotNone(router)
+
+    def test_no_router_when_no_peer_answers(self):
+        from dev.tests.server_fixtures import main_args
+
+        server = self.server(whole=False)
+        _, router, _, _ = self.start(main_args(), server, [])
+        self.assertIsNone(router)
+        self.assertIsNone(server.router)
+
+
+class ClusterRoutingTests(HarnessTestCase):
+    def peer_harness(self, runtime=None):
+        peer = self.harness(runtime)
+        _, _, payload = peer.request("GET", "/cluster")
+        info = cluster.parse_cluster(payload)
+        info.host, info.port = "127.0.0.1", peer.server.server_port
+        info.rtt_ms = 0.5
+        return peer, info
+
+    def test_forwarding_router_relays_to_a_peer(self):
+        # A peer server (a Harness with FakeRuntime) and a front server whose
+        # Router points at the peer's cluster record.
+        _, info = self.peer_harness()
+        front = self.harness(
+            router=router_mod.Router(_Fixed([info]), "test-model", False)
+        )
+        status, ctype, body = front.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0,
+            },
+        )
+        self.assertEqual(status, 200, body)
+        self.assertIn(b"choices", body)
+
+    def test_forwarding_router_answers_503_when_no_peer(self):
+        front = self.harness(router=router_mod.Router(_Fixed([]), "test-model", False))
+        status, _, body = front.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        self.assertEqual(status, 503)
+        self.assertIn(b"test-model", body)
+
+    def test_memory_release_stays_local(self):
+        # /v1/memory/release is this Mac's, never a peer's.
+        peer, info = self.peer_harness()
+        front = self.harness(
+            router=router_mod.Router(_Fixed([info]), "test-model", False)
+        )
+        status, _, body = front.request("POST", "/v1/memory/release", {})
+        # It ran here: the fake engine answers it, not the peer.
+        self.assertNotIn(b"choices", body)
+        self.assertEqual(len(peer.backend.runtime.requests), 0)
+        self.assertIn(status, (200, 409))
+
+    def test_streaming_request_is_relayed_as_event_stream(self):
+        _, info = self.peer_harness()
+        front = self.harness(
+            router=router_mod.Router(_Fixed([info]), "test-model", False)
+        )
+        status, ctype, body = front.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "test-model",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        self.assertEqual(status, 200, body)
+        self.assertIn("text/event-stream", ctype)
+        self.assertIn(b"data:", body)
+
+    def test_streaming_disconnect_cancels_the_peer_request(self):
+        import http.client
+
+        peer, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=5)))
+        router = router_mod.Router(_Fixed([info]), "test-model", False)
+        self.addCleanup(router.close)
+        with mock.patch.object(router, "cancel", wraps=router.cancel) as cancel:
+            front = self.harness(router=router)
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", front.server.server_port, timeout=3
+            )
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                json.dumps(
+                    {
+                        "model": "test-model",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }
+                ),
+                {"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            response.read(16)
+            response.close()
+            connection.close()
+            deadline = time.monotonic() + 3
+            while (
+                not (cancel.called and peer.backend.runtime.cancel_count)
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.02)
+            self.assertTrue(cancel.called)
+            self.assertEqual(peer.backend.runtime.cancel_count, 1)

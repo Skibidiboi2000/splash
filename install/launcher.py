@@ -417,6 +417,14 @@ def _server(args, model_dir, record):
         str(record),
         *serve_options.serve_argv(args),
     ]
+    if args.private:
+        command.append("--private")
+    for addr in args.peer:
+        command.append(f"--peer={addr}")
+    if args.local:
+        command.append("--local")
+    if args.cluster_route:
+        command.append("--cluster-route")
     environment = dict(
         os.environ,
         PYTHONUNBUFFERED="1",
@@ -633,6 +641,60 @@ def coding_client(args):
     os.execvpe(path, command, environment)
 
 
+def run_cluster(args):
+    """List the Splash servers on this network, once or, with --watch, every
+    2 s until Ctrl+C: a table, or with --json the servers as JSON."""
+    # The cluster and discovery modules need what .venv holds: import them
+    # once it exists, as _ensure_runtime does the installer.
+    import shutil
+    import time
+
+    from server import cluster, discovery
+
+    for addr in args.peer:
+        discovery.add_peer(addr)
+    here = discovery.this_mac()
+    with discovery.Browser() as browser:
+        while True:
+            browser.wait(2)
+            peers = browser.peers()
+            # This Mac's own servers first, by port, then the rest by name,
+            # host and port.
+            peers.sort(
+                key=lambda m: (
+                    m.link != "this Mac",
+                    m.port if m.link == "this Mac" else 0,
+                    m.name.lower(),
+                    m.host,
+                    m.port,
+                )
+            )
+            if args.json:
+                body = {
+                    "this_mac": {
+                        "name": here.name,
+                        "chip": here.chip,
+                        "ram_gb": here.ram_gb,
+                    },
+                    "servers": [cluster.to_json(m) for m in peers],
+                }
+                if browser.error():
+                    body["error"] = browser.error()
+                print(json.dumps(body, indent=2), flush=True)
+            else:
+                width = max(40, shutil.get_terminal_size((100, 24)).columns - 1)
+                for line in cluster.format_table(here, peers, width):
+                    print(line, flush=True)
+                if browser.error():
+                    print(f"Bonjour: {browser.error()}.", flush=True)
+            if not args.watch:
+                return 0
+            try:
+                time.sleep(2)
+            except KeyboardInterrupt:
+                return 0
+
+
 def _parse_port(value):
     try:
         port = int(value)
@@ -760,7 +822,66 @@ def parse_args(argv=None):
         groups["network"],
         f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
+    groups["network"].add_argument(
+        "--private",
+        action="store_true",
+        help="answer no cluster question about this server and advertise nothing: "
+        "no Bonjour record and no /cluster, as a lone Mac",
+    )
+    groups["network"].add_argument(
+        "--peer",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="another Splash server to reach by address, when Bonjour does not "
+        "find it (repeatable; the port defaults to 8000)",
+    )
+    groups["network"].add_argument(
+        "--local",
+        action="store_true",
+        help="run the model on this Mac even when it does not run whole here, "
+        "and route nothing to peers",
+    )
+    groups["network"].add_argument(
+        "--cluster-route",
+        action="store_true",
+        help="send /v1 requests to a peer that runs the model whole even when "
+        "this Mac runs it whole too (default: SPLASH_CLUSTER_ROUTE=1)",
+    )
     serve_options.add_serve_arguments(server, groups)
+    cluster_command = commands.add_parser(
+        "cluster",
+        aliases=["macs"],
+        help="list the Splash servers on this network",
+        description="List the Splash servers on this network, this Mac included.",
+        epilog=(
+            "Examples:\n"
+            "  splash cluster\n"
+            "  splash cluster --json\n"
+            "  splash cluster --watch --peer 10.0.0.2\n\n"
+            "Names come from Bonjour; --peer adds a server by address when it is "
+            "not found. --watch redraws the table every 2 s until Ctrl+C."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    cluster_command.add_argument(
+        "--json", action="store_true", help="print the servers as JSON"
+    )
+    cluster_command.add_argument(
+        "--watch",
+        "-w",
+        action="store_true",
+        help="print again every 2 s until Ctrl+C",
+    )
+    cluster_command.add_argument(
+        "--peer",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="another Splash server to reach by address (repeatable; the port "
+        "defaults to 8000)",
+    )
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -780,6 +901,10 @@ def parse_args(argv=None):
             client_args = client_args[1:]
     else:
         args = parser.parse_args(argv)
+    if args.command in ("cluster", "macs"):
+        # The cluster listing talks to no server of its own: it has no --port.
+        args.client_args = client_args
+        return args
     # An explicit --port wins; SPLASH_PORT is read only without one.
     args.explicit_port = args.port is not None
     if not args.explicit_port:
@@ -853,7 +978,11 @@ def main(argv=None):
             )
         raise
     try:
-        return serve(args) if args.command == "serve" else coding_client(args)
+        if args.command == "serve":
+            return serve(args)
+        if args.command in ("cluster", "macs"):
+            return run_cluster(args)
+        return coding_client(args)
     except LauncherError as error:
         if not error.said:
             subject = f"{error.subject}: " if error.subject else ""

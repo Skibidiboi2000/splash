@@ -983,6 +983,10 @@ def main_args(**overrides):
             "api_key": None,
             "allow_idle_sleep": False,
             "no_webui": False,
+            "private": False,
+            "peer": [],
+            "local": False,
+            "cluster_route": False,
             "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,
             "port": 0,
             "binary": "splash",
@@ -1110,6 +1114,7 @@ class Harness:
         api_key=None,
         webui=True,
         private=False,
+        router=None,
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         host="127.0.0.1",
         allowed_hosts=(),
@@ -1153,6 +1158,7 @@ class Harness:
             allowed_origins=map(parse_allowed_origin, allowed_origins),
             private=private,
         )
+        self.server.router = router
         # The server reads HTTP_IO_TIMEOUT per connection. A harness given its
         # own holds it until close(); patching only once setup has succeeded
         # never leaves it patched.
