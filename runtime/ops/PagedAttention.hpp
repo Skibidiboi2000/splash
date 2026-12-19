@@ -127,6 +127,10 @@ enum class AttentionTile : uint8_t { Mpp = 0, Register = 1 };
 struct AttentionVariant final {
   bool rotated = true;
   uint32_t windowTokens = 0;
+  // Maximum complete blocks each row selects on a sparse layout (0: unbounded,
+  // full history); caps a sparse decode tile's split grid to the splits its
+  // selected list can use instead of full committed history.
+  uint32_t selectedBlocks = 0;
   bool operator==(const AttentionVariant &) const = default;
 };
 
@@ -201,8 +205,10 @@ struct AttentionOutputRows final {
 // variant, planned once a step: each sequence's history splits and the tiles
 // of it that run, the plan's kernels, and the dispatches of a split and a
 // reduce its sequences share. A dispatch holds sequences while their tiles'
-// splits fit the workspace, so no sequence's partition depends on another's,
-// or one sequence in pieces (plan's `pieceWork`), a split and reduce each.
+// splits fit the workspace, so no sequence's partition depends on another's
+// dispatch, or one sequence in pieces (plan's `pieceWork`), a split and reduce
+// each; a sparse verify step's lanes share the device's cores
+// (PagedAttention::plan).
 class AttentionPlan final {
 public:
   struct Sequence final {
@@ -239,6 +245,9 @@ public:
   const bool sinks;
   // The tile splits the workspace holds, which each dispatch's fit.
   const uint32_t workspaceSlots;
+  // The threadgroups a sparse split runs each tile in: a verify step's
+  // SPLASH_SPARSE_VERIFY_PARTS (PagedAttention::plan), otherwise one.
+  [[nodiscard]] uint32_t sparseParts() const noexcept { return sparseParts_; }
 
   [[nodiscard]] std::span<const Sequence> sequences() const noexcept { return {sequences_.data(), sequenceCount_}; }
   [[nodiscard]] std::span<const Dispatch> dispatches() const noexcept { return {dispatches_.data(), dispatchCount_}; }
@@ -264,6 +273,7 @@ private:
   uint32_t sequenceCount_ = 0;
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
+  uint32_t sparseParts_ = 1;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;

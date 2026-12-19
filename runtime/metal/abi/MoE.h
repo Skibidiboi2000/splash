@@ -85,11 +85,10 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 
 // Whether Apple7/8's MMA expert passes (kernels/shared/moe_gguf_mma.metal) of `tile_rows`-row tiles run a projection
 // in `format` on the column tile of a moe_column_tile tile, rather than the 8-row MMA: Q2_0 in every pass, IQ2_XXS,
-// IQ2_S, MLX affine 4-bit (group 64), NVFP4 (either block size), IQ4_NL, Q4_K, IQ4_XS and Q6_K in the 8-row (decode)
-// passes only. The
-// kernels and the MoE test's expected tile kinds ask this. Affine 4-bit and NVFP4: an Inkling-2-Mini expert layer of
-// one decode row took 0.186 ms instead of 0.419 on an M1 Max (gguf-moe-benchmark inkling, NVFP4), where the 8-row
-// MMA's padded step and stage barrier bound a one-row tile.
+// IQ2_S, MLX affine (quant_affine_format), NVFP4 (either block size), IQ4_NL, Q4_K, IQ4_XS, Q6_K and Q3_K in the
+// 8-row (decode) passes only. The kernels and the MoE test's expected tile kinds ask this. Affine 4-bit and NVFP4: an
+// Inkling-2-Mini expert layer of one decode row took 0.186 ms instead of 0.419 on an M1 Max (gguf-moe-benchmark
+// inkling, NVFP4), where the 8-row MMA's padded step and stage barrier bound a one-row tile.
 constexpr inline bool moe_mma_nvfp4_format(uint32_t format) {
   return format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464;
 }
@@ -106,12 +105,14 @@ constexpr inline bool moe_mma_eight_bit_format(uint32_t format) {
 // instead of 0.333 (IQ4_XS gate/up, Q4_K down) on the column tile on a 14-core M1 Pro (gguf-moe-benchmark 35b), and
 // of 16 rows routed at random 1.70 instead of 2.55. They keep one column tile a gate/up pass: split, it took 2-5%
 // more from four rows.
+// Q3_K and the remaining MLX affine formats (quant_affine_format): a 35B expert layer of one decode row on a 32-core
+// M1 Max took 0.136 ms instead of 0.197 in AF6G64 and 0.146 instead of 0.204 in Q3_K (gguf-moe-benchmark 35b).
 constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows) {
   return format == GGUF_FMT_Q20 ||
-         (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || format == GGUF_FMT_AF4G64 ||
+         (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || quant_affine_format(format) ||
                              moe_mma_nvfp4_format(format) || format == GGUF_FMT_IQ4NL ||
                              moe_mma_eight_bit_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_IQ4XS ||
-                             format == GGUF_FMT_Q6K));
+                             format == GGUF_FMT_Q6K || format == GGUF_FMT_Q3K));
 }
 
 // Whether an Apple7/8 MMA gate/up pass of `tile_rows`-row tiles whose formats are all `format` runs its grid at
@@ -137,6 +138,8 @@ constexpr inline bool moe_mma_split_format(uint32_t format, uint32_t tile_rows) 
 // groupings route every row. Only a streamed grouping, of a step whose passes
 // run around its load, reads the MoE block's slot table (MoeTileCount) and
 // copies it for the passes beside the load.
+// A grouping for chained passes (ops::MoeConfig::chainedPasses) zeroes their
+// counters (MoeTileCount).
 struct MoeGroupParams {
   uint32_t rows;
   uint32_t top_k;
@@ -146,10 +149,11 @@ struct MoeGroupParams {
   uint32_t down_columns;
   uint32_t streamed;
   uint32_t lanes;
+  uint32_t chained;
 };
 
-static_assert(sizeof(MoeGroupParams) == 32,
-              "MoE grouping parameters are 32 bytes on both sides");
+static_assert(sizeof(MoeGroupParams) == 36,
+              "MoE grouping parameters are 36 bytes on both sides");
 
 // The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
 // whose gate/up pass reads its rows in place (MoeGgufGateUpParams): the rows
@@ -165,7 +169,11 @@ static_assert(sizeof(MoeGroupParams) == 32,
 // (MTLDispatchThreadgroupsIndirectArguments) to launch the live tiles alone.
 // Tiles [0, resident) are the resident experts' and then the shared slices',
 // and tiles [resident, tiles) those of the experts whose slot-table entry is
-// MOE_SLOT_ABSENT, which a load brings.
+// MOE_SLOT_ABSENT, which a load brings. chained_grid is the grid
+// (tiles * (gate_up_columns + down_columns), 1, 1) of chained passes over all
+// of them (moe_expert_gguf_m<rows>_chained), whose counters follow the count
+// in its buffer: moe_chained_tile_words(down_columns) a live tile, which the
+// grouping zeroes.
 struct MoeTileCount {
   uint32_t tiles;
   uint32_t resident;
@@ -175,10 +183,19 @@ struct MoeTileCount {
   uint32_t resident_down_grid[3];
   uint32_t loaded_gate_up_grid[3];
   uint32_t loaded_down_grid[3];
+  uint32_t chained_grid[3];
 };
 
-static_assert(sizeof(MoeTileCount) == 80,
-              "the MoE tile count is 80 bytes on both sides");
+static_assert(sizeof(MoeTileCount) == 92,
+              "the MoE tile count is 92 bytes on both sides");
+
+// A chained pass's counters of a tile (kernels/shared/moe_gguf.metal): the
+// arrivals of its gate/up threadgroups, then a word per down column tile, at
+// most MOE_CHAINED_MAX_DOWN_COLUMNS (a hidden size of 4096).
+#define MOE_CHAINED_MAX_DOWN_COLUMNS 64u
+inline uint32_t moe_chained_tile_words(uint32_t down_columns) {
+  return 1u + down_columns;
+}
 
 // The tiles an expert pass runs (MoeTileCount): all of them, the resident
 // experts' and shared slices', or the others; tile moe_first_tile + y runs at
@@ -310,6 +327,21 @@ struct MoeGgufGateUpParams {
 static_assert(sizeof(MoeGgufGateUpParams) == 48,
               "MoE GGUF gate/up parameters are 48 bytes on both sides");
 
+// The gate/up and down passes in one dispatch (moe_expert_gguf_m<rows>_chained):
+// each pass's parameters, over all tiles (MOE_TILES_ALL), and the most loads
+// a down threadgroup makes of its tile's word before it hands its work to the
+// tile's last gate/up threadgroup: MOE_CHAINED_POLLS (the MoE test also runs
+// 0, so that most down tiles take the hand-off).
+#define MOE_CHAINED_POLLS 4096u
+struct MoeGgufChainedParams {
+  struct MoeGgufGateUpParams gate_up;
+  struct MoeGgufExpertParams down;
+  uint32_t polls;
+};
+
+static_assert(sizeof(MoeGgufChainedParams) == 84,
+              "MoE GGUF chained parameters are 84 bytes on both sides");
+
 // One projection (gate, up or down) of the experts a load writes into their
 // slots (moe_expert_load, model/ExpertStore.cpp): rows x columns in `format`,
 // job j's rows staged from wherever the job's sources name, and its plane0,
@@ -324,7 +356,7 @@ struct MoeExpertLoadProjection {
   uint32_t columns;
   uint32_t row_bytes;
   uint32_t stored_bytes[3];
-  uint32_t reserved;
+  uint32_t trellis_code; // Nonzero for oQh words, packed signs and FP32 scales.
   uint64_t slot_bytes[3];
 };
 

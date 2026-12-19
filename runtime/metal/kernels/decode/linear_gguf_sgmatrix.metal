@@ -96,6 +96,11 @@ template <class F, bool F32 = false> struct Shape {
   static_assert(2 * CG % MinChains == 0, "a min term's chains lie in one span");
 };
 template <class F> using Coef = metal::conditional_t<Shape<F>::HasMin != 0, float2, float>;
+// Whether the F32 loops interleave the MMA chains of a simdgroup's two column fragments at L lanes: at two lanes every
+// format, at other counts those of one chain per 32 inputs and one weight plane. With a second plane (Q5_K's fifth
+// bits) three interleaved lanes ran slower: Q5_K 17408x5120 took 0.725 ms instead of 0.709 at 24 rows on an M1 Max.
+template <class F, uint L>
+constant constexpr bool kInterleaveColumns = L == 2 || (Shape<F, true>::CG == 1 && F::P1 == 0);
 // The coefficients of a threadgroup's simdgroups for one unit; the run-time-format kernels hold every format's in
 // storage of the largest size.
 template <class F, bool F32 = false> constant constexpr uint kCoefs = GGUF_TILE_COLUMNS * Shape<F, F32>::J;
@@ -441,6 +446,70 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
   float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
+  // Apple7/8 Q8_0 projections at 1-3 lanes (excluding the fp32 vocabulary head,
+  // where extra prefetch registers cut occupancy across 3,880 unsplit tiles, and
+  // L=4, where 4-lane accumulators + prefetch ring spill registers on Apple7):
+  // each lane loads its own four half scales directly from `meta` (avoiding the
+  // two threadgroup barriers per span) and keeps the next span's payloads and
+  // scales in flight during the current span's MMAs. Exact same scales, MMA
+  // chains, and FMA order as the stock loop (bitwise identical).
+  if constexpr (F32 && L <= 3 && F::Id == GGUF_FMT_Q80 && !is_same_v<Out, float>) {
+    static_assert(S::UnitSpans == 1 && S::CG == 1 && !S::HasMin && !S::Seeded && !S::SpanChain,
+                  "Q8_0: one span a unit, one chain per 32 inputs, closed by its scale alone");
+    const uint n = u1 - u0;
+    if (n > 0) {
+      device uchar *pm[2];
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) {
+        const ulong at = (ulong(plane_tile) * groups + 2 * first) * QUANT_TILE_ROWS + plane_row + nf * 8 + fm;
+        pm[nf] = meta + at * F::MetaBytes;
+      }
+      typename F::Chunk ch[2][2];
+      typename F::Meta mt[2][2];
+      const auto fetch = [&](uint i) __attribute__((always_inline)) {
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf)
+#pragma unroll
+          for (uint q = 0; q < 2; ++q) {
+            const ulong g = 2 * ulong(i) + q;
+            ch[nf][q] = F::loadChunk(p0[nf] + g * QUANT_TILE_ROWS * F::P0, p1[nf] + g * QUANT_TILE_ROWS * F::P1, c);
+            mt[nf][q] = F::loadMeta(pm[nf] + g * QUANT_TILE_ROWS * F::MetaBytes);
+          }
+      };
+      fetch(0);
+      for (uint i = 0; i < n; ++i) {
+        vec<OperandType<F, F32>, 2> a[2][2][4];
+        float cs[2][2];
+#pragma unroll
+        for (uint q = 0; q < 2; ++q)
+#pragma unroll
+          for (uint nf = 0; nf < 2; ++nf) {
+#pragma unroll
+            for (uint f = 0; f < 4; ++f) a[q][nf][f] = operand_f32<F>(ch[nf][q], f, lut);
+            cs[nf][q] = F::coef(mt[nf][q], 0).s.x;
+          }
+        if (i + 1 < n) fetch(i + 1);
+        device const vec<T, 8> *xs = xt + ulong(i) * (GGUF_TABLE16_SPAN_VALUES / 8);
+#pragma unroll
+        for (uint q = 0; q < 2; ++q) {
+#pragma unroll
+          for (uint r = 0; r < L; ++r) {
+            const vec<T, 8> bq = xs[ulong(r) * K + (8 * q + fm) * 4 + c];
+            vec<InputType<F32>, 2> bv[4];
+#pragma unroll
+            for (uint f = 0; f < 4; ++f) bv[f] = reinterpret_cast<thread const vec<T, 2> *>(&bq)[f];
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf) {
+              float2 dot = float2(0);
+#pragma unroll
+              for (uint f = 0; f < 4; ++f) sgmatrix::mma_mixed(dot, a[q][nf][f], bv[f]);
+              acc[r][nf] = fma(dot, cs[nf][q], acc[r][nf]);
+            }
+          }
+        }
+      }
+    }
+  } else {
   load(cur);
   for (uint u = u0; u < u1; ++u) {
     // This unit's coefficients for the simdgroup's NC columns, each decoded
@@ -578,18 +647,38 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
                                    : -float(kZeroPointOffset) * sum;
 #pragma unroll
           for (uint h = 0; h < S::CG; ++h) {
-#pragma unroll
-            for (uint nf = 0; nf < 2; ++nf) {
-              float2 dot = seed[h];
+            // Apple7/8: interleave the two column fragments' MMA chains to hide
+            // pipeline latency while keeping each chain's order (bitwise), where
+            // kInterleaveColumns has the registers for it.
+            if constexpr (F32 && kInterleaveColumns<F, L>) {
+              float2 dot[2] = {seed[h], seed[h]};
 #pragma unroll
               for (uint f = h * FG; f < (h + 1) * FG; ++f)
-                if constexpr (F32) sgmatrix::mma_mixed(dot, a[nf][f], b[f]);
-                else sgmatrix::mma_acc<bfloat>(dot, a[nf][f], reinterpret_cast<thread const bfloat2 *>(&bq)[f]);
-              if constexpr (S::HasMin) {
-                acc[r][nf] = fma(dot, cs[h][nf].x, acc[r][nf]);
-                if (S::Seeded || closes) acc[r][nf] = fma(S::Seeded ? seed[h] : sum, cs[h][nf].y, acc[r][nf]);
-              } else {
-                acc[r][nf] = fma(dot, float(cs[h][nf]), acc[r][nf]);
+#pragma unroll
+                for (uint nf = 0; nf < 2; ++nf) sgmatrix::mma_mixed(dot[nf], a[nf][f], b[f]);
+#pragma unroll
+              for (uint nf = 0; nf < 2; ++nf) {
+                if constexpr (S::HasMin) {
+                  acc[r][nf] = fma(dot[nf], cs[h][nf].x, acc[r][nf]);
+                  if (S::Seeded || closes) acc[r][nf] = fma(S::Seeded ? seed[h] : sum, cs[h][nf].y, acc[r][nf]);
+                } else {
+                  acc[r][nf] = fma(dot[nf], float(cs[h][nf]), acc[r][nf]);
+                }
+              }
+            } else {
+#pragma unroll
+              for (uint nf = 0; nf < 2; ++nf) {
+                float2 dot = seed[h];
+#pragma unroll
+                for (uint f = h * FG; f < (h + 1) * FG; ++f)
+                  if constexpr (F32) sgmatrix::mma_mixed(dot, a[nf][f], b[f]);
+                  else sgmatrix::mma_acc<bfloat>(dot, a[nf][f], reinterpret_cast<thread const bfloat2 *>(&bq)[f]);
+                if constexpr (S::HasMin) {
+                  acc[r][nf] = fma(dot, cs[h][nf].x, acc[r][nf]);
+                  if (S::Seeded || closes) acc[r][nf] = fma(S::Seeded ? seed[h] : sum, cs[h][nf].y, acc[r][nf]);
+                } else {
+                  acc[r][nf] = fma(dot, float(cs[h][nf]), acc[r][nf]);
+                }
               }
             }
           }
@@ -606,6 +695,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       }
     }
   }
+  }
   if (splits > 1) {
     // Partials [lane][split][8 rows][destination columns], one counter per
     // tile of destination columns: the segments of a projection never share them.
@@ -621,15 +711,60 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         slot[stride] = acc[r][nf].y;
       }
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
+    if constexpr (F32 && L <= 3) {
+      // Apple7/8 (1-3 lanes): batch 4 splits' partial loads together before
+      // adding them in split order from zero (bitwise identical to split_sum,
+      // hiding per-split coherent-load latency on heavily split projections;
+      // L=4 keeps split_sum to avoid register spills).
+      constexpr uint G = 4;
+      float2 total[L][2];
 #pragma unroll
-    for (uint r = 0; r < L; ++r)
+      for (uint r = 0; r < L; ++r) total[r][0] = total[r][1] = float2(0);
+      for (uint s0 = 0; s0 < splits; s0 += G) {
+        float2 v[G][L][2];
 #pragma unroll
-      for (uint nf = 0; nf < 2; ++nf)
-        acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
-          device coherent(device) float *slot =
-              partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-          return float2(slot[0], slot[stride]);
-        });
+        for (uint j = 0; j < G; ++j)
+#pragma unroll
+          for (uint r = 0; r < L; ++r)
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf) {
+              const uint s = s0 + j;
+              float2 x = float2(0);
+              if (s < splits) {
+                if (s == tg.y) {
+                  x = acc[r][nf];
+                } else {
+                  device coherent(device) float *slot =
+                      partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+                  x = float2(slot[0], slot[stride]);
+                }
+              }
+              v[j][r][nf] = x;
+            }
+#pragma unroll
+        for (uint j = 0; j < G; ++j)
+          if (s0 + j < splits)
+#pragma unroll
+            for (uint r = 0; r < L; ++r)
+#pragma unroll
+              for (uint nf = 0; nf < 2; ++nf) {
+#pragma clang fp reassociate(off)
+                total[r][nf] += v[j][r][nf];
+              }
+      }
+#pragma unroll
+      for (uint r = 0; r < L; ++r) acc[r][0] = total[r][0], acc[r][1] = total[r][1];
+    } else {
+#pragma unroll
+      for (uint r = 0; r < L; ++r)
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf)
+          acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
+            device coherent(device) float *slot =
+                partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+            return float2(slot[0], slot[stride]);
+          });
+    }
     split_release(counter, tid);
   }
 #pragma unroll
@@ -810,22 +945,44 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
                                 : float2(0);
 #pragma unroll
           for (uint h = 0; h < S::CG; ++h) {
-#pragma unroll
-            for (uint nf = 0; nf < 2; ++nf) {
-              float2 dot = seed[h];
+            // Apple7/8: interleave gate and up MMA chains to hide pipeline latency
+            // while keeping each chain's order (bitwise), as decode does.
+            if constexpr (F32 && kInterleaveColumns<F, L>) {
+              float2 dot[2] = {seed[h], seed[h]};
 #pragma unroll
               for (uint f = h * FG; f < (h + 1) * FG; ++f)
-                sgmatrix::mma_mixed(dot, a[nf][f], b[f]);
-              if constexpr (nibbles) {
-                acc[r][nf] = fma(dot, cs[h][nf].x, acc[r][nf]);
-                acc[r][nf] = fma(sum, cs[h][nf].y, acc[r][nf]);
-              } else if constexpr (S::HasMin) {
-                acc[r][nf] = fma(dot, cs[h][nf].x, acc[r][nf]);
-                acc[r][nf] = fma(S::Seeded ? seed[h] : sum, cs[h][nf].y, acc[r][nf]);
-              } else if constexpr (centered) {
-                acc[r][nf] = fma(dot, float(cs[h][nf]), acc[r][nf]);
-              } else {
-                acc[r][nf] = fma(dot, float(cs[h][nf]), acc[r][nf]);
+#pragma unroll
+                for (uint nf = 0; nf < 2; ++nf) sgmatrix::mma_mixed(dot[nf], a[nf][f], b[f]);
+#pragma unroll
+              for (uint nf = 0; nf < 2; ++nf) {
+                if constexpr (nibbles) {
+                  acc[r][nf] = fma(dot[nf], cs[h][nf].x, acc[r][nf]);
+                  acc[r][nf] = fma(sum, cs[h][nf].y, acc[r][nf]);
+                } else if constexpr (S::HasMin) {
+                  acc[r][nf] = fma(dot[nf], cs[h][nf].x, acc[r][nf]);
+                  acc[r][nf] = fma(S::Seeded ? seed[h] : sum, cs[h][nf].y, acc[r][nf]);
+                } else {
+                  acc[r][nf] = fma(dot[nf], float(cs[h][nf]), acc[r][nf]);
+                }
+              }
+            } else {
+#pragma unroll
+              for (uint nf = 0; nf < 2; ++nf) {
+                float2 dot = seed[h];
+#pragma unroll
+                for (uint f = h * FG; f < (h + 1) * FG; ++f)
+                  sgmatrix::mma_mixed(dot, a[nf][f], b[f]);
+                if constexpr (nibbles) {
+                  acc[r][nf] = fma(dot, cs[h][nf].x, acc[r][nf]);
+                  acc[r][nf] = fma(sum, cs[h][nf].y, acc[r][nf]);
+                } else if constexpr (S::HasMin) {
+                  acc[r][nf] = fma(dot, cs[h][nf].x, acc[r][nf]);
+                  acc[r][nf] = fma(S::Seeded ? seed[h] : sum, cs[h][nf].y, acc[r][nf]);
+                } else if constexpr (centered) {
+                  acc[r][nf] = fma(dot, float(cs[h][nf]), acc[r][nf]);
+                } else {
+                  acc[r][nf] = fma(dot, float(cs[h][nf]), acc[r][nf]);
+                }
               }
             }
           }

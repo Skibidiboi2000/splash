@@ -192,6 +192,33 @@ void draftAttentionPlans() {
         rejects([&] { (void)DraftAttention::plan(shape, 1, splits, tile); },
                 "a draft attention plan splits a ring into 1 to its tiles", "an impossible split count was accepted");
     }
+    // Wide Apple7/8 GPUs double a single request's splits on low-group drafts
+    // (e.g. 16 query heads = 4 groups) when 4 splits would under-fill the GPU;
+    // batched drafts, narrow GPUs and Apple9+ keep 4 splits.
+    const DraftAttentionShape narrowDraft{2048, 512, 2560, 2048, 16, 2, 128, true};
+    DeviceCapabilities wide = device(family);
+    wide.gpuCoreCount = 32;
+    const ExecutionPlans widePlans(wide, Int8Activations::On);
+    const auto wideStride = widePlans.draftAttentionWorkspacePerLane(narrowDraft);
+    const auto wideLane1 = widePlans.draftAttention(narrowDraft, 1);
+    const auto wideLane2 = widePlans.draftAttention(narrowDraft, 2);
+    require(wideLane1.splits() == (small ? 8U : 4U) && wideLane2.splits() == 4U,
+            "wide GPU split scaling for narrow draft attention changed");
+    covers(wideStride, wideLane2.workspace(), 2, draftFields);
+    DeviceCapabilities binned = device(family);
+    binned.gpuCoreCount = 14;
+    const ExecutionPlans binnedPlans(binned, Int8Activations::On);
+    require(binnedPlans.draftAttention(narrowDraft, 1).splits() == 4U,
+            "binned GPU should keep 4 draft attention splits");
+    // A 64-core Ultra has room for doubled splits at 2 and 3 requests too, but
+    // only a single request doubles.
+    DeviceCapabilities ultra = device(family);
+    ultra.gpuCoreCount = 64;
+    const ExecutionPlans ultraPlans(ultra, Int8Activations::On);
+    require(ultraPlans.draftAttention(narrowDraft, 1).splits() == (small ? 8U : 4U) &&
+                ultraPlans.draftAttention(narrowDraft, 2).splits() == 4U &&
+                ultraPlans.draftAttention(narrowDraft, 3).splits() == 4U,
+            "batched draft attention should keep 4 splits on an Ultra");
   }
 }
 
@@ -199,7 +226,7 @@ void inklingDecodeClasses() {
   const model::Inkling2LoopLayout inkling;
   const auto moe = std::pair{inkling.moeBlockShape(), kRouterFormat};
   kv::Layout layout = inkling.kvLayout();
-  const DecodeRowKernels kernels{true, true, true, kv::Format::Int8};
+  const DecodeRowKernels kernels{true, true, true, false, kv::Format::Int8};
   for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
     const ExecutionPlans plans(device(family), Int8Activations::On);
     const bool registerTile = family <= 8;
@@ -478,7 +505,9 @@ void ggufMoePlans() {
   rejects([&] { (void)MoE::plan(flint, 2048, MoeConfig{MoeExpertTile::M64}); },
           "no 64-row passes for two shared slices", "a MoE plan of two shared slices on 64-row tiles was accepted");
   rejects([&] { (void)MoE::plan(shape, 2048, {.expertTile = MoeExpertTile::M64, .ggufTile = MoeGgufTile::Mma}); },
-          "no 64-row MMA passes", "a MoE plan on 64-row MMA tiles was accepted");
+          "no 16- or 64-row MMA passes", "a MoE plan on 64-row MMA tiles was accepted");
+  rejects([&] { (void)MoE::plan(shape, 8, {.expertTile = MoeExpertTile::M16, .ggufTile = MoeGgufTile::Mma}); },
+          "no 16- or 64-row MMA passes", "a MoE plan on 16-row MMA tiles was accepted");
 }
 
 // A dense tile of a sequence of more than one tile takes a history split per
@@ -525,28 +554,6 @@ void unknownCoreCount() {
       require(unknown.moe(routedShape, kRouterFormat, lanes * 8, StepKind::Decode).configuration() ==
                   planned.moe(routedShape, kRouterFormat, lanes * 8, StepKind::Decode).configuration(),
               "an unknown core count planned a MoE decode step for other than the assumed cores");
-  }
-}
-
-// Apple7/8 run the injecting hyper-connection norm on the staged kernel while
-// its rows fit in three quarters of the cores; other families never do.
-void hyperNormPlans() {
-  // A GPU family, the cores its device reports (none: kAssumedGpuCores) and
-  // the most rows it stages.
-  struct Device final {
-    uint32_t family, reportedCores, stagedRows;
-  };
-  for (const auto [family, reportedCores, stagedRows] :
-       {Device{7, 38, 28}, Device{8, 38, 28}, Device{8, 10, 7}, Device{8, 0, DeviceCapabilities::kAssumedGpuCores * 3 / 4},
-        Device{9, 38, 0}, Device{10, 38, 0}, Device{11, 38, 0}}) {
-    DeviceCapabilities capabilities = device(family);
-    capabilities.gpuCoreCount = reportedCores;
-    const ExecutionPlans plans(capabilities, Int8Activations::On);
-    for (uint32_t r = 1; r <= HYPER_CONNECTION_NORM_QUARTER_ROWS; ++r)
-      require(plans.hyperNormTile(r) == (r <= stagedRows ? HyperNormTile::Staged
-                                        : family < 9   ? HyperNormTile::QuartersMma
-                                                       : HyperNormTile::Quarters),
-              "the hyper norm tile disagrees with the GPU family and row count");
   }
 }
 
@@ -613,11 +620,14 @@ void workspaceBounds() {
   // tiles, 274 of them at 64 rows (16 full tiles' routes, a partial tile for
   // each of 256 experts, and two of the shared expert's), whose grouped rows
   // are the 576 routes' and, where the passes' matmuls read, the 31 rows a
-  // last tile's may read past its live rows.
+  // last tile's may read past its live rows. Its tile count holds the chained
+  // passes' counters of those 274 tiles, 33 words each (a word for a tile's
+  // gate/up arrivals and one a down column tile).
   const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_TARGET_VERIFY_ROWS, StepKind::Decode);
   require(moe.groupedInputBytes == 607 * 2048 * 2 && moe.expertOutputBytes == 576 * 2048 * 2 &&
               moe.expertIntermediateBytes == 607 * 512 * 2 && moe.groupedRoutesBytes == 576 * 4 &&
-              moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 80 && moe.expertSlotsBytes == 1024,
+              moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 92 + 274 * 33 * 4 &&
+              moe.expertSlotsBytes == 1024,
           "MoE decode workspace changed");
   // The gate pass of the decode tiles' most rows, 64 a gate/up pair runs in two passes.
   require(plans.gateUpWorkspace(gateUp(matrices[0]), kMaximumDecodeTileRows) == 2228224 &&
@@ -748,7 +758,9 @@ void precisionLineNamesWhatThePlansSelect() {
                                  .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0};
         if (std::find(paged.begin(), paged.end(), v) == paged.end()) paged.push_back(v);
       }
-      for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+        if (!(model.kvFormats & kv::formatBit(facts.format))) continue;
+        const kv::Format format = facts.format;
         kv::Layout layout = model.kvLayout();
         layout.format = format;
         const ExecutionPlans plans(gpu, Int8Activations::On), off(gpu, Int8Activations::Off);
@@ -771,7 +783,7 @@ void precisionLineNamesWhatThePlansSelect() {
                            .find("q8q") != std::string::npos;
         }
         } catch (const std::exception &error) {
-          std::cerr << where << (format == kv::Format::Int8 ? "int8" : "bf16") << " pages: " << error.what() << '\n';
+          std::cerr << where << facts.name << " pages: " << error.what() << '\n';
           continue;
         }
         require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
@@ -809,7 +821,6 @@ int main() {
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();
-    hyperNormPlans();
     memoryRates();
     prefillSplitsFollowTheDeviceRow();
     workspaceBounds();

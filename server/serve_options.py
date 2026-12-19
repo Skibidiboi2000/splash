@@ -10,15 +10,18 @@ import copy
 import math
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
-from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
+from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
 
 # serve-native's contended prefill floor is a power of two in
 # [64, ExecutionLimits::prefillTokenBudget]; mirrored so a bad value fails
@@ -239,8 +242,8 @@ LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
 @dataclass(frozen=True)
 class HubLoopAdapter:
     """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
-    the launcher downloads into the Hub cache and starts the server with as
-    a local folder (launcher._loop_adapter_folder)."""
+    the server serves from the Hub cache, fetching it there unless it starts
+    offline (install/hub.py loop_adapter_folder)."""
 
     repo: str
     folder: str
@@ -449,6 +452,18 @@ def parse_ane_ffn_minimum_rows(value):
     return rows
 
 
+def parse_gpu_share(value):
+    try:
+        percent = int(value)
+    except ValueError:
+        percent = 0
+    if not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
+        raise argparse.ArgumentTypeError(
+            f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
+        )
+    return percent
+
+
 def parse_max_image_pixels(value):
     try:
         pixels = int(value)
@@ -515,6 +530,24 @@ def parse_reasoning_effort(value):
             f"must be one of {', '.join(REASONING_EFFORTS)}"
         )
     return effort
+
+
+# Which requests --strict-thinking holds to their close of thinking: auto,
+# those that may call a tool; on, every one; off, none.
+STRICT_THINKING_MODES = ("auto", "on", "off")
+
+
+def parse_strict_thinking(value):
+    """A --strict-thinking mode; 1 and true spell on, 0 and false off, as
+    SPLASH_STRICT_THINKING may."""
+    mode = {"1": "on", "true": "on", "0": "off", "false": "off"}.get(
+        value.strip().lower(), value.strip().lower()
+    )
+    if mode not in STRICT_THINKING_MODES:
+        raise argparse.ArgumentTypeError(
+            "must be auto, on (or 1, true) or off (or 0, false)"
+        )
+    return mode
 
 
 def parse_sampling_default(value):
@@ -589,6 +622,22 @@ def _spelled(text):
     return lambda _value: text
 
 
+@cache
+def apple7_or_8():
+    """The M1 and M2 SoCs, for options parsed before the Metal engine starts."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        chip = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return re.match(r"Apple M[12](?:\s|$)", chip) is not None
+
+
 @dataclass(frozen=True)
 class ServeOption:
     """An option of both commands, how the launcher passes it on, and how
@@ -599,7 +648,8 @@ class ServeOption:
     group: str
     # add_argument's keywords, help included.
     options: dict
-    # The environment variable that gives the default.
+    # The environment variable that gives the default, in place of the
+    # options' own.
     environment: str | None = None
     # A secret reaches the server in its environment variable, never on its
     # command line, where other processes can read it.
@@ -611,9 +661,15 @@ class ServeOption:
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
     # dense_ffn), or of its release (vision; reasoning_switch, its chat
-    # format's effort reaching the model, and prompt_switches_reasoning, the
-    # effort turning its reasoning on and off). None: every model.
+    # format's effort reaching the model; prompt_switches_reasoning, the
+    # effort turning its reasoning on and off; and thinking_budget, whether
+    # the prompt or the model opens the reasoning a budget caps). None:
+    # every model.
     needs: str | None = None
+    apple7_or_8_only: bool = False
+
+    def available(self):
+        return not self.apple7_or_8_only or apple7_or_8()
 
     @property
     def dest(self):
@@ -621,7 +677,7 @@ class ServeOption:
 
     def default(self):
         if self.environment is not None:
-            return os.environ.get(self.environment)
+            return os.environ.get(self.environment, self.options.get("default"))
         return self.options.get("default")
 
 
@@ -727,6 +783,26 @@ SERVE_OPTIONS = (
         needs="ple_table",
     ),
     ServeOption(
+        "--ple-file-cache",
+        "memory",
+        dict(
+            choices=("on", "off", "auto"),
+            default="auto",
+            help="read the streamed PLE table's rows through the macOS file "
+            "cache, so that rows read before, by this server or an earlier "
+            "one, are copies of their kept pages instead of SSD reads (three "
+            "a row of an MLX checkpoint, one of a GGUF): on while macOS "
+            "reports normal memory pressure; auto only an MLX checkpoint's "
+            "table on a Mac of 48 GB or more, while its file cache is also "
+            "above its floor, and as off otherwise; off reads every row "
+            "uncached; the pages are outside --max-memory, macOS takes them "
+            "back as other file pages, and they are dropped under memory "
+            "pressure (default: auto)",
+        ),
+        engine=EngineArgument("--ple-file-cache"),
+        needs="ple_table",
+    ),
+    ServeOption(
         "--expert-memory",
         "memory",
         dict(
@@ -778,9 +854,12 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16"),
+            choices=("int8", "bf16", "nvfp4"),
             default="int8",
-            help="target KV cache storage (default: int8); bf16 uses more memory",
+            help="target KV cache storage (default: int8); bf16 uses about "
+            "twice the memory; nvfp4, for Qwen4-35B-A3B alone, stores the "
+            "4-bit KV the model was trained with, in about 0.58 times int8's "
+            "memory",
         ),
         engine=EngineArgument("--kv-format"),
     ),
@@ -806,7 +885,10 @@ SERVE_OPTIONS = (
             help="recurrent state storage of cached states (default: int8): int8 "
             "codes take about a quarter of an fp32 state, and a restored state "
             "can differ at near ties; exact keeps --state-format's, so a "
-            "restore is exact",
+            "restore gives back the state it cached, but the rows after it are "
+            "computed again in chunks of their own and the draft's context comes "
+            "back from 4-bit codes, so a request the cache serves need not "
+            "repeat a cold one's output",
         ),
         engine=EngineArgument("--cached-states"),
         needs="recurrent_state",
@@ -964,23 +1046,29 @@ SERVE_OPTIONS = (
         dict(
             type=parse_thinking_token_budget,
             metavar="N",
-            help="thinking tokens of a thinking request that sets no "
+            help="thinking tokens of a request that sets no "
             "thinking_token_budget, after which its thinking closes (default: "
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
-        needs="prompt_switches_reasoning",
+        needs="thinking_budget",
     ),
     ServeOption(
         "--strict-thinking",
         "api",
         dict(
-            action="store_true",
-            default=False,
+            type=parse_strict_thinking,
+            nargs="?",
+            const="on",
+            default="off",
+            metavar="auto|on|off",
             help="while a request's thinking is open, never end its output on "
             "a stop token: some reasoning models end a turn inside their "
-            "thinking, which leaves an answer of reasoning alone (default: "
-            "SPLASH_STRICT_THINKING, else off)",
+            "thinking, which leaves an answer of reasoning alone. auto holds "
+            "only the requests that offer tools, an agent's turns; on every "
+            "thinking request; off none. A request generated under a grammar "
+            "ends no thinking on a stop token either way; the flag alone is on "
+            "(default: SPLASH_STRICT_THINKING, else off)",
         ),
         environment="SPLASH_STRICT_THINKING",
         needs="prompt_switches_reasoning",
@@ -992,12 +1080,13 @@ SERVE_OPTIONS = (
             metavar="TEXT",
             help="text that ends thinking where a thinking budget runs out, such "
             "as a sentence that turns to the answer, then </think> as its last "
-            f"token; at most {MAX_THINKING_END_TOKENS} tokens (default: "
+            "token, which stands for the model's own close of thinking (Inkling "
+            f"2's <|end_message|>); at most {MAX_THINKING_END_TOKENS} tokens (default: "
             "SPLASH_THINKING_END_TEXT, else the close the chat template writes "
             "after a reasoning)",
         ),
         environment="SPLASH_THINKING_END_TEXT",
-        needs="prompt_switches_reasoning",
+        needs="thinking_budget",
     ),
     ServeOption(
         "--chat-template-file",
@@ -1064,6 +1153,7 @@ SERVE_OPTIONS = (
             f"{MAX_SHUTDOWN_TIMEOUT:g}; 0 or off ends them at once (default: "
             f"{DEFAULT_SHUTDOWN_TIMEOUT:g})",
         ),
+        text=lambda seconds: "off" if seconds == 0 else str(seconds),
     ),
     ServeOption(
         "--queue-size",
@@ -1115,9 +1205,10 @@ SERVE_OPTIONS = (
             help="smallest prefill command, in rows, while other requests "
             "decode; a power of two in "
             f"[{MIN_CONTENDED_PREFILL_ROWS}, {MAX_CONTENDED_PREFILL_ROWS}] "
-            "(default: 256 on Apple GPU family 7/8 (M1/M2), 512 otherwise)",
+            "(default: 256)",
         ),
         engine=EngineArgument("--contended-prefill-rows"),
+        apple7_or_8_only=True,
     ),
     ServeOption(
         "--prefill-mode",
@@ -1129,6 +1220,7 @@ SERVE_OPTIONS = (
             "per layer, within a few seconds so macOS does not abort "
             "long-context prefill; full sends whole 2048-token chunks",
         ),
+        apple7_or_8_only=True,
     ),
     ServeOption(
         "--prefill-bound-ms",
@@ -1142,6 +1234,7 @@ SERVE_OPTIONS = (
             "each macOS display-stall abort once the bound holds whole commands",
         ),
         environment="SPLASH_PREFILL_BOUND_MS",
+        apple7_or_8_only=True,
     ),
     ServeOption(
         "--prefill-bound-scope",
@@ -1156,6 +1249,24 @@ SERVE_OPTIONS = (
             "display-stall abort switches to command",
         ),
         environment="SPLASH_PREFILL_BOUND_SCOPE",
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
+        "--gpu-share",
+        "requests",
+        dict(
+            type=parse_gpu_share,
+            default=100,
+            metavar="PERCENT",
+            help="the share of the time the engine keeps the GPU at work, "
+            f"{LEAST_GPU_SHARE_PERCENT} to 100: below 100 each command, prefill "
+            "or decode, owes a pause of its time times 100 / PERCENT - 1, which "
+            "the engine waits once 50 ms is owed, so that the GPU draws less "
+            "power and the fans may slow down while answers come about that "
+            "much slower; POST /v1/gpu-share changes it while the server runs "
+            "(default: 100, no pauses)",
+        ),
+        engine=EngineArgument("--gpu-share"),
     ),
     ServeOption(
         "--disable-ane",
@@ -1193,6 +1304,7 @@ SERVE_OPTIONS = (
             "as --disable-ane does whatever this says)",
         ),
         needs="dense_ffn",
+        apple7_or_8_only=True,
     ),
     ServeOption(
         "--ane-ffn-minimum-rows",
@@ -1202,9 +1314,10 @@ SERVE_OPTIONS = (
             default=None,
             metavar="ROWS",
             help="the least rows of a prefill chunk that splits at "
-            "--ane-ffn-share (default: 256 on M1/M2, 512 otherwise)",
+            "--ane-ffn-share (default: 256)",
         ),
         needs="dense_ffn",
+        apple7_or_8_only=True,
     ),
     ServeOption(
         "--activations",
@@ -1217,7 +1330,7 @@ SERVE_OPTIONS = (
             "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
             "and attention over the INT8 KV cache; bf16 keeps every activation "
             "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2, whose prompts gain little from auto, and auto for "
+            "for Inkling-2 and Qwen4-35B-A3B, and auto for "
             "every other model)",
         ),
         engine=EngineArgument("--activations"),
@@ -1246,8 +1359,11 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "all"),
             default="auto",
-            help="rows each decode cycle verifies: all verifies every row of "
-            "a draft's block a lane, so greedy and seeded outputs repeat "
+            help="rows each decode cycle verifies: all verifies every eligible row of "
+            "each lane's draft block. To repeat greedy or seeded output, run one "
+            "request at a time with the same cached prefixes and memory to spare: "
+            "a repeat the prefix cache serves can differ, so compare cold runs, "
+            "each with a fresh cache_salt "
             "(default: auto, where each cycle takes the step of the most "
             "expected accepted tokens per cost, by the costs the Mac measured "
             "at a start and the cost of a long history and the acceptance "
@@ -1286,6 +1402,9 @@ def add_serve_arguments(parser, groups=None):
     if groups is None:
         groups = option_groups(parser)
     for option in SERVE_OPTIONS:
+        if not option.available():
+            parser.set_defaults(**{option.dest: option.options.get("default")})
+            continue
         groups[option.group].add_argument(
             option.flag, **{**option.options, "default": copy.copy(option.default())}
         )
@@ -1332,7 +1451,7 @@ def serve_argv(args):
     argv = []
     for option in SERVE_OPTIONS:
         value = getattr(args, option.dest)
-        if option.secret or value == option.default():
+        if not option.available() or option.secret or value == option.default():
             continue
         if option.options.get("action") == "store_true":
             argv.append(option.flag)

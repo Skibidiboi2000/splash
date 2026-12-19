@@ -59,6 +59,9 @@ struct NativeArguments final {
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
   double decodeShare = EngineConfig{}.decodeShare;
+  // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
+  // work from Ready on (NativeLoopConfig::gpuSharePercent).
+  uint32_t gpuSharePercent = 100;
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
   // --idle-release SECONDS|off, infinite for off.
   double idleReleaseSeconds = RuntimeResourcesConfig{}.idleReleaseSeconds;
@@ -96,6 +99,8 @@ struct NativeArguments final {
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory;
   StreamedSetting expertMemory;
+  // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).
+  model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;
@@ -123,7 +128,6 @@ struct NativeArguments final {
 // and inspects the model the directory, its model root, holds. Throws
 // UsageError for a command line it refuses and ModelRootError for the model
 // root it names.
-[[nodiscard]] NativeArguments parseNativeArguments(int argc,
-                                                   const char *const *argv);
+[[nodiscard]] NativeArguments parseNativeArguments(int argc, const char *const *argv, bool apple7Or8);
 
 } // namespace splash::engine
