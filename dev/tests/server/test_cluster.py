@@ -41,13 +41,16 @@ class TxtTests(unittest.TestCase):
         self.assertEqual(cluster.decode_txt(b"\x05id=abc").proto, 0)
 
     def test_txt_values_are_capped_at_255_bytes_per_string(self):
-        m = peer(name="x" * 400)
+        m = peer(model="m" * 400)
         data = cluster.encode_txt(m)
+        lengths = []
         i = 0
         while i < len(data):
             n = data[i]
             self.assertLessEqual(n, 255)
+            lengths.append(n)
             i += 1 + n
+        self.assertIn(255, lengths)
 
 
 class JsonTests(unittest.TestCase):
@@ -60,11 +63,28 @@ class JsonTests(unittest.TestCase):
         self.assertEqual(cluster.from_json(j), m)
 
     def test_mistyped_fields_stay_at_defaults(self):
-        m = cluster.from_json({"proto": "x", "port": -5, "whole": "yes", "rtt_ms": 1e9})
+        m = cluster.from_json(
+            {
+                "proto": "x",
+                "port": -5,
+                "stage_port": 70000,
+                "whole": "yes",
+                "rtt_ms": 1e9,
+            }
+        )
         self.assertEqual(m.proto, 0)
         self.assertEqual(m.port, 0)
+        self.assertEqual(m.stage_port, 0)
         self.assertFalse(m.whole)
         self.assertEqual(m.rtt_ms, 0.0)
+        self.assertEqual(cluster.from_json({"stage_port": -3}).stage_port, 0)
+
+    def test_huge_integers_do_not_overflow(self):
+        huge = b"1" + b"0" * 400
+        m = cluster.parse_cluster(b'{"ram_gb": ' + huge + b', "since": ' + huge + b"}")
+        self.assertIsInstance(m, PeerInfo)
+        self.assertEqual(m.ram_gb, 0.0)
+        self.assertEqual(m.since, 0.0)
 
     def test_parse_cluster_refuses_oversized_deep_and_non_json_bodies(self):
         self.assertIsNone(cluster.parse_cluster(b"[" * 20 + b"]" * 20))

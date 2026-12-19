@@ -182,6 +182,17 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _in_range(v, lo, hi, hi_open=False):
+    """Whether a JSON number is finite and within [lo, hi] (or [lo, hi)).
+    An int is compared as an int, so an arbitrarily long one cannot
+    overflow the way a conversion to float would."""
+    if isinstance(v, int):
+        return lo <= v < hi if hi_open else lo <= v <= hi
+    if not isinstance(v, float) or not math.isfinite(v):
+        return False
+    return lo <= v < hi if hi_open else lo <= v <= hi
+
+
 def from_json(j):
     """The peer record in /cluster JSON. Anything mistyped, out of range
     or missing stays at its default; keys this build does not know go to
@@ -193,15 +204,13 @@ def from_json(j):
     for k, v in j.items():
         if k == "proto":
             m.proto = v if _is_int(v) and -(1 << 30) < v < (1 << 30) else 0
-        elif k == "port":
-            m.port = v if _is_int(v) and 0 <= v <= 65535 else 0
-        elif k == "stage_port":
-            m.stage_port = v if _is_int(v) and -(1 << 30) < v < (1 << 30) else 0
+        elif k in ("port", "stage_port"):
+            setattr(m, k, v if _is_int(v) and 0 <= v <= 65535 else 0)
         elif k in _JSON_NUMBERS:
-            if _is_number(v) and math.isfinite(v) and -1 <= v <= kMaxNum:
+            if _in_range(v, -1, kMaxNum):
                 setattr(m, k, float(v))
         elif k == "since":
-            if _is_number(v) and math.isfinite(v) and 0 <= v < 1e11:
+            if _in_range(v, 0, 1e11, hi_open=True):
                 m.since = float(v)
         elif k == "whole":
             if isinstance(v, bool):
