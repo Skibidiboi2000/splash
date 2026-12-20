@@ -546,7 +546,8 @@ int serveStage(int argc, char **argv) {
   // The head's address is the last argument; the rest is serve-native's.
   const std::string head = argv[argc - 1];
   std::vector<const char *> forwarded(argv, argv + argc - 1);
-  const engine::NativeArguments arguments = engine::parseNativeArguments(int(forwarded.size()), forwarded.data());
+  const engine::NativeArguments arguments =
+      engine::parseNativeArguments(int(forwarded.size()), forwarded.data(), metal::hostUsesApple7Or8());
 
   const size_t colon = head.rfind(':');
   if (colon == std::string::npos || colon == 0)
@@ -574,7 +575,8 @@ int serveStage(int argc, char **argv) {
   if (fd < 0) throw engine::UsageError(why);
 
   engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
-  auto runtime = engine::ServingRuntime::start(std::move(config), [](std::span<const uint8_t>) {}, [] { return 100.0; });
+  auto runtime = engine::ServingRuntime::start(std::move(config), [](std::span<const uint8_t>) {},
+                                               [] { return 100.0; });
   const int status = runtime->modelRuntime().serveStage(fd);
   ::close(fd);
   return status;

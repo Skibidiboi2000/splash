@@ -89,8 +89,8 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
 } // namespace
 
 StreamableWeights streamableWeights(const std::filesystem::path &root, const ModelDescriptor &descriptor,
-                                    gguf::PlanOptions streams, bool apple7Or8, uint32_t splitLo = 0,
-                                    uint32_t splitHi = 0) {
+                                    gguf::PlanOptions streams, bool apple7Or8, uint32_t splitLo,
+                                    uint32_t splitHi) {
   StreamableWeights result = std::visit(
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
