@@ -70,12 +70,16 @@ class StageModel(Protocol):
 class HeadSession:
     """One head's messages on one connection, from its handshake to its end."""
 
-    def __init__(self, conn, model, layers, *, identity="", hello_timeout=60.0):
+    def __init__(
+        self, conn, model, layers, *, identity="", hello_timeout=60.0, on_head=None
+    ):
         self.conn = conn
         self.model = model
         self.layers = layers
         self.identity = identity
         self.hello_timeout = hello_timeout
+        # Called with the head's record ({id, name, port}) as its hello arrives.
+        self.on_head = on_head
         self.held = (0, 0)
 
     def run(self) -> None:
@@ -86,6 +90,8 @@ class HeadSession:
         hello = _json(payload)
         if not isinstance(hello, dict):
             raise HeadLeft("the head's hello is not JSON")
+        if self.on_head is not None:
+            self.on_head({key: hello.get(key) for key in ("id", "name", "port")})
         info = self.info
         if hello.get("query"):
             answer = {
@@ -242,6 +248,10 @@ class StageServer:
     def error(self) -> str:
         return self._error
 
+    def _on_head(self, head) -> None:
+        # The head this stage serves, which its record reports (stage_of).
+        self.head = head
+
     def _say(self, text) -> None:
         if self._on_status is not None:
             self._on_status(text)
@@ -277,6 +287,7 @@ class StageServer:
                 self._layers,
                 identity=self._identity,
                 hello_timeout=self._hello_timeout,
+                on_head=self._on_head,
             )
             session.attach(self._info)
             try:
