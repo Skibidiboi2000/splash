@@ -98,7 +98,14 @@ public:
   // The bytes of one row the split's wire carries: the residual streams, the
   // block output and the injection weights.
   [[nodiscard]] size_t splitRowBytes() const noexcept {
-    return size_t(geometry_.streamWidth() + geometry_.hiddenSize + geometry_.hyperConnections) * sizeof(float);
+    return splitStreamBytes() + splitHiddenBytes() + splitInjectionBytes();
+  }
+  [[nodiscard]] size_t splitStreamBytes() const noexcept {
+    return size_t(geometry_.streamWidth()) * sizeof(float);
+  }
+  [[nodiscard]] size_t splitHiddenBytes() const noexcept { return size_t(geometry_.hiddenSize) * sizeof(float); }
+  [[nodiscard]] size_t splitInjectionBytes() const noexcept {
+    return size_t(geometry_.hyperConnections) * sizeof(float);
   }
 
 private:

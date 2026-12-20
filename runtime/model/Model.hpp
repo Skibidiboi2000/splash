@@ -1057,6 +1057,11 @@ class RuntimeModel : public Model {
 public:
   ~RuntimeModel() override = default;
 
+  // A stage of a layer split: serves the head's messages on `fd` through this
+  // Mac's layers (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md)
+  // until the head leaves or the link ends, and returns the process's exit
+  // status. The default refuses: not every runtime splits.
+  virtual int serveStage(int fd);
   // The fewest rows of each class of prefill chunk whose kernels the start
   // warms (ops::ExecutionPlans::prefillRowClasses, of the target's MoE
   // blocks and relative attention).
@@ -1090,6 +1095,11 @@ public:
     throw std::logic_error("the runtime has no prefill buffers of a dense FFN");
   }
 };
+
+inline int RuntimeModel::serveStage(int fd) {
+  static_cast<void>(fd);
+  throw std::runtime_error("this runtime has no layer split");
+}
 
 } // namespace model
 } // namespace splash

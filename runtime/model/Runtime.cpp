@@ -4569,6 +4569,58 @@ void Runtime::runStagePass(int seq, int pos, uint32_t rows, bool is_prefill) {
   }
 }
 
+int Runtime::serveStage(int fd) {
+  // The handshake: the head says the wire's version and, for a ring, the
+  // layers it assigns; this Mac answers with its record.
+  split::Header h;
+  if (!split::readHeader(fd, &h) || h.op != split::kHello) return 1;
+  std::vector<uint8_t> payload(size_t(h.bytes));
+  if (h.bytes && !split::readExact(fd, payload.data(), payload.size())) return 1;
+  const std::string body(reinterpret_cast<const char *>(payload.data()), payload.size());
+  const size_t at = body.find("\"assign\":[[");
+  if (at == std::string::npos) return 1;
+  const int lo = std::stoi(body.substr(at + 11));
+  const size_t comma = body.find(',', at + 11);
+  const int hi = std::stoi(body.substr(comma + 1));
+  if (lo <= 0 || hi <= lo) return 1;
+  {
+    const std::string answer = "{\"stages\":[{\"name\":\"stage\",\"lo\":" + std::to_string(lo) + ",\"hi\":" +
+                               std::to_string(hi) + ",\"rows\":2048}],\"first\":" + std::to_string(lo) + "}";
+    h.flags = 0;
+    if (!split::writeMessage(fd, h, answer.data(), answer.size())) return 1;
+  }
+  // The rows of a pass, per row: x, y and inj as the target's geometry sizes them.
+  Qwen4ExpTarget *target = dynamic_cast<Qwen4ExpTarget *>(impl_->targetModel.get());
+  if (target == nullptr) return 1;
+  const size_t row = target->splitRowBytes();
+  std::vector<uint8_t> x, y, inj;
+  for (;;) {
+    if (!split::readHeader(fd, &h)) break;
+    std::vector<uint8_t> rows(size_t(h.bytes));
+    if (h.bytes && !split::readExact(fd, rows.data(), rows.size())) break;
+    if (split::isPass(h.op)) {
+      if (rows.size() < size_t(h.rows) * row) break;
+      const size_t xb = size_t(h.rows) * target->splitStreamBytes();
+      const size_t yb = size_t(h.rows) * target->splitHiddenBytes();
+      const size_t ib = size_t(h.rows) * target->splitInjectionBytes();
+      x.assign(rows.begin(), rows.begin() + long(xb));
+      y.assign(rows.begin() + long(xb), rows.begin() + long(xb + yb));
+      inj.assign(rows.begin() + long(xb + yb), rows.end());
+      target->setStageRows({x.data(), y.data(), inj.data()}, {x.data(), y.data(), inj.data()});
+      const bool is_prefill = h.op == split::kPrefill;
+      runStagePass(h.seq, h.pos, uint32_t(h.rows), is_prefill);
+      // Back: a prefill's x alone (its last block's injection applied), a
+      // step's all three.
+      const size_t back = is_prefill ? xb : xb + yb + ib;
+      h.bytes = back;
+      if (!split::writeMessage(fd, h, x.data(), back)) break;
+    } else {
+      if (!split::writeMessage(fd, h, nullptr, 0)) break;
+    }
+  }
+  return 0;
+}
+
 void Runtime::end(uint64_t requestId) {
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
