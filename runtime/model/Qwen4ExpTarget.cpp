@@ -211,6 +211,38 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     stageRowsIn(graph, h, rows, stageIn_.x, stageIn_.y, stageIn_.inj);
     const std::vector<metal::MetalBuffer> outputs = addPrefillLayers(std::span(steps), *this, layers);
     stageRowsOut(graph, h, rows, !chunk.decode, stageOut_.x, stageOut_.y, stageOut_.inj);
+    // The draft's captures of this run's layers, which its head's draft reads:
+    // each capture layer's rows after the state, in capture slot order.
+    if (!stageCaptureLayers_.empty()) {
+      metal::MetalBuffer captured = steps.front().buffers.captured;
+      if (chunk.decode) {
+        // A decode step's captures are the rows of its one lane, in the
+        // decode arena's captured hidden rows.
+        captured = stageDecodeCaptured_;
+      }
+      // The captured rows are a row of every capture's hidden values: slot s
+      // of row r at r * capturedHiddenSize + s * hiddenSize.
+      const uint32_t width = geometry_.hiddenSize, rowWidth = geometry_.capturedHiddenSize();
+      // The slots of the layers this Mac runs: its geometry numbers a capture
+      // slot for every layer of the trunk, those before its run too.
+      const std::vector<uint32_t> slots = stageCaptureSlots_;
+      // Nothing to copy where the pass holds no captured rows (its chunk captures
+      // none: the arena's view is empty).
+      if (!captured.contents() || !stageOut_.captures) return outputs;
+      graph.host([captured, out = stageOut_.captures, width, rowWidth, rows, slots] {
+        // A decode step's captured rows are a lane's of the step, not the
+        // pass's rows of the chunk: at most the rows the arena holds.
+        const uint32_t copy = std::min(rows, slots.empty() ? 0 : uint32_t(SPLASH_TARGET_VERIFY_ROWS));
+        const auto *source = static_cast<const uint8_t *>(captured.contents());
+        auto *destination = static_cast<uint8_t *>(out);
+        for (size_t at = 0; at < slots.size(); ++at)
+          for (uint32_t row = 0; row < copy; ++row) {
+            std::memcpy(destination + (at * uint64_t(rows) + row) * width * sizeof(uint16_t),
+                        source + (uint64_t(row) * rowWidth + uint64_t(slots[at]) * width) * sizeof(uint16_t),
+                        uint64_t(width) * sizeof(uint16_t));
+          }
+      });
+    }
     return outputs;
   }
   return addPrefillLayers(std::span(steps), *this, layers);
@@ -319,7 +351,10 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
-        if (geometry_.draftReadsNextMix && index > lo_) addDraftCapture(step, index - 1, b.normalized);
+        // A stage's run begins at its own first layer, whose capture is the row
+        // before it (the head's last layer's): it writes it too, from the rows
+        // it was sent.
+        if (geometry_.draftReadsNextMix && (index > lo_ || lo_ > 0)) addDraftCapture(step, index - 1, b.normalized);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
         else
@@ -459,8 +494,28 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
   // dispatches after it (the reply's) wait for the work to return. This
   // milestone serves one request at a time on a split, so the head's sequence
   // is the first lane's (0), at its position.
+  // The draft's captures of the stages' layers: their slots' rows, the head's
+  // own capture buffer's, which the hop sends and fills back.
+  std::vector<uint32_t> capture_layers, capture_slots;
+  for (size_t slot = 0; slot < stageCaptureIds_.size(); ++slot)
+    if (stageCaptureIds_[slot] >= hi_) {
+      capture_layers.push_back(stageCaptureIds_[slot]);
+      capture_slots.push_back(uint32_t(slot));
+    }
+  const metal::MetalBuffer captured = step.decode ? step.decode->capturedTargetHidden
+                                                  : step.buffers.captured;
+  const size_t capture_row = size_t(geometry_.hiddenSize) * sizeof(uint16_t);
+  const size_t captures_row_width = size_t(geometry_.capturedHiddenSize()) * sizeof(uint16_t);
+  // Where the pass's first row sits among the chunk's captured rows: the
+  // destination of its first capture, which the stage's own rows count from 0.
+  const uint32_t capture_offset =
+      step.sequences.empty() || !step.sequences.front().captureCount
+          ? 0
+          : step.sequences.front().captures[0].destinationStart;
+  void *captures = captured.contents();
   step.graph.host([event, value, remote, kind, pos, rows, n_pend, lane_cap, tree, laneRows, tree_bytes,
-                   layout_bytes, x, y, inj, xb, yb, ib] {
+                   layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots, captures, capture_row,
+                   captures_row_width, capture_offset] {
     std::mutex mutex;
     std::condition_variable reached;
     bool signaled = false;
@@ -476,7 +531,8 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
     std::vector<uint8_t> layout(layout_bytes);
     if (tree_bytes) std::memcpy(layout.data(), tree.contents(), tree_bytes);
     if (layout_bytes > tree_bytes) std::memcpy(layout.data() + tree_bytes, laneRows.contents(), sizeof(SplashLaneRows));
-    remote->pass(kind, 0, pos, rows, n_pend, lane_cap, layout.data(), layout.size(), x, y, inj, xb, yb, ib);
+    remote->pass(kind, 0, pos, rows, n_pend, lane_cap, layout.data(), layout.size(), x, y, inj, xb, yb, ib,
+                 capture_layers, capture_slots, captures, capture_row, captures_row_width, capture_offset);
   });
 }
 
@@ -680,14 +736,17 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
   const uint32_t lanes = step.lanes;
   // Every lane's PLE history after its accepted path in one dispatch, from
   // the convolution inputs its verify wrote of its rows, by the step's
-  // layout.
+  // layout. A stage holding none of the PLE block keeps no history: its
+  // auxiliary state begins with its layers' pending keys, which a history
+  // write would overwrite.
   const ops::NgramShape shape = ngramShape(geometry_);
   const ops::LayoutRows rows{lanes, step.rows, step.laneCap};
   const Qwen4Scratch scratch = steps_.verifyScratch(rows.rows);
-  ops::NgramEmbedding::addCommit(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, rows.rows, shape.width()),
-                                 std::span(buffers.auxiliaryIn).first(lanes),
-                                 std::span(buffers.auxiliaryOut).first(lanes), buffers.retainedRows, shape,
-                                 buffers.laneRows, rows);
+  if (geometry_.heldPleHistoryBytes())
+    ops::NgramEmbedding::addCommit(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, rows.rows, shape.width()),
+                                   std::span(buffers.auxiliaryIn).first(lanes),
+                                   std::span(buffers.auxiliaryOut).first(lanes), buffers.retainedRows, shape,
+                                   buffers.laneRows, rows);
   // Each lane's blocks its accepted path completes into the index, and its
   // QSA pending keys after the path.
   const uint32_t layers = geometry_.kvLayout.attentionLayers;
@@ -712,9 +771,11 @@ void Qwen4ExpTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuff
   // where the lane retained exactly those rows.
   const ops::NgramShape shape = ngramShape(geometry_);
   const Qwen4Scratch scratch = steps_.verifyScratch(step.rows);
-  ops::NgramEmbedding::addFold(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, step.rows, shape.width()),
-                               buffers.auxiliaryIn, buffers.foldAuxiliary, buffers.retainedRows, shape,
-                               buffers.laneRows, step.rows, rows);
+  // As addStateCommit: a stage keeps no PLE history.
+  if (geometry_.heldPleHistoryBytes())
+    ops::NgramEmbedding::addFold(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, step.rows, shape.width()),
+                                 buffers.auxiliaryIn, buffers.foldAuxiliary, buffers.retainedRows, shape,
+                                 buffers.laneRows, step.rows, rows);
   const uint32_t layers = geometry_.kvLayout.attentionLayers;
   const std::array<uint32_t, 1> anchor{buffers.position};
   const std::array<metal::MetalBuffer, 1> in{steps_.qsaPending(buffers.auxiliaryIn, 0, layers)},

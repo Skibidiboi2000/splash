@@ -334,6 +334,10 @@ public:
   // anchor's row first, metal/abi/VerifyTree.h) waits on the tape.
   void updateLengths(uint32_t lane, QwenLogicalLengths lengths);
   void swapParity(uint32_t lane);
+  // Drops the path a lane's last decode step left pending, as a prefill chunk
+  // over the lane's rows does: a split's stage serves one sequence, whose next
+  // prompt chunk writes its K/V over the path's slots.
+  void clearPendingPath(uint32_t lane);
   void swapDecodeParity(uint32_t lane, uint32_t path);
 
   // Stores committed state into a pooled or newly admitted cache slot while

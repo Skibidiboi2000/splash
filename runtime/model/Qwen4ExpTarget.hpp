@@ -70,6 +70,17 @@ public:
   void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
   // The stages a head sends its rows to: none on a stage or a Mac alone.
   [[nodiscard]] const std::shared_ptr<Remote> &splitRemote() const noexcept { return remote_; }
+  // A stage's draft captures of the layers it runs, which its head's draft
+  // reads: the rows after them go back to the head after the pass's state,
+  // one slot's rows per capture layer, in capture slot order.
+  void setStageCaptures(std::span<const uint32_t> layers, std::span<const uint32_t> slots) {
+    stageCaptureLayers_.assign(layers.begin(), layers.end());
+    stageCaptureSlots_.assign(slots.begin(), slots.end());
+  }
+  // The trunk's layer ids the draft reads, its capture slots' (the draft
+  // layout's, DFlashDraftLayout::targetLayers), which the hop sends the
+  // stages past this Mac's run.
+  void setStageCaptureIds(std::span<const uint32_t> ids) { stageCaptureIds_.assign(ids.begin(), ids.end()); }
   [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
   [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
   // The first trunk layer this Mac holds, lo (QwenTarget::heldLo).
@@ -96,7 +107,13 @@ public:
     void *x = nullptr;
     void *y = nullptr;
     void *inj = nullptr;
+    // The rows of the draft's captures of this run's layers (a row of every
+    // capture's hidden values), one capture layer a slot, in order.
+    void *captures = nullptr;
   };
+  // A stage's decode step captures into the decode arena's rows, which it
+  // holds for its pass's end (setStageRows' out.captures reads them).
+  void setStageDecodeCaptured(metal::MetalBuffer rows) { stageDecodeCaptured_ = std::move(rows); }
   void setStageRows(StageRows in, StageResult out) {
     stageIn_ = in;
     stageOut_ = out;
@@ -204,6 +221,13 @@ private:
   uint32_t lo_ = 0;
   uint32_t hi_ = 0;
   std::shared_ptr<Remote> remote_;
+  // A stage's capture layers of its run (setStageCaptures), ascending, with
+  // each one's capture slot among the trunk's, and the decode arena's captured
+  // hidden rows of a stage's decode step.
+  std::vector<uint32_t> stageCaptureLayers_;
+  std::vector<uint32_t> stageCaptureSlots_;
+  std::vector<uint32_t> stageCaptureIds_;
+  metal::MetalBuffer stageDecodeCaptured_;
   // The hop's event, which the GPU signals and the host step waits for, and
   // its last value (mutable: the hop runs inside a const layer step).
   mutable metal::SharedEvent hopEvent_{};

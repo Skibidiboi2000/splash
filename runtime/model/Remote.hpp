@@ -25,8 +25,16 @@ public:
   // entries and one SplashLaneRows). True once the stages' rows are back in
   // the buffers, false once they are lost (the rows are then garbage; lost()
   // says why).
+  // `captures` is the draft's captures of `capture_layers` layers' rows, each a
+  // row of `capture_row` bytes at its slot (`capture_slots`, one a layer, in
+  // the captured hidden rows of the trunk): sent after the rows for the
+  // stage's runs of those layers, and filled with them back, layer by layer
+  // in order.
   virtual bool pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
-                    size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib) = 0;
+                    size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+                    std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                    void *captures, size_t capture_row, size_t captures_row_width,
+                    uint32_t capture_offset) = 0;
   // A decode step's accepted path: the rows it retained (a mask,
   // metal/abi/VerifyTree.h), which the stages' commit writes.
   virtual void commit(int seq, uint32_t retainedRows) = 0;
@@ -62,7 +70,10 @@ public:
   std::string hello(std::string_view digest, std::span<const std::pair<uint32_t, uint32_t>> assignment);
 
   bool pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
-            size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib) override;
+            size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+            std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+            void *captures, size_t capture_row, size_t captures_row_width,
+            uint32_t capture_offset) override;
   void commit(int seq, uint32_t retainedRows) override {
     control(split::kCommit, seq, -1, 0, int(retainedRows), 0);
   }

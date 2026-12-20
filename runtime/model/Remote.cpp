@@ -148,7 +148,10 @@ bool SocketRemote::exchange(const split::Header &sent, const void *payload, void
 }
 
 bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
-                        size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib) {
+                        size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+                        std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                        void *captures, size_t capture_row, size_t captures_row_width,
+                        uint32_t capture_offset) {
   std::lock_guard<std::mutex> lock(mutex_);
   split::Header h;
   h.op = kind;
@@ -159,10 +162,14 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
   h.a = lane_cap;
   h.b = 0;
   h.id = next_id_++;
-  // The rows as they are, in one payload: x, then y, then inj, then a decode
-  // step's layout (its tree rows and lane rows).
-  const size_t bytes = xb + yb + ib + layout_bytes;
+  // The rows as they are, in one payload: x, then y, then inj, a decode step's
+  // layout (its tree rows and lane rows), then the captures of the layers the
+  // stage runs (the layers' ids in the header's first words, the rows after).
+  const size_t capture_bytes = captures ? capture_layers.size() * size_t(rows) * capture_row : 0;
+  const size_t bytes = xb + yb + ib + layout_bytes + capture_bytes;
   h.bytes = bytes;
+  h.pad[0] = capture_layers.size() > 0 ? capture_layers[0] : 0;
+  h.pad[1] = capture_layers.size() > 1 ? capture_layers[1] : 0;
   if (!lost_.empty() || fd_ < 0) return false;
   if (!split::writeAll(fd_, &h, sizeof h)) {
     lost_ = "the stage stopped answering (the connection failed)";
@@ -172,6 +179,21 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
       (ib && !split::writeAll(fd_, inj, ib)) || (layout_bytes && !split::writeAll(fd_, layout, layout_bytes))) {
     lost_ = "the stage stopped answering (the connection failed)";
     return false;
+  }
+  {
+    // Each capture layer's rows from its slot of the captured hidden rows, a
+    // row of every capture's hidden values: slot s of row r at
+    // r * captures_row_width + s * capture_row (capture_row is one hidden row's).
+    const size_t rowWidth = captures_row_width;
+    auto *source = static_cast<const uint8_t *>(captures);
+    for (size_t at = 0; at < capture_layers.size(); ++at)
+      for (int row = 0; row < rows; ++row)
+        if (!split::writeAll(fd_, source + uint64_t(capture_offset + row) * rowWidth +
+                                       uint64_t(capture_slots[at]) * capture_row,
+                             capture_row)) {
+          lost_ = "the stage stopped answering (the connection failed)";
+          return false;
+        }
   }
   split::Header answer;
   if (!split::readHeader(fd_, &answer)) {
@@ -183,8 +205,9 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
     return false;
   }
   // A prefill comes back as its residual streams alone, its last block's
-  // injection already applied; a step and a verify as all three.
-  const size_t expect = kind == split::kPrefill ? xb : bytes;
+  // injection already applied; a step and a verify as all three (its layout
+  // went out alone); then the captures.
+  const size_t expect = (kind == split::kPrefill ? xb : xb + yb + ib) + capture_bytes;
   if (answer.bytes != expect) {
     lost_ = "the stage sent the wrong number of bytes back";
     return false;
@@ -198,6 +221,17 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
       lost_ = "the stage stopped answering (the connection ended)";
       return false;
     }
+  }
+  {
+    auto *destination = static_cast<uint8_t *>(captures);
+    for (size_t at = 0; at < capture_layers.size(); ++at)
+      for (int row = 0; row < rows; ++row)
+        if (!split::readExact(fd_, destination + uint64_t(capture_offset + row) * captures_row_width +
+                                      uint64_t(capture_slots[at]) * capture_row,
+                              capture_row)) {
+          lost_ = "the stage stopped answering (the connection ended)";
+          return false;
+        }
   }
   return true;
 }

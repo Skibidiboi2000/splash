@@ -646,6 +646,14 @@ struct Runtime::Impl {
   // its lane rows, which the pass writes into its decode arena.
   std::vector<SplashTreeRow> stageTree;
   SplashLaneRows stageLaneRows{};
+  // The draft captures of a stage's pass: its capture layers of the run (with
+  // their slots among the trunk's), the rows the head's wire carried the
+  // stage's back in, and the head's own reply.
+  std::vector<uint32_t> stageCaptureLayers, stageCaptureSlots;
+  std::vector<uint8_t> stageCapturesIn;
+  std::vector<uint8_t> stageCapturesOut;
+  // The captured hidden rows of a stage's decode step, in the decode arena.
+  metal::MetalBuffer stageDecodeCaptured;
 
   // The history's staging (KvHistoryStream) as an elastic pool: a streaming
   // prompt's reservation allocates it, and it goes whole once no prompt
@@ -3812,6 +3820,23 @@ struct Runtime::Impl {
     if (is_prefill) {
       const GdnParityBuffers &in = states.current(lane), &out = states.next(lane);
       const std::vector<uint32_t> tokens(rows, 0);
+      const QwenTargetPrefillBuffers buffers = prefillBuffers(*prefillArena, 0);
+      // The rows' RoPE positions, [pos, pos + rows): the stage's own tables,
+      // as the head writes its chunk's (the head's rows are the same ones).
+      auto *positions =
+          contents<uint32_t>(prefillArena->get(PrefillTensor::TargetPositions, 0), "target RoPE positions");
+      for (uint32_t index = 0; index < rows; ++index) {
+        const std::array<uint32_t, 3> rotary = ropePosition(entry, uint64_t(pos) + index);
+        std::copy(rotary.begin(), rotary.end(), positions + uint64_t{index} * 3);
+      }
+      addRopeTables(graph, prefillArena->get(PrefillTensor::TargetPositions, 0), rows,
+                    prefillArena->get(PrefillTensor::DraftPositions, 0), 0, buffers.ropeCos, buffers.ropeSin,
+                    prefillArena->get(PrefillTensor::DraftRopeCos, 0),
+                    prefillArena->get(PrefillTensor::DraftRopeSin, 0));
+      // The chunk's one sequence: its rows from row 0 (preparePrefill's
+      // lane layout, which the stage's chunk does not go through).
+      *contents<SplashLaneRows>(prefillArena->get(PrefillTensor::LaneLayout, 0), "prompt lane rows") = {
+          0, rows};
       std::array<QwenTargetPrefillSequence, 1> sequences{};
       sequences[0] = {.lane = 0,
                       .rowBegin = 0,
@@ -3827,7 +3852,9 @@ struct Runtime::Impl {
                       .recurrentOut = out.recurrentLayers,
                       .auxiliaryIn = in.auxiliary,
                       .auxiliaryOut = out.auxiliary};
-      const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), sequences, rows, nullptr};
+      // A stage's chunk ends the rows as the head's last layer does, so that the
+      // steps' layer counters are checked; its end writes no head.
+      const QwenTargetPrefillChunk chunk{buffers, sequences, rows, nullptr};
       static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, *reads, layers, nullptr));
     } else {
       // The decode step's layout: the head's lane rows and tree, which the
@@ -3853,10 +3880,30 @@ struct Runtime::Impl {
       decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
       decode.logits = decodeArena->all(DecodeTensor::Logits);
       const QwenLaneMetadata &metadata = states.metadata(lane);
-      decode.currentGdnStates[0] = states.current(lane).stateBase;
-      decode.nextGdnStates[0] = states.next(lane).stateBase;
+      // The draft's captures of this Mac's layers write the arena's captured
+      // hidden rows, which the pass's end sends back.
+      Qwen4ExpTarget *stage = static_cast<Qwen4ExpTarget *>(targetModel.get());
+      stage->setStageDecodeCaptured(decodeArena->all(DecodeTensor::CapturedTargetHidden));
+      // The GDN decode dispatch binds every lane's state buffers: the one
+      // lane's own, repeated, as the head's forward does for a short batch.
+      for (uint32_t at = 0; at < kLaneCount; ++at) {
+        decode.currentGdnStates[at] = states.current(lane).stateBase;
+        decode.nextGdnStates[at] = states.next(lane).stateBase;
+      }
       decode.gdnTapeLanes[0] = {decodeArena->gdnTapeSlot(lane, metadata.activeParity),
                                 decodeArena->gdnTapeSlot(lane, metadata.activeParity ^ 1), metadata.pendingPath};
+      // The step's RoPE tables, its rows' tree depths from the anchor
+      // position (encodeBatchVerifyInput's, the head's rows being the same).
+      if (geometry.target.rotaryPairs) {
+        const std::array<uint32_t, 1> anchors{uint32_t(pos)};
+        ops::RoPE::addTreeTables(graph, decodeArena->batchSlice(DecodeTensor::LaneLayout, 1),
+                                 decodeArena->batchSlice(DecodeTensor::TreeRows, 1), anchors,
+                                 prefillArena->get(PrefillTensor::TargetInverseFrequencies),
+                                 decodeArena->lanesRows(TargetTensor::RopeCos, 1),
+                                 decodeArena->lanesRows(TargetTensor::RopeSin, 1), decode.step,
+                                 geometry.target.ropeScaling.attentionFactor(),
+                                 operators.calibration().simdgroupMma, geometry.target.rotaryPairs);
+      }
       std::array<QwenTargetPrefillSequence, 1> sequences{};
       sequences[0] = {.lane = 0,
                       .chunk = chunkParams(uint64_t(pos), cap, seq.pageTable),
@@ -3871,6 +3918,9 @@ struct Runtime::Impl {
     static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
     reads->end();
     if (is_prefill) {
+      // A prompt chunk writes the lane's whole rows: the path a decode step
+      // before it left pending is gone.
+      states.clearPendingPath(lane);
       states.swapParity(lane);
       QwenLogicalLengths lengths = states.metadata(lane).lengths;
       lengths.targetTokens = end;
@@ -4802,7 +4852,20 @@ int Runtime::serveStage(int fd) {
   // The rows of a pass, per row: x, y and inj as the target's geometry sizes them.
   Qwen4ExpTarget *target = dynamic_cast<Qwen4ExpTarget *>(impl_->targetModel.get());
   if (target == nullptr) return 1;
+  // The draft's captures of this run's layers, whose rows go back to the head
+  // (its draft reads them): the slots the geometry gives them.
+  impl_->stageCaptureLayers.clear();
+  impl_->stageCaptureSlots.clear();
+  for (size_t slot = 0; slot < impl_->geometry.draft.targetLayerIds().size(); ++slot) {
+    const uint32_t layer = impl_->geometry.draft.targetLayerIds()[slot];
+    if (layer < uint32_t(lo) || layer >= uint32_t(hi)) continue;
+    impl_->stageCaptureLayers.push_back(layer);
+    impl_->stageCaptureSlots.push_back(uint32_t(slot));
+  }
+  target->setStageCaptures(impl_->stageCaptureLayers, impl_->stageCaptureSlots);
+  target->setStageCaptureIds(impl_->geometry.draft.targetLayerIds());
   const size_t row = target->splitRowBytes();
+  const size_t capture_row = size_t(impl_->geometry.target.hiddenSize) * sizeof(uint16_t);
   std::vector<uint8_t> x, y, inj, back;
   for (;;) {
     if (!split::readHeader(fd, &h)) break;
@@ -4810,14 +4873,33 @@ int Runtime::serveStage(int fd) {
     if (h.bytes && !split::readExact(fd, rows.data(), rows.size())) break;
     if (split::isPass(h.op)) {
       if (rows.size() < size_t(h.rows) * row) break;
+      // The capture layers the head sent (its header's first words), of which
+      // this Mac runs those it holds.
+      uint32_t sent[2] = {h.pad[0], h.pad[1]};
+      std::vector<uint32_t> captureLayers;
+      for (const uint32_t layer : sent)
+        if (layer && layer >= uint32_t(lo) && layer < uint32_t(hi)) captureLayers.push_back(layer);
+      impl_->stageCaptureLayers = captureLayers;
+      impl_->stageCaptureSlots.clear();
+      for (const uint32_t layer : captureLayers)
+        for (size_t slot = 0; slot < impl_->geometry.draft.targetLayerIds().size(); ++slot)
+          if (impl_->geometry.draft.targetLayerIds()[slot] == layer) impl_->stageCaptureSlots.push_back(uint32_t(slot));
       const size_t xb = size_t(h.rows) * target->splitStreamBytes();
       const size_t yb = size_t(h.rows) * target->splitHiddenBytes();
       const size_t ib = size_t(h.rows) * target->splitInjectionBytes();
       x.assign(rows.begin(), rows.begin() + long(xb));
       y.assign(rows.begin() + long(xb), rows.begin() + long(xb + yb));
       inj.assign(rows.begin() + long(xb + yb), rows.begin() + long(xb + yb + ib));
-      target->setStageRows({x.data(), y.data(), inj.data()}, {x.data(), y.data(), inj.data()});
+      // The head's captures of the layers this Mac runs, after the rows and
+      // the layout: each capture layer's rows, which the pass's end copies out.
       const bool is_prefill = h.op == split::kPrefill;
+      const size_t layoutBytes =
+          is_prefill ? 0 : size_t(h.rows) * sizeof(SplashTreeRow) + sizeof(SplashLaneRows);
+      const size_t captureBytes = captureLayers.size() * size_t(h.rows) * capture_row;
+      impl_->stageCapturesIn.assign(rows.begin() + long(xb + yb + ib + layoutBytes), rows.end());
+      impl_->stageCapturesOut.assign(captureBytes, 0);
+      target->setStageRows({x.data(), y.data(), inj.data()},
+                           {x.data(), y.data(), inj.data(), impl_->stageCapturesOut.data()});
       // A decode step's layout follows the rows: its tree rows, then its lane
       // rows.
       impl_->stageTree.clear();
@@ -4839,13 +4921,14 @@ int Runtime::serveStage(int fd) {
         continue;
       }
       // Back: a prefill's x alone (its last block's injection applied), a
-      // step's all three.
+      // step's all three, and the captures after them.
       back.clear();
       back.insert(back.end(), x.begin(), x.end());
       if (!is_prefill) {
         back.insert(back.end(), y.begin(), y.end());
         back.insert(back.end(), inj.begin(), inj.end());
       }
+      back.insert(back.end(), impl_->stageCapturesOut.begin(), impl_->stageCapturesOut.end());
       h.bytes = back.size();
       if (!split::writeMessage(fd, h, back.data(), back.size())) break;
     } else if (h.op == split::kCommit) {
