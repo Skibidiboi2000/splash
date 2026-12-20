@@ -13,6 +13,8 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -79,7 +81,8 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
                                metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                uint32_t prefillChunks)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
-      steps_(weights, geometry_, backend, prefillChunks) {
+      steps_(weights, geometry_, backend, prefillChunks), hi_(geometry.layers) {
+  setSplit(0, geometry.layers, nullptr);
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   const LayerLoop loop = weights.layout.loop();
@@ -96,6 +99,19 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
 }
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
+
+void Qwen4ExpTarget::setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote) {
+  const uint32_t layers = geometry_.layers;
+  if (lo > hi || hi > layers)
+    throw std::invalid_argument("a split's layers are a run of the model's");
+  if (lo != 0 && remote)
+    throw std::invalid_argument("a stage (layers after the head's) sends nothing on");
+  if (lo == 0 && hi < layers && !remote)
+    throw std::invalid_argument("a head with layers left over needs the Macs that run them");
+  lo_ = lo;
+  hi_ = hi;
+  remote_ = std::move(remote);
+}
 
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
@@ -177,7 +193,9 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
-  const bool next = index + 1 < applications_.size();
+  // A head hands its rows off after this layer: they are complete before the
+  // hop, so the combine runs here (Remote::pass reads them).
+  const bool next = index + 1 < applications_.size() && index + 1 != hi_;
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
   return step.decode && !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
@@ -312,6 +330,11 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+  // The head's last layer: the rows go to the Macs that run the rest, and
+  // come back after their layers. The GPU signals the event once this
+  // command's work is done; the hop runs on the CPU while the GPU waits,
+  // never inside a GPU wait a slow network could time out.
+  if (remote_ && index + 1 == hi_) addHop(step);
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
@@ -324,6 +347,47 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   forEachPrefillCapture(step, index, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t rows) {
     addStreamCapture(step.graph, geometry_, slot, rowsOf<float>(h.streams, source, rows, geometry_.streamWidth()),
                      step.buffers.captured, destination, rows);
+  });
+}
+
+// The head's hop: the command signals an event once its work is done, the
+// host step waits for that on the CPU, sends the rows' state to the stages
+// and writes theirs back into the same buffers.
+void Qwen4ExpTarget::addHop(PrefillStep &step) const {
+  if (!hopEvent_) hopEvent_ = backend_.newSharedEvent();
+  const uint64_t value = ++hopValue_;
+  const metal::SharedEvent event = hopEvent_;
+  const std::shared_ptr<Remote> remote = remote_;
+  void *x = step.scratch.streams.contents();
+  void *y = step.scratch.branch.contents();
+  void *inj = step.scratch.weights.contents();
+  const int rows = static_cast<int>(step.rows);
+  const size_t xb = step.rows * geometry_.streamWidth() * sizeof(float);
+  const size_t yb = step.rows * geometry_.hiddenSize * sizeof(float);
+  const size_t ib = step.rows * geometry_.hyperConnections * sizeof(float);
+  const split::Op kind = step.decode ? split::kStep : split::kPrefill;
+  const int pos = step.sequences.empty() ? 0 : static_cast<int>(step.sequences.front().rowBegin);
+  const int n_pend = step.decode ? static_cast<int>(step.decode->step.rows) : 0;
+  step.graph.signal(event, value);
+  // The host step runs while the GPU is held at the wait: its work waits for
+  // the GPU's own signal (the event's notify), then does the hop, and the
+  // dispatches after it (the reply's) wait for the work to return. This
+  // milestone serves one request at a time on a split, so the head's sequence
+  // is the first lane's (0), at its position.
+  step.graph.host([event, value, remote, kind, pos, rows, n_pend, x, y, inj, xb, yb, ib] {
+    std::mutex mutex;
+    std::condition_variable reached;
+    bool signaled = false;
+    event.notify(value, [&mutex, &reached, &signaled] {
+      std::lock_guard<std::mutex> lock(mutex);
+      signaled = true;
+      reached.notify_all();
+    });
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      reached.wait(lock, [&signaled] { return signaled; });
+    }
+    remote->pass(kind, 0, pos, rows, n_pend, -1, 0, x, y, inj, xb, yb, ib);
   });
 }
 

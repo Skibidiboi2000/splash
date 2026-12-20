@@ -11,6 +11,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
+#include "model/Qwen4ExpTarget.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -787,6 +788,14 @@ struct Runtime::Impl {
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
+    // A split (RuntimeContext::splitLo/High/Remote): this Mac's run of layers,
+    // and, for a head, the Macs that run the rest.
+    if (auto *qwen4 = dynamic_cast<Qwen4ExpTarget *>(targetModel.get())) {
+      const uint32_t hi = value.splitHi ? value.splitHi : geometry.target.layers;
+      qwen4->setSplit(value.splitLo, hi, value.splitRemote);
+    } else if (value.splitLo || value.splitHi || value.splitRemote) {
+      throw std::invalid_argument("only the Qwen4 target splits across Macs");
+    }
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(

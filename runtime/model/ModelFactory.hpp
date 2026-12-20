@@ -5,6 +5,7 @@
 #include "ExpertChunkLayout.hpp"
 #include "GgufImage.hpp"
 #include "ModelDescriptor.hpp"
+#include "Remote.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "VisionLoader.hpp"
@@ -148,6 +149,12 @@ struct RuntimeContext final {
   // The lanes its arenas hold, the most requests it runs at once, as its
   // start chose them (QwenTargetGeometry::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // A model split across Macs (Qwen4ExpTarget::setSplit): the trunk layers
+  // this Mac holds, [lo, hi), hi zero for every layer, and the Remote to the
+  // stages the head sends its rows to, if this Mac is a head.
+  uint32_t splitLo = 0;
+  uint32_t splitHi = 0;
+  std::shared_ptr<Remote> splitRemote{};
 };
 
 // What the step costs a start's decode warmups measure follow

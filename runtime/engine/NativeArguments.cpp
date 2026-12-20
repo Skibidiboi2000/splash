@@ -197,6 +197,16 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "always")
         throw UsageError("--kv-spill requires always");
       result.kvSpillAlways = true;
+    } else if (option == "--split-lo" || option == "--split-hi") {
+      uint32_t layers = 0;
+      if (!parsePositive(value, layers))
+        throw UsageError(std::string(option) + " requires a positive layer count");
+      (option == "--split-lo" ? result.splitLo : result.splitHi) = layers;
+    } else if (option == "--split-peer") {
+      int fd = -1;
+      if (!parsePositive(value, fd))
+        throw UsageError("--split-peer requires a positive file descriptor");
+      result.splitPeer = fd;
     } else if (option == "--ane") {
       if (value != "on" && value != "off")
         throw UsageError("--ane requires on or off");

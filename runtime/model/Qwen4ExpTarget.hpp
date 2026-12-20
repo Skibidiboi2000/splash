@@ -10,8 +10,10 @@
 
 #include "model/Qwen4Steps.hpp"
 #include "model/QwenTarget.hpp"
+#include "model/Remote.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -60,6 +62,15 @@ public:
   // order.
   [[nodiscard]] std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const override;
 
+  // ---- a model split across Macs by layers ----
+  // This Mac holds trunk layers [lo, hi); the head (lo 0) keeps the
+  // embedding, the PLE block, the final mix and the head, and sends the rows'
+  // state to the other Macs at the end of its layers, where they run theirs
+  // and send it back (remote, null on a stage and on a Mac that runs alone).
+  void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
+  [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
+  [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
+
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
   friend class QwenTarget;
@@ -88,6 +99,8 @@ private:
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
+  // A head's hand-off after its last layer (addPrefillExperts).
+  void addHop(PrefillStep &step) const;
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
   // A step's mix of the streams through `hyper` into `output` and, when it
@@ -143,6 +156,14 @@ private:
   std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
+  // The split (setSplit): the layers held here, and the other Macs of a head.
+  uint32_t lo_ = 0;
+  uint32_t hi_ = 0;
+  std::shared_ptr<Remote> remote_;
+  // The hop's event, which the GPU signals and the host step waits for, and
+  // its last value (mutable: the hop runs inside a const layer step).
+  mutable metal::SharedEvent hopEvent_{};
+  mutable uint64_t hopValue_ = 0;
 };
 
 } // namespace splash::model

@@ -1,0 +1,117 @@
+#pragma once
+
+// The layer split's wire (docs/superpowers/plans/2026-12-20-two-mac-layer-split),
+// the native side of server/stage_wire.py: a 64-byte little-endian header and a
+// payload, shared by the head's Remote and a stage's server. A pass's payload is
+// its rows of the residual streams (x), the block output (y) and the injection
+// weights (inj), as the layers read and write them.
+
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+
+namespace splash::model::split {
+
+inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
+inline constexpr uint16_t kWireProto = 1;
+
+// A pass's op is its kind; the rest are the head's control messages.
+enum Op : uint16_t {
+  kHello = 1,
+  kStep = 2,
+  kPrefill = 3,
+  kVerify = 4,
+  kNewSeq = 10,
+  kGrow = 11,
+  kDropKv = 12,
+  kReset = 13,
+  kNewCkpt = 14,
+  kSave = 15,
+  kRestore = 16,
+  kFlush = 17,
+  kRope = 18,
+  kPing = 19,
+};
+inline constexpr uint16_t kFail = 1; // a header's flag: the stage could not do it
+
+// magic, op, flags, id, seq, pos, rows, n_pend, a, b, reserved, bytes, pad[4]
+struct Header {
+  uint32_t magic = kMagic;
+  uint16_t op = 0, flags = 0;
+  uint32_t id = 0;
+  int32_t seq = -1, pos = 0, rows = 0, n_pend = 0, a = 0, b = 0;
+  uint32_t reserved = 0;
+  uint64_t bytes = 0;
+  uint32_t pad[4] = {};
+};
+static_assert(sizeof(Header) == 64, "the split's header is 64 bytes");
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the split's wire is little-endian");
+
+inline bool isPass(uint16_t op) { return op == kStep || op == kPrefill || op == kVerify; }
+
+// Exactly n bytes, or fewer at the end.
+inline bool readExact(int fd, void *data, size_t n) {
+  auto *p = static_cast<uint8_t *>(data);
+  while (n > 0) {
+    const ssize_t r = ::read(fd, p, n);
+    if (r <= 0) {
+      if (r < 0 && errno == EINTR) continue;
+      return false;
+    }
+    p += r;
+    n -= size_t(r);
+  }
+  return true;
+}
+
+inline bool writeAll(int fd, const void *data, size_t n) {
+  const auto *p = static_cast<const uint8_t *>(data);
+  while (n > 0) {
+    const ssize_t w = ::write(fd, p, n);
+    if (w <= 0) {
+      if (w < 0 && errno == EINTR) continue;
+      return false;
+    }
+    p += w;
+    n -= size_t(w);
+  }
+  return true;
+}
+
+// One header; false at the end (errno set for a broken one).
+inline bool readHeader(int fd, Header *h) {
+  if (!readExact(fd, h, sizeof *h)) return false;
+  return h->magic == kMagic;
+}
+
+// A header and its payload (up to `limit` bytes; nullptr reads and drops it).
+inline bool readMessage(int fd, Header *h, void *payload, size_t limit = 1u << 30) {
+  if (!readHeader(fd, h)) return false;
+  if (h->bytes > limit) return false;
+  if (payload == nullptr) {
+    uint8_t scratch[65536];
+    uint64_t left = h->bytes;
+    while (left > 0) {
+      const size_t n = size_t(std::min<uint64_t>(left, sizeof scratch));
+      if (!readExact(fd, scratch, n)) return false;
+      left -= n;
+    }
+    return true;
+  }
+  return readExact(fd, payload, size_t(h->bytes));
+}
+
+inline bool writeMessage(int fd, const Header &h, const void *payload, size_t bytes) {
+  Header out = h;
+  out.magic = kMagic;
+  out.bytes = bytes;
+  if (!writeAll(fd, &out, sizeof out)) return false;
+  return bytes == 0 || writeAll(fd, payload, bytes);
+}
+
+} // namespace splash::model::split
