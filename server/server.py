@@ -1731,7 +1731,10 @@ def _native_command(
     ]
     if args.stage:
         command.extend(("--split-lo", str(split_lo), "--split-hi", str(args.split_hi)))
-        command.append(args.stage)
+        # The engine listens for the head at this Mac's address of the stage
+        # (args.split, set as the stage's listener takes the head's
+        # connection), not at the head's own.
+        command.append(args.split[0] if args.split else args.stage)
     elif args.split:
         command.extend(
             (
@@ -1912,6 +1915,10 @@ def _start_stage(args, server, model_root, held):
         if args.stage
         else (discovery.lan_address() or "127.0.0.1", port)
     )
+    # The address the head reaches this stage at, as the head's connection came
+    # to it (the listener's local address), else this Mac's on the local
+    # network.
+    advertised_host = ""
     info = stage_server.StageInfo(
         name=socket.gethostname().removesuffix(".local"), lo=0, hi=0, rows=2048
     )
@@ -1925,10 +1932,11 @@ def _start_stage(args, server, model_root, held):
         if started:
             return
         args.split_lo, args.split_hi = int(lo), int(hi)
-        # The engine connects to this stage's own listener, where the head's
-        # connection is passed on to it (the head reaches the stage, and the
-        # stage's engine is the other end of the same port).
-        args.split = [f"127.0.0.1:{listener.bound_port}"]
+        # The engine listens for the head on this Mac's address of the stage
+        # port, where the head reached the listener (the head's connection
+        # names it), else on the local network's address.
+        host = listener.local_address() or discovery.lan_address() or "127.0.0.1"
+        args.split = [f"{host}:{listener.bound_port}"]
         running = engine_runtime.MultiplexedRuntime(
             _native_command(args, held), pending_limit=args.queue_size
         )

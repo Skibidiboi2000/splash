@@ -255,6 +255,17 @@ class StageServer:
     def error(self) -> str:
         return self._error
 
+    def local_address(self) -> str:
+        """This Mac's address of the connection being served, as the head
+        reached it (the listener's port on its network); "" with none."""
+        conn = self._conn
+        if conn is None:
+            return ""
+        try:
+            return str(conn.getsockname()[0])
+        except OSError:
+            return ""
+
     def _on_head(self, head) -> None:
         # The head this stage serves, which its record reports (stage_of).
         self.head = head
