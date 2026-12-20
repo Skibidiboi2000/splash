@@ -246,7 +246,7 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           layer.mixer = readQwenMixer(file, format, layout, fullAttention);
           if (fullAttention) layer.indexer = readIndexer(file, format, layout);
           layer.ffnHyper = readHyper(file, format, layout, true, "ffn-hyper");
-          layer.ffn = readMoeBlock(file, layout, experts, index);
+          layer.ffn = readMoeBlock(file, layout, experts, loader.expertBlock(index));
           if (index == layout.pleLayer) {
             Qwen4PleWeights ple;
             ple.key = format.projection(file, streams, layout.pleWidth(), "ple-key");
@@ -275,18 +275,22 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           file.finish();
           result.files.push_back(file.record());
         }
-        if (std::optional<TargetImages::StreamedTable> table = loader.streamTable()) {
-          if (table->store->table().rows != result.pleHash.tableRows)
-            throw WeightStoreError("the PLE table does not match its hash");
-          result.streamedTable = std::move(table->store);
-          result.pleFormat = table->format;
-          result.files.push_back(std::move(table->record));
-        } else {
-          WeightFile file = loader.table();
-          result.pleTable = readBlockEmbedding(file, static_cast<uint32_t>(result.pleHash.tableRows),
-                                               layout.pleHeadDimension, "ple-table");
-          file.finish();
-          result.files.push_back(file.record());
+        // The PLE table only where the PLE block is held: a stage after it
+        // holds neither (the head reads the tokens).
+        if (layout.pleLayer >= first && layout.pleLayer < last) {
+          if (std::optional<TargetImages::StreamedTable> table = loader.streamTable()) {
+            if (table->store->table().rows != result.pleHash.tableRows)
+              throw WeightStoreError("the PLE table does not match its hash");
+            result.streamedTable = std::move(table->store);
+            result.pleFormat = table->format;
+            result.files.push_back(std::move(table->record));
+          } else {
+            WeightFile file = loader.table();
+            result.pleTable = readBlockEmbedding(file, static_cast<uint32_t>(result.pleHash.tableRows),
+                                                 layout.pleHeadDimension, "ple-table");
+            file.finish();
+            result.files.push_back(file.record());
+          }
         }
         if (adapter) {
           WeightFile file = adapter->open();

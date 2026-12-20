@@ -775,8 +775,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // A Mac of a layer split holds a run of layers (a head the first ones): its
   // KV and state are the layouts of those layers alone, as a model of that
   // many would plan them.
+  const auto heldLayout = [&](auto layout) {
+    layout.splitLo = config.splitLo;
+    layout.splitHi = config.splitHi;
+    return layout;
+  };
   if (config.splitLo || config.splitHi)
-    std::visit([&](auto layout) { stateLayout.target = layout.gdnStateLayout(); }, config.model.target);
+    std::visit([&](auto layout) { stateLayout.target = heldLayout(layout).gdnStateLayout(); }, config.model.target);
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
   const uint64_t stateBytes = stateLayout.cachedBytes();
@@ -813,7 +818,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // and whether its KV file opened.
   kv::Layout kvLayout = config.model.targetKvLayout;
   if (config.splitLo || config.splitHi)
-    std::visit([&](auto layout) { kvLayout = layout.kvLayout(); }, config.model.target);
+    std::visit([&](auto layout) { kvLayout = heldLayout(layout).kvLayout(); }, config.model.target);
   kvLayout.format = config.kvFormat;
   // How the KV tier lays a block out in its slots, a file for each of its
   // components, and so the slots' size, the parts' together a block's.

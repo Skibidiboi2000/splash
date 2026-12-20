@@ -57,7 +57,8 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
                                    gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
-                   [planned] { planned->source.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
+                   [planned] { planned->source.checkUnchanged(); },
+                   {plan.layerLo, plan.layerHi ? plan.layerHi : plan.layerImages}, plan.firstMoeLayer,
                    std::move(table), experts, weights),
       planned_(std::move(planned)), layerLo_(plan.layerLo), layerHi_(plan.layerHi ? plan.layerHi : plan.layerImages) {
   const gguf::PlanOptions options = readingValues(planOptions());

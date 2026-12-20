@@ -707,8 +707,10 @@ protected:
     // stage's rows come from its head, their inputs already written.
     if (!range.first && base == 0)
       for (Step &step : steps) layers.addPrefillBegin(step);
+    // The layers before this pass's, by the trunk's kinds: a stage's count
+    // of its own layers from its first one.
     for (uint32_t index = 0; index < range.first; ++index)
-      for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
+      for (Step &step : steps) ++(geometry_.isFullAttentionLayer(index) ? step.attentionLayer : step.gdnLayer);
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
