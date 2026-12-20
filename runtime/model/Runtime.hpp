@@ -69,6 +69,15 @@ public:
   [[nodiscard]] uint32_t prefillTailAlignment() const noexcept override;
   void end(uint64_t requestId) override;
 
+  // A stage's pass (a split's lo > 0): one command over this Mac's layers for
+  // the head's sequence `seq`, at `pos` with `rows` rows, whose state the
+  // target's stage hooks copy in and out. `prefill` says whether it is a
+  // prompt chunk (the rows' history is written) or a decode step.
+  void runStagePass(int seq, int pos, uint32_t rows, bool prefill);
+  // The bytes of one row the split's wire carries: the residual streams, the
+  // block output and the injection weights.
+  [[nodiscard]] size_t splitRowBytes() const noexcept;
+
   [[nodiscard]] std::vector<uint32_t> prefillRowClasses() const override;
   [[nodiscard]] std::string activationsDescription(uint32_t contextTokens) const override;
   [[nodiscard]] WarmupStepResult warmupPrefill(uint32_t rows) override;

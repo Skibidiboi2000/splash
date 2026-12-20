@@ -4536,6 +4536,44 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
   return std::nullopt;
 }
 
+size_t Runtime::splitRowBytes() const noexcept {
+  const QwenTargetGeometry &target = impl_->geometry.target;
+  return size_t(target.streamWidth() + target.hiddenSize + target.hyperConnections) * sizeof(float);
+}
+
+void Runtime::runStagePass(int seq, int pos, uint32_t rows, bool is_prefill) {
+  // The head's sequence as this Mac's request: one lane, the rows at pos.
+  const uint64_t requestId = uint64_t(seq) + 1;
+  if (!impl_->requests.contains(requestId)) {
+    std::vector<uint32_t> prompt(size_t(pos) + rows, 0);
+    ModelRequest request;
+    request.id = requestId;
+    request.prompt = prompt;
+    request.maxNewTokens = 0;
+    if (!begin(request).granted()) throw std::runtime_error("a split's stage has no lane");
+    Impl::Request &entry = impl_->request(requestId);
+    entry.promptComplete = true;
+    entry.promptTokens = uint32_t(prompt.size());
+  }
+  // One pass over this Mac's layers: the target runs them on the rows the
+  // stage hooks copied in, and the history writes as a prompt's does.
+  BatchPlan plan{.kind = is_prefill ? WorkKind::Prefill : WorkKind::Decode, .items = {{requestId, rows}},
+                 .passes = 1};
+  std::vector<ModelBatchItem> items(1);
+  items[0].requestId = requestId;
+  items[0].tokenCount = rows;
+  items[0].logicalPosition = uint64_t(pos);
+  if (is_prefill) {
+    const std::vector<ModelStepResult> results = prefill(plan, items);
+    for (const ModelStepResult &result : results)
+      if (!result.failure.empty()) throw std::runtime_error(result.failure);
+  } else {
+    const std::vector<ModelStepResult> results = decode(plan, items);
+    for (const ModelStepResult &result : results)
+      if (!result.failure.empty()) throw std::runtime_error(result.failure);
+  }
+}
+
 void Runtime::end(uint64_t requestId) {
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
