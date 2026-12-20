@@ -261,7 +261,9 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           file.finish();
           result.files.push_back(file.record());
         }
-        {
+        // The head's images only on the Mac that runs the head: a stage after
+        // it holds no mix, head or embedding (its head runs them after the hop).
+        if (first == 0) {
           WeightFile file = loader.head();
           result.finalHyper = readHyper(file, format, layout, false, "final-hyper");
           result.logitsProjection = format.projection(file, layout.vocabularySize, layout.hiddenSize, "logits");
@@ -269,7 +271,7 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           file.finish();
           result.files.push_back(file.record());
         }
-        {
+        if (first == 0) {
           WeightFile file = loader.embedding();
           result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
           file.finish();

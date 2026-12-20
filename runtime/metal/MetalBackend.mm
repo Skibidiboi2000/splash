@@ -1,4 +1,5 @@
 #import "MetalBackend.hpp"
+#include <execinfo.h>
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
 #include "Residency.hpp"
@@ -2601,8 +2602,12 @@ MetalBuffer MetalBackend::reserveBuffer(uint64_t bytes,
                                         std::string_view label,
                                         BufferReach reach) {
     checkOperation();
-    if (!bytes)
+    if (!bytes) {
+        void *frames[24];
+        const int count = backtrace(frames, 24);
+        backtrace_symbols_fd(frames, count, 2);
         throw MetalBackendError("Metal buffer size must be positive: " + std::string(label));
+    }
     if (bytes > impl_->capabilities.maxBufferLengthBytes) {
         throw MetalBackendError("Metal buffer exceeds maxBufferLength");
     }

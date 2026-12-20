@@ -1203,6 +1203,10 @@ void ImageBuilder::expertScales(uint64_t experts, const std::array<ExpertScales,
 }
 
 Image ImageBuilder::finish() {
+  // The descriptors' bytes, in plan order, for a reader of the reserved image.
+  for (const Fill &fill : image_.fills)
+    if (fill.bytes.size() == GgufTensorDescriptor::kBytes)
+      image_.descriptors.insert(image_.descriptors.end(), fill.bytes.begin(), fill.bytes.end());
   image_.bytes = alignWeightOffset(cursor_);
   image_.residentBytes = alignWeightOffset(residentCursor_);
   return std::move(image_);
