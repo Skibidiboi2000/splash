@@ -13,6 +13,8 @@ from server.errors import APIError
 class PeerHandler(BaseHTTPRequestHandler):
     requests = []
     delay = 0.05
+    # Seconds before the first byte of the answer: the peer generating.
+    think = 0.0
 
     def log_message(self, *a):
         pass
@@ -21,7 +23,10 @@ class PeerHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n)
         PeerHandler.requests.append((self.command, self.path, dict(self.headers), body))
-        if json.loads(body).get("stream"):
+        stream = json.loads(body).get("stream")
+        # As a real engine does: nothing goes out until generation starts.
+        time.sleep(self.think)
+        if stream:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -44,9 +49,18 @@ class PeerHandler(BaseHTTPRequestHandler):
 
 def start_peer():
     PeerHandler.requests.clear()
+    PeerHandler.think = 0.0
     server = ThreadingHTTPServer(("127.0.0.1", 0), PeerHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, server.server_address[1]
+
+
+def start_thinking_peer(think):
+    """A peer that takes `think` seconds to start answering; the connect
+    timeout must not cut it, only the generation-scale one."""
+    server, port = start_peer()
+    PeerHandler.think = think
+    return server, port
 
 
 class FakeBrowser:
@@ -114,6 +128,52 @@ class RouterTests(unittest.TestCase):
         )
         self.assertTrue(done.wait(2))
         self.assertEqual(chunks, [b"data: chunk1\n\n", b"data: chunk2\n\n"])
+
+    def test_a_slow_whole_reply_outlives_the_connect_timeout(self):
+        # A non-streamed reply writes its headers only after the whole
+        # generation: a peer decoding ~4 s must still be relayed, where the
+        # 3 s connect timeout used to cut it with a 503.
+        self.assertLess(router_mod.CONNECT_SECONDS, 4.0)
+        server, port = start_thinking_peer(4.0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        seen = {"body": b""}
+        r.forward(
+            "POST",
+            "/v1/chat/completions",
+            {"Content-Type": "application/json"},
+            b'{"messages":[]}',
+            on_headers=lambda s, h: seen.update(status=s),
+            on_chunk=lambda chunk: seen.update(body=seen["body"] + chunk),
+            on_done=lambda err: seen.update(err=err),
+        )
+        self.assertEqual(seen["status"], 200)
+        self.assertEqual(seen["body"], b'{"ok":true}')
+        self.assertIsNone(seen["err"])
+
+    def test_a_stream_whose_first_chunk_is_slow_still_relays(self):
+        # The wait for headers is the wait for the first token: a streamed
+        # reply that takes more than the connect timeout to start is relayed.
+        self.assertLess(router_mod.CONNECT_SECONDS, 4.0)
+        server, port = start_thinking_peer(4.0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        chunks = []
+        result = {}
+        r.forward(
+            "POST",
+            "/v1/chat/completions",
+            {"Content-Type": "application/json"},
+            b'{"stream":true}',
+            on_headers=lambda s, h: result.update(status=s),
+            on_chunk=chunks.append,
+            on_done=lambda e: result.update(err=e),
+        )
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(chunks, [b"data: chunk1\n\n", b"data: chunk2\n\n"])
+        self.assertIsNone(result["err"])
 
     def test_no_peer_raises_503_with_api_error_shape(self):
         r = router_mod.Router(FakeBrowser([]), "qwen3.8-27b:4bit", False)

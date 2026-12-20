@@ -380,7 +380,9 @@ and the server keeps looking. `--local` runs the model on this Mac anyway;
 `--cluster-route` (or `SPLASH_CLUSTER_ROUTE=1`) routes whenever another server
 runs the model whole, even if this Mac could. `--private` keeps a server out
 of all of it: it advertises nothing, answers no `GET /cluster` (404) and
-sends no request elsewhere, as a loopback `--host` does.
+sends no request elsewhere. A loopback `--host` (the default) still answers
+`GET /cluster`, but is not advertised, so the other Macs neither list it nor
+route requests to it.
 
 Many Wi-Fi networks do not pass Bonjour between computers. Name the other
 Macs by address instead: `--peer HOST[:PORT]` (port 8000 unless given) on

@@ -18,17 +18,27 @@ import http.client
 import queue
 import socket
 import threading
+import time
 
 from . import cluster
 from .errors import APIError
 
-# The longest a streaming reply may stay silent between chunks, and the
-# longest a whole reply may take once its headers arrived.
+# The longest reaching the peer may take, the longest wait for its reply's
+# headers, the longest a streaming reply may stay silent between chunks,
+# and the longest a whole reply may take once its headers arrived.
+CONNECT_SECONDS = 3.0
+HEADER_WAIT_SECONDS = 600.0
 STREAM_IDLE_SECONDS = 600.0
 WHOLE_REPLY_SECONDS = 3600.0
 
 # The seconds a client is invited to wait before retrying a refusal.
 _RETRY_AFTER = 10
+
+# The seconds a peer that failed a forward is passed over for, doubled per
+# failure in a row and capped at the longest, so a peer that answers
+# discovery but errors on every request is not paid a timeout per request.
+_BACKOFF_SECONDS = 2.0
+_BACKOFF_MAX_SECONDS = 30.0
 
 # Request headers that belong to one connection, not to the request, and
 # so are not passed on (the same skip list as kapitsa's route.cpp).
@@ -113,6 +123,8 @@ class Router:
         self._last: cluster.PeerInfo | None = None
         self._closed = False
         self._forwards: set[Forward] = set()
+        # (host, port) -> (failures in a row, seconds to skip it until).
+        self._backoff: dict[tuple[str, int], tuple[int, float]] = {}
 
     @property
     def closed(self) -> bool:
@@ -121,16 +133,40 @@ class Router:
 
     def peer(self) -> cluster.PeerInfo | None:
         """The peer to send the next request to, cached as the last one;
-        None once the router is closed."""
+        None once the router is closed or no peer qualifies now."""
         with self._lock:
             if self._closed:
                 return None
-        peers = list(self.browser.peers())
+        # A peer discovery marked not answering (rtt_ms < 0) is skipped by
+        # pick_server; one whose forwards keep failing is skipped here until
+        # its backoff ends.
+        peers = [p for p in self.browser.peers() if not self._waiting(p)]
         p = cluster.pick_server(peers, self.model, self.runs_whole_here)
         if p is not None:
             with self._lock:
                 self._last = p
         return p
+
+    def _waiting(self, p: cluster.PeerInfo) -> bool:
+        """Whether a forward to this peer is being passed over still."""
+        with self._lock:
+            record = self._backoff.get((p.host, p.port))
+        return record is not None and time.monotonic() < record[1]
+
+    def _failed(self, p: cluster.PeerInfo) -> None:
+        """Counts a failed forward to a peer, which waits longer each time."""
+        with self._lock:
+            failures = self._backoff.get((p.host, p.port), (0, 0.0))[0] + 1
+            # The exponent is capped too, so a peer failing forever stays a float.
+            wait = min(
+                _BACKOFF_SECONDS * 2.0 ** min(failures - 1, 16), _BACKOFF_MAX_SECONDS
+            )
+            self._backoff[(p.host, p.port)] = (failures, time.monotonic() + wait)
+
+    def _answered(self, p: cluster.PeerInfo) -> None:
+        """Clears a peer's failures: its headers arrived."""
+        with self._lock:
+            self._backoff.pop((p.host, p.port), None)
 
     def last(self) -> cluster.PeerInfo | None:
         """The peer picked last, or None."""
@@ -286,15 +322,22 @@ class Router:
         request.events as ("headers", status, headers), ("body", chunk) and
         ("done", error_or_None), or ("error", exc) before any headers."""
         events = request.events
-        conn = http.client.HTTPConnection(to.host, to.port, timeout=3.0)
+        conn = http.client.HTTPConnection(to.host, to.port, timeout=CONNECT_SECONDS)
         if not request.attach(conn):
             events.put(("done", "cancelled"))
             conn.close()
             return
         sent_headers = False
         try:
+            # The connect timeout bounds only reaching the peer: once there,
+            # the wait is for generation, which a non-streamed reply spends
+            # before its headers and a streamed one before its first chunk.
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(HEADER_WAIT_SECONDS)
             conn.request(method, path, body=body, headers=up)
             resp = conn.getresponse()
+            self._answered(to)
             ctype = (resp.getheader("Content-Type") or "").lower()
             events.put(("headers", resp.status, dict(resp.getheaders())))
             sent_headers = True
@@ -329,6 +372,9 @@ class Router:
             if sent_headers:
                 events.put(("done", f"cut short: {exc}"))
             else:
+                # A cancelled exchange is the client's doing, not the peer's.
+                if not request.cancelled_now():
+                    self._failed(to)
                 events.put(("error", exc))
         finally:
             try:

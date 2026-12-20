@@ -319,8 +319,10 @@ class ClusterRoutingTests(HarnessTestCase):
                 and time.monotonic() < deadline
             ):
                 time.sleep(0.02)
-            # The relay cancels its own request, by its handle.
-            self.assertEqual(cancel.call_count, 1)
+            # The relay cancels its own request, by its handle. A bound, not
+            # an exact count: a cancel racing the request's end may land
+            # once more.
+            self.assertGreaterEqual(cancel.call_count, 1)
             self.assertEqual(peer.backend.runtime.cancel_count, 1)
 
     def test_a_stream_cut_short_sends_its_error_event_and_ends_with_a_reset(self):
