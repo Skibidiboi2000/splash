@@ -79,6 +79,7 @@ SERVER_FILES = (
     "stage_wire.py",
     "stage_link.py",
     "stage_server.py",
+    "stage_place.py",
     "discovery.py",
     "router.py",
     "chat.html",
