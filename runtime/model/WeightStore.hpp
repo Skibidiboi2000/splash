@@ -76,6 +76,9 @@ public:
 
   [[nodiscard]] metal::MetalBuffer section(uint64_t bytes,
                                             std::string_view label);
+  // Whether the image holds memory now (a loader plans a model's weights
+  // reserved, with none, before it loads them).
+  [[nodiscard]] bool hostVisible() const noexcept;
   // The next section, of `bytes` bytes, as a reader parses it on the host:
   // the image's bytes, or, while it holds no memory, those its plan writes
   // there.

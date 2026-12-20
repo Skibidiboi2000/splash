@@ -84,6 +84,8 @@ WeightFile &WeightFile::operator=(WeightFile &&) noexcept = default;
 
 WeightFile::~WeightFile() = default;
 
+bool WeightFile::hostVisible() const noexcept { return impl_->base.contents() != nullptr; }
+
 metal::MetalBuffer WeightFile::section(uint64_t bytes,
                                        std::string_view label) {
     if (!bytes) throw WeightStoreError("weight image section must not be empty");
@@ -127,13 +129,17 @@ ops::NormWeights readNorm(WeightFile &file, uint32_t width, bool float32,
 
 namespace {
 GgufTensorDescriptor readGgufDescriptor(WeightFile &file, std::string_view label) {
-    // The descriptor as the file holds it: its section, parsed on the host.
-    // read() would take it from the image's planned fills, which a loader that
-    // plans a run of a split's layers does not carry for every tensor.
-    const metal::MetalBuffer section =
-        file.section(GgufTensorDescriptor::kBytes, std::string(label) + "-desc");
-    const std::span<const uint8_t> bytes(
-        static_cast<const uint8_t *>(section.contents()), section.sizeBytes());
+    // The descriptor as the image holds it: its bytes on the host when it has
+    // memory, else (a plan over reserved images) the bytes its plan writes
+    // there. Both are the file's descriptor.
+    std::span<const uint8_t> bytes;
+    if (file.hostVisible()) {
+        const metal::MetalBuffer section =
+            file.section(GgufTensorDescriptor::kBytes, std::string(label) + "-desc");
+        bytes = {static_cast<const uint8_t *>(section.contents()), section.sizeBytes()};
+    } else {
+        bytes = file.read(GgufTensorDescriptor::kBytes, std::string(label) + "-desc");
+    }
     const GgufTensorDescriptor d =
         GgufTensorDescriptor::decode(bytes.first<GgufTensorDescriptor::kBytes>());
     if (!d.outputSize || !d.inputSize) throw WeightStoreError("GGUF tensor is empty: " + std::string(label));
