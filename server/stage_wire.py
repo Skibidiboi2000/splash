@@ -105,8 +105,11 @@ def encode(
     return header + payload
 
 
-def read_exact(sock, n):
-    """Exactly n bytes from sock, or fewer at its end."""
+def read_exact(sock, n, timeout=None):
+    """Exactly n bytes from sock, or fewer at its end; with a timeout, each
+    read waits at most that long (a socket timeout raises TimeoutError)."""
+    if timeout is not None:
+        sock.settimeout(timeout)
     parts = []
     left = n
     while left > 0:
@@ -118,13 +121,13 @@ def read_exact(sock, n):
     return b"".join(parts)
 
 
-def read_header(sock):
+def read_header(sock, timeout=None):
     """One header from sock, or None at a clean end before any byte.
 
     Raises ValueError for a short header or another magic: a stage that
     sent part of one is broken, not done.
     """
-    raw = read_exact(sock, HEADER.size)
+    raw = read_exact(sock, HEADER.size, timeout)
     if not raw:
         return None
     if len(raw) != HEADER.size:
@@ -135,9 +138,11 @@ def read_header(sock):
     return header
 
 
-def read_message(sock):
-    """A header and its payload, or None at a clean end."""
-    header = read_header(sock)
+def read_message(sock, timeout=None):
+    """A header and its payload, or None at a clean end; with a timeout, the
+    header's wait (the payload's reads block: it is coming once the header
+    is)."""
+    header = read_header(sock, timeout)
     if header is None:
         return None
     return header, read_exact(sock, header.payload_bytes)
