@@ -2023,7 +2023,12 @@ def _start_cluster(args, server):
     for p in args.peer:
         discovery.add_peer(p)
     whole = server.cluster_info().whole
-    routes = not args.private and not args.local and (args.cluster_route or not whole)
+    # A split's Macs run the model together: neither routes to another, and a
+    # stage serves no HTTP of its own but its record.
+    split = bool(getattr(args, "split", ()) or getattr(args, "stage", None))
+    routes = not split and not args.private and not args.local and (
+        getattr(args, "cluster_route", False) or not whole
+    )
     router = None
     if routes:
         browser = discovery.Browser(peers=discovery.named_peers())
@@ -2173,6 +2178,7 @@ def main():
         # hello as it serves it; a head's are its first ones, up to its first
         # stage's first layer, which the stage answers. Neither is known,
         # neither is given: this listen, then start.
+        args.split_hi = 0
         stage = _start_stage(args, server, model_root, held) if args.stage else None
         if args.split and stage is None:
             args.split_hi = _first_stage_layers(args)
