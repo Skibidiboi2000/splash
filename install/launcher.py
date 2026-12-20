@@ -272,6 +272,49 @@ def _printable(value):
     return isinstance(value, str) and value != "" and value.isprintable()
 
 
+# The port a stage listens on for its head (server.server STAGE_PORT), which a
+# stage's HTTP port default shares.
+STAGE_PORT = 9330
+
+
+def _add_model_source_options(group):
+    """The options after --model and --model-dir that name how the model is
+    prepared and started, which serve and stage share."""
+    group.add_argument(
+        "--mmproj",
+        type=_local_path,
+        metavar="FILE",
+        help="local GGUF vision projector (requires --model-dir)",
+    )
+    group.add_argument(
+        "--revision",
+        metavar="REVISION",
+        help="model branch, tag or commit (default: the repository's default branch)",
+    )
+    group.add_argument(
+        "--draft-model",
+        type=model_artifacts.parse_draft_model,
+        metavar="DRAFT",
+        help="DFlash2 draft repository or local directory to use instead of the "
+        "automatically selected one (a local directory with --model-dir)",
+    )
+    group.add_argument(
+        "--draft-revision",
+        metavar="REVISION",
+        help="draft repository branch, tag or commit (default: its default branch)",
+    )
+    group.add_argument(
+        "--language-only",
+        action="store_true",
+        help="skip vision preparation and loading; image and PDF input is refused",
+    )
+    group.add_argument(
+        "--offline",
+        action="store_true",
+        help="start the installed model without contacting the Hugging Face Hub (as HF_HUB_OFFLINE=1)",
+    )
+
+
 def _serve_lock_owner(lock):
     """The process holding a port's lock, by the names a refusal words
     (_words): its PID, model and port, as serve wrote them in the lock, with
@@ -366,9 +409,13 @@ def _prepare_start(args):
     """The model directory to serve, once the port is free and the model
     prepared."""
     # Fail before downloads/builds if another service owns the selected port.
-    # The HTTP server also binds before loading weights, closing the race.
+    # The HTTP server also binds before loading weights, closing the race. A
+    # stage listens on its stage port, and serves no HTTP.
     try:
-        _check_port(args.host, args.port)
+        if args.command == "stage":
+            _check_port(args.host, args.stage_port or STAGE_PORT)
+        else:
+            _check_port(args.host, args.port)
     except OSError as error:
         # A UNIX socket has no port: --host names all of where it listens.
         address = (
@@ -427,7 +474,7 @@ def _server(args, model_dir, record):
         command.append("--local")
     if getattr(args, "cluster_route", False):
         command.append("--cluster-route")
-    for address in args.split:
+    for address in getattr(args, "split", ()):
         command.append(f"--split={address}")
     if args.stage is not None:
         command.append(f"--stage={args.stage}")
@@ -497,9 +544,11 @@ def serve(args):
         os.environ["PYTHONNOUSERSITE"] = "1"
     # Keep both locks across exec until the foreground server exits.
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    record = _serve_record(args.port)
+    record = _serve_record(args.port if args.command != "stage" else args.stage_port or STAGE_PORT)
     with (
-        _serve_lock(args.port).open("a+") as lock,
+        _serve_lock(args.port if args.command != "stage" else args.stage_port or STAGE_PORT).open(
+            "a+"
+        ) as lock,
         (RUNTIME_DIR / "serve.lock").open("a+") as installation,
     ):
         try:
@@ -519,7 +568,7 @@ def serve(args):
             {
                 "pid": os.getpid(),
                 "model": args.model,
-                "port": args.port,
+                "port": args.port if args.command != "stage" else args.stage_port or STAGE_PORT,
                 "host": args.host,
             },
             lock,
@@ -806,39 +855,7 @@ def parse_args(argv=None):
         metavar="PATH",
         help="prepare a local GGUF file or GGUF/MLX model directory without Hub access",
     )
-    model.add_argument(
-        "--mmproj",
-        type=_local_path,
-        metavar="FILE",
-        help="local GGUF vision projector (requires --model-dir)",
-    )
-    model.add_argument(
-        "--revision",
-        metavar="REVISION",
-        help="model branch, tag or commit (default: the repository's default branch)",
-    )
-    model.add_argument(
-        "--draft-model",
-        type=model_artifacts.parse_draft_model,
-        metavar="DRAFT",
-        help="DFlash2 draft repository or local directory to use instead of the "
-        "automatically selected one (a local directory with --model-dir)",
-    )
-    model.add_argument(
-        "--draft-revision",
-        metavar="REVISION",
-        help="draft repository branch, tag or commit (default: its default branch)",
-    )
-    model.add_argument(
-        "--language-only",
-        action="store_true",
-        help="skip vision preparation and loading; image and PDF input is refused",
-    )
-    model.add_argument(
-        "--offline",
-        action="store_true",
-        help="start the installed model without contacting the Hugging Face Hub (as HF_HUB_OFFLINE=1)",
-    )
+    _add_model_source_options(model)
     _add_port(
         groups["network"],
         f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
@@ -933,6 +950,7 @@ def parse_args(argv=None):
         metavar="DIRECTORY",
         help="local model directory instead of a Hub repository",
     )
+    _add_model_source_options(stage_groups["model"])
     stage_groups["network"].add_argument(
         "--layers",
         dest="split_layers",

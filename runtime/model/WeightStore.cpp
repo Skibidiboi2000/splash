@@ -127,7 +127,13 @@ ops::NormWeights readNorm(WeightFile &file, uint32_t width, bool float32,
 
 namespace {
 GgufTensorDescriptor readGgufDescriptor(WeightFile &file, std::string_view label) {
-    const std::span<const uint8_t> bytes = file.read(GgufTensorDescriptor::kBytes, std::string(label) + "-desc");
+    // The descriptor as the file holds it: its section, parsed on the host.
+    // read() would take it from the image's planned fills, which a loader that
+    // plans a run of a split's layers does not carry for every tensor.
+    const metal::MetalBuffer section =
+        file.section(GgufTensorDescriptor::kBytes, std::string(label) + "-desc");
+    const std::span<const uint8_t> bytes(
+        static_cast<const uint8_t *>(section.contents()), section.sizeBytes());
     const GgufTensorDescriptor d =
         GgufTensorDescriptor::decode(bytes.first<GgufTensorDescriptor::kBytes>());
     if (!d.outputSize || !d.inputSize) throw WeightStoreError("GGUF tensor is empty: " + std::string(label));

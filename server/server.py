@@ -37,6 +37,7 @@ from . import (
     serve_options,
     serve_record,
     stage_server,
+    stage_wire,
     unix_socket,
 )
 from . import router as routing
@@ -1990,14 +1991,12 @@ def _first_stage_layers(args):
         body = json.dumps(
             {"proto": 1, "digest": "", "chain": args.split[1:], "query": True}
         ).encode()
-        if not stage_server.stage_wire.write_all(
+        if not stage_wire.write_all(
             conn,
-            stage_server.stage_wire.encode(
-                stage_server.stage_wire.HELLO, id=1, payload=body
-            ),
+            stage_wire.encode(stage_wire.HELLO, id=1, payload=body),
         ):
             raise ListenError(f"the stage at {addr} stopped answering")
-        message = stage_server.stage_wire.read_message(conn, timeout=30.0)
+        message = stage_wire.read_message(conn, timeout=30.0)
         if message is None:
             raise ListenError(f"the stage at {addr} answered nothing")
         header, payload = message
@@ -2026,8 +2025,11 @@ def _start_cluster(args, server):
     # A split's Macs run the model together: neither routes to another, and a
     # stage serves no HTTP of its own but its record.
     split = bool(getattr(args, "split", ()) or getattr(args, "stage", None))
-    routes = not split and not args.private and not args.local and (
-        getattr(args, "cluster_route", False) or not whole
+    routes = (
+        not split
+        and not args.private
+        and not args.local
+        and (getattr(args, "cluster_route", False) or not whole)
     )
     router = None
     if routes:
