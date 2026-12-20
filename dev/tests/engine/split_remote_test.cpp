@@ -45,9 +45,53 @@ void stage(int fd, std::atomic<bool> *stop) {
   }
 }
 
+// A listener on 127.0.0.1, its port; a thread accepts one connection and
+// runs `stage` on it (what the engine's own connect reaches).
+int listen_local(uint16_t *port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = 0;
+  socklen_t length = sizeof address;
+  if (::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0 || ::listen(fd, 1) != 0 ||
+      ::getsockname(fd, reinterpret_cast<sockaddr *>(&address), &length) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  *port = ntohs(address.sin_port);
+  return fd;
+}
+
 } // namespace
 
 int main() {
+  // The engine's own connection: SocketRemote::connect to a stage's TCP port.
+  {
+    uint16_t port = 0;
+    const int listener = listen_local(&port);
+    if (listener < 0) return 1;
+    std::thread server([listener] {
+      const int fd = ::accept(listener, nullptr, nullptr);
+      if (fd >= 0) {
+        // One message: newSeq.
+        for (int i = 0; i < 1; ++i) {
+          splash::model::split::Header h;
+          if (!splash::model::split::readHeader(fd, &h)) break;
+          h.seq = 42;
+          splash::model::split::writeMessage(fd, h, nullptr, 0);
+        }
+      }
+      ::close(fd);
+    });
+    splash::model::SocketRemote remote;
+    expect(remote.connect("127.0.0.1", std::to_string(port)).empty(), "connect reaches a listening stage");
+    const int answer = remote.newSeq(8);
+    expect(answer == 42, "a message over the engine's own connection is answered");
+    ::close(listener);
+    server.join();
+  }
   int fds[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
   std::atomic<bool> stop{false};

@@ -203,10 +203,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError(std::string(option) + " requires a positive layer count");
       (option == "--split-lo" ? result.splitLo : result.splitHi) = layers;
     } else if (option == "--split-peer") {
-      int fd = -1;
-      if (!parsePositive(value, fd))
-        throw UsageError("--split-peer requires a positive file descriptor");
-      result.splitPeer = fd;
+      const size_t colon = value.rfind(':');
+      uint32_t port = 0;
+      if (colon == std::string_view::npos || colon == 0 || !parsePositive(value.substr(colon + 1), port) ||
+          port > 65535)
+        throw UsageError("--split-peer requires HOST:PORT");
+      result.splitPeer = std::string(value);
     } else if (option == "--ane") {
       if (value != "on" && value != "off")
         throw UsageError("--ane requires on or off");

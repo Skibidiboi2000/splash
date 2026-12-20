@@ -429,8 +429,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
 # (Cache::TailHold). 35,569 adds back the 248 the Apple7/8 port raised over
-# 1.7.5's 35,175 for its kernels' and prefill rules' extra lines.
-ENGINE_LINE_BUDGET = 35_569
+# 1.7.5's 35,175 for its kernels' and prefill rules' extra lines. 35,616 adds
+# 47 for a split across Macs: the layer range, the hop's event and host wait,
+# the stage's passes, and the engine's arguments for them
+# (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md).
+ENGINE_LINE_BUDGET = 35_616
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

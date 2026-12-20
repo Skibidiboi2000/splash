@@ -1,5 +1,6 @@
 #include "model/Remote.hpp"
 
+#include <netdb.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -16,6 +17,30 @@ SocketRemote::~SocketRemote() {
     ::close(fd_);
     fd_ = -1;
   }
+}
+
+std::string SocketRemote::connect(const std::string &host, const std::string &port) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo *found = nullptr;
+  if (const int err = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &found); err != 0)
+    return std::string("cannot resolve ") + host + ": " + ::gai_strerror(err);
+  std::string why = "no address for " + host;
+  for (addrinfo *ai = found; ai != nullptr; ai = ai->ai_next) {
+    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      fd_ = fd;
+      why.clear();
+      break;
+    }
+    why = std::string("cannot reach ") + host + ":" + port + " (" + std::strerror(errno) + ")";
+    ::close(fd);
+  }
+  ::freeaddrinfo(found);
+  return why;
 }
 
 std::string SocketRemote::lost() const {

@@ -1413,13 +1413,26 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           "base Metal allocation exceeds immutable hard budget");
     }
 
+    // A split's head: the connection to its first stage, opened here (the
+    // server starts the engine with no descriptor to hand over).
+    std::shared_ptr<model::SocketRemote> split_remote;
+    if (!config.splitPeer.empty()) {
+      const size_t colon = config.splitPeer.rfind(':');
+      split_remote = std::make_shared<model::SocketRemote>();
+      if (const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),
+                                                       config.splitPeer.substr(colon + 1));
+          !why.empty())
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why,
+                                    memoryPlan.breakdown().describe());
+    }
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        std::move(historyStream), config.kvSpillAlways, config.verifyRows, split_remote,
+        config.splitLo, config.splitHi));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {

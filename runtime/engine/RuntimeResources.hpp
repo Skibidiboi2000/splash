@@ -199,12 +199,11 @@ struct RuntimeResourcesConfig {
   // (ServingRuntime::start). Zero for none.
   uint32_t relaunchContext = 0;
   // A model split across Macs (NativeArguments::splitLo/splitHi/splitPeer):
-  // this Mac's trunk layers [lo, hi), hi zero for every one, and the Remote
-  // to the stages when this Mac is the head. Set by RuntimeResources::create's
-  // caller through modelContext's owner.
+  // this Mac's trunk layers [lo, hi), hi zero for every one, and the first
+  // stage's HOST:PORT when this Mac is the head, which create() connects to.
   uint32_t splitLo = 0;
   uint32_t splitHi = 0;
-  std::shared_ptr<model::Remote> splitRemote;
+  std::string splitPeer;
   // The process's existing pressure observer runs before resource assembly;
   // it only publishes a level. Bootstrap checks it at Metal operation
   // boundaries; after Ready the transport control handler keeps it current.

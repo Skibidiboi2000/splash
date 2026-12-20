@@ -113,9 +113,11 @@ struct NativeArguments final {
   // model split across Macs; hi zero for every layer (a Mac that runs alone).
   uint32_t splitLo = 0;
   uint32_t splitHi = 0;
-  // --split-peer FD: the connection to the first stage, whose rows run the
-  // layers after this Mac's; negative for none (a stage, or a Mac alone).
-  int splitPeer = -1;
+  // --split-peer HOST:PORT: the first stage, whose rows run the layers after
+  // this Mac's; empty for none (a stage, or a Mac alone). The engine opens the
+  // connection itself (RuntimeResources::create): the server passes no
+  // descriptor.
+  std::string splitPeer;
   // --activations auto|bf16: whether activations may round to int8 where
   // an int8-activation path takes them; none where it is not given
   // (RuntimeResourcesConfig::int8Activations).

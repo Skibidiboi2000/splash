@@ -7,7 +7,6 @@
 #include "engine/Json.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
-#include "model/Remote.hpp"
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
@@ -251,8 +250,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.lanes = arguments.lanes;
   config.resources.splitLo = arguments.splitLo;
   config.resources.splitHi = arguments.splitHi;
-  if (arguments.splitPeer >= 0)
-    config.resources.splitRemote = std::make_shared<model::SocketRemote>(arguments.splitPeer);
+  config.resources.splitPeer = arguments.splitPeer;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
