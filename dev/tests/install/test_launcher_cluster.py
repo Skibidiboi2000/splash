@@ -149,3 +149,41 @@ class RunClusterTests(unittest.TestCase):
         ):
             self.assertEqual(launcher.run_cluster(launcher.parse_args(["cluster"])), 0)
         self.assertIn("Bonjour: Bonjour error -65570.", output.getvalue())
+
+    def test_watch_returns_zero_on_ctrl_c_wherever_it_lands(self):
+        # R21: --watch reprints every 2 s until Ctrl+C and returns 0. A
+        # Ctrl+C during the wait for peers, or while printing, must end it
+        # the same as one during the sleep between rounds.
+        for where in ("wait", "print", "sleep"):
+            with self.subTest(where=where):
+                browser = self.fake_browser([self.peer()])
+                if where == "wait":
+                    browser.wait.side_effect = KeyboardInterrupt
+                elif where == "print":
+                    browser.error.side_effect = [
+                        "",
+                        "",
+                        KeyboardInterrupt,
+                    ]
+                sleeps = []
+
+                def sleep(seconds):
+                    sleeps.append(seconds)
+                    if where == "sleep":
+                        raise KeyboardInterrupt
+
+                with (
+                    mock.patch.dict(os.environ),
+                    mock.patch("server.discovery.this_mac", return_value=self.here()),
+                    mock.patch("server.discovery.Browser", return_value=browser),
+                    mock.patch("time.sleep", side_effect=sleep),
+                    mock.patch("sys.stdout", io.StringIO()),
+                ):
+                    self.assertEqual(
+                        launcher.run_cluster(
+                            launcher.parse_args(["cluster", "--watch"])
+                        ),
+                        0,
+                    )
+                if where == "sleep":
+                    self.assertEqual(sleeps, [2])

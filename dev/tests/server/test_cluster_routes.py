@@ -292,7 +292,7 @@ class ClusterRoutingTests(HarnessTestCase):
         peer, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=5)))
         router = router_mod.Router(_Fixed([info]), "test-model", False)
         self.addCleanup(router.close)
-        with mock.patch.object(router, "cancel", wraps=router.cancel) as cancel:
+        with mock.patch.object(router_mod.Forward, "cancel", autospec=True) as cancel:
             front = self.harness(router=router)
             connection = http.client.HTTPConnection(
                 "127.0.0.1", front.server.server_port, timeout=3
@@ -315,9 +315,82 @@ class ClusterRoutingTests(HarnessTestCase):
             connection.close()
             deadline = time.monotonic() + 3
             while (
-                not (cancel.called and peer.backend.runtime.cancel_count)
+                not (cancel.call_count and peer.backend.runtime.cancel_count)
                 and time.monotonic() < deadline
             ):
                 time.sleep(0.02)
-            self.assertTrue(cancel.called)
+            # The relay cancels its own request, by its handle.
+            self.assertEqual(cancel.call_count, 1)
             self.assertEqual(peer.backend.runtime.cancel_count, 1)
+            self.assertEqual(peer.backend.runtime.cancel_count, 1)
+
+    def test_a_stream_cut_short_sends_its_error_event_and_ends_with_a_reset(self):
+        # The peer answers an event stream, sends a piece, and its connection
+        # dies: the client reads the piece and the dialect's error event, and
+        # the connection ends with a reset, not a clean EOF it would take for
+        # the stream's end.
+        import http.client
+        import socket
+        import struct
+        import threading
+
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+
+        def peer():
+            connection, _ = listener.accept()
+            connection.recv(65536)
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                b"data: first\n\n"
+            )
+            # The Mac serving the model goes away mid-stream: linger zero
+            # makes close a reset the relay reads as a failure, not the
+            # clean end of the stream.
+            connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            connection.close()
+
+        threading.Thread(target=peer, daemon=True).start()
+        info = cluster.PeerInfo(
+            id="p1",
+            name="OtherMac",
+            model="test-model",
+            whole=True,
+            host="127.0.0.1",
+            port=port,
+            rtt_ms=0.5,
+        )
+        front = self.harness(
+            router=router_mod.Router(_Fixed([info]), "test-model", False)
+        )
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", front.server.server_port, timeout=5
+        )
+        self.addCleanup(connection.close)
+        connection.request(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(
+                {
+                    "model": "test-model",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            ),
+            {"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        got = b""
+        # Bounded: a stream that never ends must not hang the test.
+        deadline = time.monotonic() + 5
+        with self.assertRaises(ConnectionResetError):
+            while time.monotonic() < deadline:
+                got += response.read1(65536)
+        self.assertIn(b"data: first", got)
+        self.assertIn(b"stopped answering in the middle of the reply", got)

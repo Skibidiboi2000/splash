@@ -162,3 +162,68 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(result["status"], 200)
         self.assertEqual(chunks, [b"data: chunk1\n\n"])
         self.assertEqual(result["err"], "cancelled")
+
+    def test_concurrent_forwards_each_get_their_own_reply_and_cancel(self):
+        # Two clients forward at once, as connection workers do: each reads
+        # its own stream to its end, and one client's cancel -- here from its
+        # idle poll, as a disconnect does -- cuts only its own.
+        server, port = start_peer()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        PeerHandler.delay = 1.0
+        self.addCleanup(setattr, PeerHandler, "delay", 0.05)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        results = {}
+
+        def run(name, leaves):
+            chunks = []
+            outcome = {"chunks": chunks}
+
+            def idle():
+                # What the relay's on_idle does for a client that is gone.
+                if leaves and chunks:
+                    raise ConnectionResetError
+
+            r.forward(
+                "POST",
+                "/v1/chat/completions",
+                {"Content-Type": "application/json"},
+                b'{"stream":true}',
+                on_headers=lambda s, h: outcome.update(status=s),
+                on_chunk=chunks.append,
+                on_done=lambda e: outcome.update(err=e),
+                on_idle=idle,
+            )
+            results[name] = outcome
+
+        patient = threading.Thread(target=run, args=("patient", False))
+        leaver = threading.Thread(target=run, args=("leaver", True))
+        patient.start()
+        leaver.start()
+        patient.join(5)
+        leaver.join(5)
+        self.assertFalse(patient.is_alive())
+        self.assertFalse(leaver.is_alive())
+        # The one that stayed read the whole stream, past its first chunk.
+        self.assertEqual(
+            results["patient"]["chunks"], [b"data: chunk1\n\n", b"data: chunk2\n\n"]
+        )
+        self.assertIsNone(results["patient"]["err"])
+        # The one that left stopped after its first chunk, and only it did.
+        self.assertEqual(results["leaver"]["chunks"], [b"data: chunk1\n\n"])
+        self.assertEqual(results["leaver"]["err"], "cancelled")
+
+    def test_a_closed_router_refuses_new_forwards(self):
+        r = router_mod.Router(FakeBrowser([]), "qwen3.8-27b:4bit", False)
+        r.close()
+        with self.assertRaises(APIError) as ctx:
+            r.forward(
+                "POST",
+                "/v1/chat/completions",
+                {},
+                b"{}",
+                on_headers=lambda s, h: None,
+                on_chunk=lambda b: None,
+                on_done=lambda e: None,
+            )
+        self.assertEqual(ctx.exception.code, "server_shutdown")

@@ -219,6 +219,59 @@ class ServerMainTests(unittest.TestCase):
                 server.server_close.assert_called_once()
                 runtime.kill.assert_not_called()
 
+    def test_the_private_flag_reaches_the_server(self):
+        """--private is the server's: a private server answers no /cluster
+        (FrontendServer.private), so main must hand it the flag."""
+        server = mock.Mock(server_port=8000)
+        with (
+            mock.patch.object(api, "parse_args", return_value=main_args(private=True)),
+            mock.patch.object(
+                api, "FrontendServer", return_value=server
+            ) as server_type,
+            mock.patch.object(api.signal, "signal"),
+            mock.patch.object(api.os, "getpid", return_value=4242),
+            mock.patch.object(api, "print_status"),
+            mock.patch.object(transformers.AutoTokenizer, "from_pretrained"),
+            mock.patch.object(api.engine_runtime, "MultiplexedRuntime"),
+            self.assertRaises(SystemExit),
+        ):
+            api.main()
+        self.assertIs(server_type.call_args.kwargs["private"], True)
+
+    def test_router_and_advertiser_close_after_the_servers_workers_join(self):
+        """A drain may still serve forwarded requests when main stops, and
+        server_close is what ends them (it queues the workers' sentinel behind
+        their work): the router, which those requests use, must close after
+        it -- closing it first cuts a forwarded reply short."""
+        keep_stop_signals(self)
+        runtime = mock.Mock()
+        runtime.capabilities = engine_ready(131072)
+        server = mock.Mock(server_port=8000)
+        order = []
+        server.server_close.side_effect = lambda: order.append("server_close")
+        router = mock.Mock()
+        router.close.side_effect = lambda: order.append("router_close")
+        advertiser = mock.Mock()
+        advertiser.close.side_effect = lambda: order.append("advertiser_close")
+        with contextlib.ExitStack() as stack:
+            for patch in self.main_starting(main_args(), runtime):
+                stack.enter_context(patch)
+            stack.enter_context(
+                mock.patch.object(api, "FrontendServer", return_value=server)
+            )
+            stack.enter_context(mock.patch.object(api, "check_capabilities"))
+            stack.enter_context(mock.patch.object(api, "print_status"))
+            stack.enter_context(
+                mock.patch.object(
+                    api, "_start_cluster", return_value=(advertiser, router)
+                )
+            )
+            server.serve_forever.side_effect = lambda: api._interrupt(
+                signal.SIGTERM, None
+            )
+            api.main()
+        self.assertEqual(order, ["server_close", "router_close", "advertiser_close"])
+
     def test_main_takes_vision_from_the_ready_event(self):
         args = main_args()
         for vision in (True, False):
