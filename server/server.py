@@ -1719,9 +1719,10 @@ def _native_command(
     # engine serves the head's passes (stage-native) after its model's
     # arguments and before the head's address.
     # A stage's run is --split-layers' or the head's assignment (main starts
-    # its engine for it before the head's passes); a head's is from layer 0 to
-    # its first stage's first layer, which the stage answered (args.split_hi).
-    split_lo = _layer_run(args.split_layers)[0] if args.stage else 0
+    # its engine for it before the head's passes: args.split_lo/split_hi); a
+    # head's is from layer 0 to its first stage's first layer, which the
+    # stage answered (args.split_hi).
+    split_lo = args.split_lo if args.stage else 0
     command = [
         args.binary,
         "stage-native" if args.stage else "serve-native",
@@ -1898,13 +1899,16 @@ def _start_stage(args, server, model_root, held):
     host = args.host
     port = args.stage_port or STAGE_PORT
     # The engine reaches this listener at the address the head used, on this
-    # Mac's network (a wildcard listen's is its address on the local one).
-    head_host = (
-        args.stage.rpartition(":")[0]
+    # Mac's network (a wildcard listen's is its address on the local one),
+    # and the head's own HTTP port is the one it named.
+    head_host, head_port = (
+        (
+            args.stage.rpartition(":")[0],
+            int(args.stage.rpartition(":")[2] or STAGE_PORT),
+        )
         if args.stage
-        else (discovery.lan_address() or "127.0.0.1")
+        else (discovery.lan_address() or "127.0.0.1", port)
     )
-    head_port = port
     info = stage_server.StageInfo(
         name=socket.gethostname().removesuffix(".local"), lo=0, hi=0, rows=2048
     )
@@ -1928,9 +1932,10 @@ def _start_stage(args, server, model_root, held):
         print_status(f"Stage · layers {lo}-{hi - 1} · port {listener.bound_port}")
 
     def layers(assign):
-        # What the head assigns, or the run --split-layers keeps; the engine
-        # starts for it before the head's passes come.
-        lo, hi = (assign[0][0], assign[-1][1]) if assign else (0, 0)
+        # What the head assigns to this stage (the last pair: the head keeps
+        # the first run), or the run --split-layers keeps; the engine starts
+        # for it before the head's passes come.
+        lo, hi = (assign[-1][0], assign[-1][1]) if assign else (0, 0)
         if args.split_layers:
             first, last = (int(part) for part in args.split_layers.split("-"))
             lo, hi = first, last + 1
@@ -1956,11 +1961,11 @@ def _start_stage(args, server, model_root, held):
     return listener
 
 
-def _pairing_peer(args):
-    """The peer this Mac pairs with as a split's stage, if any: the earliest
-    Mac that streams the same model over a fast link, when this one runs first
-    (a Mac that started later asks to be its stage instead, which this serves
-    a later start). None when no peer qualifies."""
+def _pairing_peer(args, started_at):
+    """The peer this Mac pairs with as a split's head, if any: the earliest
+    Mac that streams the same model over a fast link, when this one started
+    first (the later Mac asks to be its stage instead, which this serves a
+    later start). None when no peer qualifies."""
     browser = discovery.Browser(peers=discovery.named_peers())
     browser.wait(1.5)
     try:
@@ -1968,14 +1973,9 @@ def _pairing_peer(args):
     finally:
         browser.close()
     peer = cluster.pick_pair(peers, args.model, PAIR_RTT_MS)
-    if peer is None or peer.since < _started():
+    if peer is None or peer.since < started_at:
         return None
     return peer
-
-
-def _started():
-    """This server's start time, as peers' `since` (seconds since the epoch)."""
-    return time.time()
 
 
 def _first_stage_layers(args):
@@ -1988,8 +1988,15 @@ def _first_stage_layers(args):
     except (OSError, ValueError) as error:
         raise ListenError(f"cannot reach the stage at {addr}: {error}") from None
     try:
+        # The hello names no assignment: the stage answers where its run
+        # begins (its --split-layers', or nothing yet).
         body = json.dumps(
-            {"proto": 1, "digest": "", "chain": args.split[1:], "query": True}
+            {
+                "proto": stage_wire.WIRE_PROTO,
+                "digest": "",
+                "chain": args.split[1:],
+                "query": True,
+            }
         ).encode()
         if not stage_wire.write_all(
             conn,
@@ -2007,7 +2014,9 @@ def _first_stage_layers(args):
             )
         lo, _ = _assigned_layers(answer, 0, 0)
         if lo <= 0:
-            raise ListenError(f"the stage at {addr} holds no layers after the head's")
+            raise ListenError(
+                f"the stage at {addr} holds no layers after the head's (start it with --layers A-B)"
+            )
         return lo
     finally:
         conn.close()
@@ -2187,9 +2196,10 @@ def main():
         elif not args.stage and not args.private and not args.local:
             # No stages named: two Macs that each stream the model pair on their
             # own, the earlier one the head (the later asks to be its stage).
-            peer = _pairing_peer(args)
+            peer = _pairing_peer(args, server.started_at)
             if peer is not None:
-                args.split.append(f"{peer.host}:{peer.port}")
+                # The peer's stage port, which it listens for a head on.
+                args.split.append(f"{peer.host}:{STAGE_PORT}")
                 args.split_hi = _first_stage_layers(args)
         runtime = engine_runtime.MultiplexedRuntime(
             _native_command(args, model_root),

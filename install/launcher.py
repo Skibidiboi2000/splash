@@ -474,14 +474,6 @@ def _server(args, model_dir, record):
         command.append("--local")
     if getattr(args, "cluster_route", False):
         command.append("--cluster-route")
-    for address in getattr(args, "split", ()):
-        command.append(f"--split={address}")
-    if args.stage is not None:
-        command.append(f"--stage={args.stage}")
-    if args.stage_port:
-        command.append(f"--stage-port={args.stage_port}")
-    if args.split_layers is not None:
-        command.append(f"--split-layers={args.split_layers}")
     environment = dict(
         os.environ,
         PYTHONUNBUFFERED="1",
@@ -544,11 +536,13 @@ def serve(args):
         os.environ["PYTHONNOUSERSITE"] = "1"
     # Keep both locks across exec until the foreground server exits.
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    record = _serve_record(args.port if args.command != "stage" else args.stage_port or STAGE_PORT)
+    record = _serve_record(
+        args.port if args.command != "stage" else args.stage_port or STAGE_PORT
+    )
     with (
-        _serve_lock(args.port if args.command != "stage" else args.stage_port or STAGE_PORT).open(
-            "a+"
-        ) as lock,
+        _serve_lock(
+            args.port if args.command != "stage" else args.stage_port or STAGE_PORT
+        ).open("a+") as lock,
         (RUNTIME_DIR / "serve.lock").open("a+") as installation,
     ):
         try:
@@ -568,7 +562,9 @@ def serve(args):
             {
                 "pid": os.getpid(),
                 "model": args.model,
-                "port": args.port if args.command != "stage" else args.stage_port or STAGE_PORT,
+                "port": args.port
+                if args.command != "stage"
+                else args.stage_port or STAGE_PORT,
                 "host": args.host,
             },
             lock,

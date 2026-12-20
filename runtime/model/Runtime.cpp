@@ -4590,10 +4590,14 @@ int Runtime::serveStage(int fd) {
   std::vector<uint8_t> payload(size_t(h.bytes));
   if (h.bytes && !split::readExact(fd, payload.data(), payload.size())) return 1;
   const std::string body(reinterpret_cast<const char *>(payload.data()), payload.size());
+  // The assignment's pairs, [[lo, hi], ...] the head's run first; this Mac
+  // runs the last one (the head keeps the first).
   const size_t at = body.find("\"assign\":[[");
   if (at == std::string::npos) return 1;
-  const int lo = std::stoi(body.substr(at + 11));
-  const size_t comma = body.find(',', at + 11);
+  const size_t last = body.rfind('[');
+  if (last == std::string::npos || last < at) return 1;
+  const int lo = std::stoi(body.substr(last + 1));
+  const size_t comma = body.find(',', last + 1);
   const int hi = std::stoi(body.substr(comma + 1));
   if (lo <= 0 || hi <= lo) return 1;
   // The layers this engine holds are the ones it loaded (--split-lo/--split-hi,

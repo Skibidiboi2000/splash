@@ -1443,10 +1443,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       // The layers this Mac runs, then the stage's, which runs the rest.
       const uint32_t every = std::visit([](const auto &layout) { return layout.layers; }, config.model.target);
       const std::pair<uint32_t, uint32_t> assignment[] = {{0, config.splitHi}, {config.splitHi, every}};
+      // The stage answers with its record as JSON (server/stage_server.py
+      // HeadSession), or an error with the failed flag; hello returns the
+      // error alone.
       const std::string answer = split_remote->hello(config.model.sourceIdentity, assignment);
-      if (answer.empty() || answer.starts_with("{"))
-        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
-                                    "split: " + (answer.empty() ? std::string("no answer") : answer));
+      if (!answer.empty() && !answer.starts_with("{"))
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + answer);
     }
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
