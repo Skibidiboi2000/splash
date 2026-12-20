@@ -464,6 +464,10 @@ def _server(args, model_dir, record):
         str(record),
         *serve_options.serve_argv(args),
     ]
+    # A stage serves its head on its stage port: the server starts its stage
+    # listener for --stage (the head reaches it there).
+    if args.command == "stage" and not args.stage:
+        command.append(f"--stage=0.0.0.0:{args.stage_port or STAGE_PORT}")
     # The cluster flags belong to serve alone; a stage holds layers for its
     # head and pairs with nobody.
     if getattr(args, "private", False):

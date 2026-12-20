@@ -248,6 +248,9 @@ class StageServer:
         self._listener = None
         self._conn = None
         self._stop = threading.Event()
+        # The run this stage keeps whatever the head assigns (--split-layers),
+        # which its sessions' queries answer, as (lo, hi); none without one.
+        self.info_layers = None
         self.bound_port = 0
         self._error = ""
 
@@ -289,36 +292,60 @@ class StageServer:
             self._error = f"cannot listen on {self.host}:{self.port}: {error}"
             self._stop.set()
             return
-        while not self._stop.is_set():
-            try:
-                conn, _ = self._listener.accept()
-            except OSError:
-                break
-            if self._stop.is_set():
-                # The connection stop() made to wake this accept.
-                conn.close()
-                break
-            self._conn = conn
-            session = HeadSession(
-                conn,
-                self.model,
-                self._layers,
-                identity=self._identity,
-                hello_timeout=self._hello_timeout,
-                on_head=self._on_head,
-            )
-            session.attach(self._info)
-            try:
-                session.run()
-            except HeadLeft:
-                pass
-            finally:
-                self._conn = None
+        try:
+            while not self._stop.is_set():
                 try:
+                    conn, _ = self._listener.accept()
+                except OSError:
+                    break
+                if self._stop.is_set():
+                    # The connection stop() made to wake this accept.
                     conn.close()
+                    break
+                self._conn = conn
+                session = HeadSession(
+                    conn,
+                    self.model,
+                    self._layers,
+                    identity=self._identity,
+                    hello_timeout=self._hello_timeout,
+                    on_head=self._on_head,
+                )
+                session.attach(self._info)
+                session.info_layers = self.info_layers
+                try:
+                    session.run()
+                except HeadLeft:
+                    pass
+                finally:
+                    self._conn = None
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                self._say("the head left; waiting for the next one")
+        finally:
+            # The engine holds the port by now when release_port gave it up;
+            # a listener still ours closes here.
+            listener, self._listener = self._listener, None
+            if listener is not None:
+                try:
+                    listener.close()
                 except OSError:
                     pass
-            self._say("the head left; waiting for the next one")
+
+    def release_port(self) -> None:
+        """Gives the port up for the engine that serves the head, from inside
+        the head's session (before its assignment is answered): the listener
+        closes, the session's connection stays, and serve_forever ends once
+        the session does."""
+        self._stop.set()
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            try:
+                listener.close()
+            except OSError:
+                pass
 
     def stop(self) -> None:
         """Stops listening and ends the head's session; idempotent."""
