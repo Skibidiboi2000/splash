@@ -4536,11 +4536,6 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
   return std::nullopt;
 }
 
-size_t Runtime::splitRowBytes() const noexcept {
-  const QwenTargetGeometry &target = impl_->geometry.target;
-  return size_t(target.streamWidth() + target.hiddenSize + target.hyperConnections) * sizeof(float);
-}
-
 void Runtime::runStagePass(int seq, int pos, uint32_t rows, bool is_prefill) {
   // The head's sequence as this Mac's request: one lane, the rows at pos.
   const uint64_t requestId = uint64_t(seq) + 1;

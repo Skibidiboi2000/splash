@@ -95,6 +95,11 @@ public:
     stageIn_ = in;
     stageOut_ = out;
   }
+  // The bytes of one row the split's wire carries: the residual streams, the
+  // block output and the injection weights.
+  [[nodiscard]] size_t splitRowBytes() const noexcept {
+    return size_t(geometry_.streamWidth() + geometry_.hiddenSize + geometry_.hyperConnections) * sizeof(float);
+  }
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
