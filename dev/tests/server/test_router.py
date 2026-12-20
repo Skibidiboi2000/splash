@@ -195,6 +195,23 @@ class RouterTests(unittest.TestCase):
         self.assertIn("qwen3.8-27b", r.away())
         self.assertIn("--local", r.away())
 
+    def test_a_failing_peer_is_passed_over_until_its_backoff_ends(self):
+        peer = peer_for(8000)
+        r = router_mod.Router(FakeBrowser([peer]), "qwen3.8-27b:4bit", False)
+        self.assertEqual(r.peer(), peer)
+        r._failed(peer)
+        # Passed over now, and the message says it answered lately and failed,
+        # not that it is asleep or off the network.
+        self.assertIsNone(r.peer())
+        self.assertIn("retried shortly", r.away())
+        self.assertNotIn("asleep", r.away())
+        # Its next wait doubles; an answer clears it.
+        self.assertEqual(r._backoff[(peer.host, peer.port)][0], 1)
+        r._failed(peer)
+        self.assertEqual(r._backoff[(peer.host, peer.port)][0], 2)
+        r._answered(peer)
+        self.assertEqual(r.peer(), peer)
+
     def test_cancel_closes_the_peer_stream(self):
         server, port = start_peer()
         self.addCleanup(server.server_close)
