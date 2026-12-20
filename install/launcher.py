@@ -783,53 +783,64 @@ def run_cluster(args):
     2 s until Ctrl+C: a table, or with --json the servers as JSON."""
     # The cluster and discovery modules need what .venv holds: import them
     # once it exists, as _ensure_runtime does the installer.
-    import shutil
     import time
 
-    from server import cluster, discovery
+    from server import discovery
 
     for addr in args.peer:
         discovery.add_peer(addr)
     here = discovery.this_mac()
-    with discovery.Browser() as browser:
-        while True:
-            browser.wait(2)
-            peers = browser.peers()
-            # This Mac's own servers first, by port, then the rest by name,
-            # host and port.
-            peers.sort(
-                key=lambda m: (
-                    m.link != "this Mac",
-                    m.port if m.link == "this Mac" else 0,
-                    m.name.lower(),
-                    m.host,
-                    m.port,
-                )
-            )
-            if args.json:
-                body = {
-                    "this_mac": {
-                        "name": here.name,
-                        "chip": here.chip,
-                        "ram_gb": here.ram_gb,
-                    },
-                    "servers": [cluster.to_json(m) for m in peers],
-                }
-                if browser.error():
-                    body["error"] = browser.error()
-                print(json.dumps(body, indent=2), flush=True)
-            else:
-                width = max(40, shutil.get_terminal_size((100, 24)).columns - 1)
-                for line in cluster.format_table(here, peers, width):
-                    print(line, flush=True)
-                if browser.error():
-                    print(f"Bonjour: {browser.error()}.", flush=True)
-            if not args.watch:
-                return 0
-            try:
+    try:
+        with discovery.Browser() as browser:
+            while True:
+                _print_cluster(args, browser, here)
+                if not args.watch:
+                    return 0
                 time.sleep(2)
-            except KeyboardInterrupt:
-                return 0
+    except KeyboardInterrupt:
+        # --watch ends when the user says so: Ctrl+C is the normal end of a
+        # watch, wherever in its loop it lands (waiting, printing, sleeping).
+        return 0
+
+
+def _print_cluster(args, browser, here):
+    """One round of the cluster listing: waits for peers, then prints the
+    table or, with --json, the servers as JSON."""
+    import shutil
+
+    from server import cluster
+
+    browser.wait(2)
+    peers = browser.peers()
+    # This Mac's own servers first, by port, then the rest by name,
+    # host and port.
+    peers.sort(
+        key=lambda m: (
+            m.link != "this Mac",
+            m.port if m.link == "this Mac" else 0,
+            m.name.lower(),
+            m.host,
+            m.port,
+        )
+    )
+    if args.json:
+        body = {
+            "this_mac": {
+                "name": here.name,
+                "chip": here.chip,
+                "ram_gb": here.ram_gb,
+            },
+            "servers": [cluster.to_json(m) for m in peers],
+        }
+        if browser.error():
+            body["error"] = browser.error()
+        print(json.dumps(body, indent=2), flush=True)
+    else:
+        width = max(40, shutil.get_terminal_size((100, 24)).columns - 1)
+        for line in cluster.format_table(here, peers, width):
+            print(line, flush=True)
+        if browser.error():
+            print(f"Bonjour: {browser.error()}.", flush=True)
 
 
 def _parse_port(value):

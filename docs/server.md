@@ -370,6 +370,52 @@ as if it ran alone, so give each a `--max-memory` that leaves room for the
 others. The packaged agent launchers connect to loopback, so use a listener
 that includes loopback when launching agents locally.
 
+### Several Macs
+
+Every `splash serve --host 0.0.0.0` (or another address peers can reach)
+registers itself over Bonjour as `_splash._tcp`, with its model, whether it
+holds it whole in memory, its decode speed and this Mac's name, chip and
+memory, and answers `GET /cluster` with the same record as JSON:
+`proto`, `id`, `name`, `chip`, `ram_gb`, `budget_gb`, `free_gb`, `model`,
+`whole`, `tok_s`, `version`, `port`, `host`, `routes_to`, `since`,
+`stage_port`, `stage_of`, `rtt_ms` and `link`. `splash cluster` (alias
+`splash macs`) lists the servers it finds after about two seconds: this Mac
+first, then each one with its chip and memory, the model it serves, how it
+runs it (`in memory`, `streams from SSD`, or `proxy` to the Mac it forwards
+to), its recent decode speed and the link to it (this Mac, Wi-Fi, Ethernet,
+Thunderbolt, network) with the median round trip of three. `--json` prints
+the same as JSON, `--watch` keeps it up to date until Ctrl+C, and `--peer
+HOST[:PORT]` adds a server by address.
+
+A Mac that would not hold the model it is asked for whole sends its `/v1`
+requests to a Mac on the network that does, and relays the reply as it
+streams back; "whole" means in memory, with no routed experts and no PLE
+table streaming from the SSD. It looks for one that serves the same model
+base name, preferring the same variant, then the most precise one, then the
+shortest round trip, then the fastest, and if it finds one nothing downloads
+or loads locally. While that Mac does not answer (asleep, stopped, off the
+network), requests get a 503 with `Retry-After` in the API's own error shape,
+and the server keeps looking. `--local` runs the model on this Mac anyway;
+`--cluster-route` (or `SPLASH_CLUSTER_ROUTE=1`) routes whenever another server
+runs the model whole, even if this Mac could. `--private` keeps a server out
+of all of it: it advertises nothing, answers no `GET /cluster` (404) and
+sends no request elsewhere. A loopback `--host` (the default) still answers
+`GET /cluster`, but is not advertised, so the other Macs neither list it nor
+route requests to it.
+
+Many Wi-Fi networks do not pass Bonjour between computers. Name the other
+Macs by address instead: `--peer HOST[:PORT]` (port 8000 unless given) on
+`splash serve` or `splash cluster`, `SPLASH_PEERS=host[:port],...` for any
+command, or one per line in `~/.splash/peers` (`#` starts a comment). A
+server found both ways counts once. The wiring is in `server/cluster.py`
+(the peer record and selection), `server/discovery.py` (Bonjour and named
+peers), `server/router.py` (the relay) and `server/server.py` (the routes
+and startup).
+
+macOS asks once whether the app running Splash may find devices on the local
+network; refused, nothing is found or advertised. With the macOS firewall on,
+allow incoming connections to it too.
+
 ### Memory and context
 
 Splash sizes memory and context when it starts. Its Metal budget is the GPU's

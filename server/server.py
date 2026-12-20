@@ -15,6 +15,7 @@ import secrets
 import select
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -678,6 +679,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             if err is not None and err != "cancelled":
                 self.wfile.write(self._stream_error(err))
                 self.wfile.flush()
+                # An event stream has no length: the client would take a
+                # plain close for the end of the stream. A reset ends it
+                # visibly, after the error event has been sent.
+                self.abort_connection()
             return
         if err is not None:
             self.safe_error(APIError(502, self._peer_error(err), "server_error"))
@@ -687,6 +692,22 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
             self.wfile.flush()
+
+    def abort_connection(self):
+        """End the connection with a reset, so that a client reading a reply
+        that ended early sees the failure and not a clean end: with linger
+        zero, close sends RST after what is already sent. The error event
+        written before it is on its way (a loopback peer holds it already);
+        the handler writes nothing more, and shutdown_request, finding it
+        closed, only gives its slot back."""
+        try:
+            self.connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            self.connection.close()
+        except OSError:
+            # Already closed by the client: it cannot read the reply anyway.
+            pass
 
     def _peer_error(self, err):
         model = cluster.model_base(self.server.router.model)
@@ -1570,6 +1591,11 @@ class FrontendServer(HTTPServer):
             self.shutdown_request(request)
 
     def shutdown_request(self, request):
+        if request.fileno() < 0:
+            # Closed by its handler, which aborted the connection (abort_connection):
+            # there is nothing to linger for, only its slot to give back.
+            self.connections.release(request)
+            return
         self.connections.close(request)
 
     def server_close(self):
@@ -1952,6 +1978,7 @@ def main():
             webui=not args.no_webui,
             max_request_bytes=args.max_request_size,
             allowed_origins=args.allowed_origin,
+            private=args.private,
         )
         try:
             server.server_bind()
@@ -2195,11 +2222,6 @@ def main():
             signal.SIG_IGN if runtime is None else lambda *_: runtime.kill(),
         )
         try:
-            # Stop the cluster's threads before the engine's resources.
-            if router is not None:
-                router.close()
-            if advertiser is not None:
-                advertiser.close()
             # Stop accepting before the engine stops, which can take seconds:
             # a client that connects meanwhile is refused at once instead of
             # waiting in the backlog to be reset. server_close still answers
@@ -2216,6 +2238,17 @@ def main():
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             if server is not None:
                 server.server_close()
+            # Only now, after server_close: it queues the connection
+            # workers' sentinel behind what they serve and waits up to 2 s
+            # for them, so a forwarded request still running past that is
+            # cut by closing the router, not before. Closing it first would
+            # cut a request that had just finished. The router refuses new
+            # forwards once closed, and stops the browser the advertising
+            # reads.
+            if router is not None:
+                router.close()
+            if advertiser is not None:
+                advertiser.close()
             if failure is not None:
                 serve_record.failed(args.serve_record, failure)
     if stopped is not None:

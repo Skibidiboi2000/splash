@@ -15,8 +15,6 @@ from dataclasses import dataclass, field
 # this build speaks.
 SERVICE_TYPE = "_splash._tcp"
 PROTO = 1
-# Beyond this round trip a pair counts as not on the same fast link.
-kPairRttMs = 15.0
 # The most /cluster JSON is read from, and the deepest it may nest.
 kMaxClusterBody = 64 << 10
 kMaxClusterDepth = 8
