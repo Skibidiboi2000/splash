@@ -23,7 +23,16 @@ void requireCompatibleModel(const LoadedModel &model) {
       model.descriptor.draft != model.draft.layout ||
       !std::visit(
           [&](const auto &target) {
-            return model.descriptor.target == TargetLayout{target.layout} &&
+            // The descriptor names the whole model; a split's Mac loaded a run
+            // of it, so the two compare with the same window.
+            TargetLayout described = model.descriptor.target;
+            std::visit(
+                [&](auto &layout) {
+                  layout.splitLo = target.layout.splitLo;
+                  layout.splitHi = target.layout.splitHi;
+                },
+                described);
+            return described == TargetLayout{target.layout} &&
                    target.layout.vocabularySize ==
                        model.draft.layout.vocabularySize;
           },

@@ -154,7 +154,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
 
-  void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
+  // An empty projection (a stage holds no head image, or a weight its run does
+  // not hold) is nothing a plan can size: it is not included.
+  void include(const ops::Projection &projection) {
+    if (ops::ProjectionShape shape = projection.shape(); shape.outputSize && shape.inputSize)
+      decodeProjections.push_back(shape);
+  }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 
   // The window the target serves with its RoPE scaling, which everything
@@ -214,11 +219,19 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
-    return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
+    // A Mac of a split holds a run of the layers: its state and KV layers are
+    // those it holds (QwenHybridLayout::heldLayers); a Mac that runs alone
+    // holds every one, as its layouts describe.
+    const bool split = heldLo() || heldHi() != layers;
+    const uint32_t held = split ? heldHi() - heldLo() : layers;
+    // The head's projections are checked where the head runs: a stage past it
+    // runs none of them.
+    const bool headHere = !split || !heldLo();
+    return captured() && stateLayout.layers + kvLayout.attentionLayers == held &&
            (!stateLayout.layers || gdnShape().valid()) &&
            kvLayout.kvHeads == attentionKvHeads &&
            kvLayout.headDimension == attentionHeadDimension &&
-           sized(prefillProjections) && sized(decodeProjections) &&
+           (!headHere || (sized(prefillProjections) && sized(decodeProjections))) &&
            ((ffnKind == QwenFfnKind::Dense && dense) ||
             (ffnKind == QwenFfnKind::SparseMoe && moeBlockShape().valid() && (!leadingDenseLayers || dense)));
   }
@@ -707,9 +720,10 @@ protected:
     // stage's rows come from its head, their inputs already written.
     if (!range.first && base == 0)
       for (Step &step : steps) layers.addPrefillBegin(step);
-    // The layers before this pass's, by the trunk's kinds: a stage's count
-    // of its own layers from its first one.
-    for (uint32_t index = 0; index < range.first; ++index)
+    // The layers between this Mac's run's first and this pass's, by the
+    // trunk's kinds: the step's counters already begin at the run's first
+    // (QwenTarget::prefillStep).
+    for (uint32_t index = base; index < range.first; ++index)
       for (Step &step : steps) ++(geometry_.isFullAttentionLayer(index) ? step.attentionLayer : step.gdnLayer);
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)

@@ -26,7 +26,8 @@ constexpr uint32_t kMmaPrefillTileRows = 64;
 // tiles alone (LinearEpilogue).
 void validate(LinearWorkload w) {
   if (!w.matrix.outputSize || w.matrix.outputSize % 64 || !w.matrix.inputSize || w.matrix.inputSize % 64)
-    throw std::invalid_argument("invalid linear matrix");
+    throw std::invalid_argument("invalid linear matrix " + std::to_string(w.matrix.outputSize) + "x" +
+                                std::to_string(w.matrix.inputSize) + " rows " + std::to_string(w.rows));
   if (!w.rows || w.rows > SPLASH_PREFILL_TOKEN_BUDGET ||
       (w.epilogue == LinearEpilogue::GateUp && w.rows > kMaximumDecodeTileRows))
     throw std::invalid_argument("invalid linear workload");

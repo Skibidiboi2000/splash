@@ -1897,6 +1897,9 @@ def _start_stage(args, server, model_root, held):
     plans its memory before it loads, so it starts after the assignment).
     Returns the listener, which main keeps until the server ends."""
     host = args.host
+    # This listener answers the head's queries before its engine starts: on
+    # the stage port until then (the engine takes the port over once it
+    # starts, for the head's connection and passes).
     port = args.stage_port or STAGE_PORT
     # The engine reaches this listener at the address the head used, on this
     # Mac's network (a wildcard listen's is its address on the local one),
@@ -1922,8 +1925,10 @@ def _start_stage(args, server, model_root, held):
         if started:
             return
         args.split_lo, args.split_hi = int(lo), int(hi)
-        # The engine serves the head's passes at the address it listens on.
-        args.split = [f"{head_host}:{head_port}"]
+        # The engine connects to this stage's own listener, where the head's
+        # connection is passed on to it (the head reaches the stage, and the
+        # stage's engine is the other end of the same port).
+        args.split = [f"127.0.0.1:{listener.bound_port}"]
         running = engine_runtime.MultiplexedRuntime(
             _native_command(args, held), pending_limit=args.queue_size
         )
@@ -1947,6 +1952,11 @@ def _start_stage(args, server, model_root, held):
     listener = stage_server.StageServer(
         host, port, info, layers, on_status=lambda line: print_status(f"Stage · {line}")
     )
+    # A kept run is known before the head asks for it; the engine listens on
+    # the stage's port itself.
+    if args.split_layers:
+        first, last = (int(part) for part in args.split_layers.split("-"))
+        listener.info_layers = (first, last + 1)
     # The head this stage serves, as it said hello (the session reads it).
     listener.head = None
     threading.Thread(

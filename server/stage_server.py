@@ -80,6 +80,9 @@ class HeadSession:
         self.hello_timeout = hello_timeout
         # Called with the head's record ({id, name, port}) as its hello arrives.
         self.on_head = on_head
+        # The run this stage keeps whatever the head assigns (--split-layers),
+        # which a query answers, as (lo, hi); none without one.
+        self.info_layers = None
         self.held = (0, 0)
 
     def run(self) -> None:
@@ -94,6 +97,10 @@ class HeadSession:
             self.on_head({key: hello.get(key) for key in ("id", "name", "port")})
         info = self.info
         if hello.get("query"):
+            # Before any assignment, the run --split-layers keeps answers (a
+            # head asks where its layers end).
+            if not info.lo and not info.hi and self.info_layers:
+                info.lo, info.hi = self.info_layers
             answer = {
                 "name": info.name,
                 "mem": info.mem,

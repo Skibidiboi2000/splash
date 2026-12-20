@@ -89,8 +89,19 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
   // A stage holds a run of the layers: its vector begins at that run's first
   // (the loader's images), and an application of another layer is none (the
   // stage runs none of them).
-  const uint32_t first = weights.layout.heldLo();
-  if (weights.layers.size() != loop.weightLayers - first || weights.loop.has_value() != weights.layout.looped())
+  // The applications of the layers this Mac holds: from its run's first to
+  // the model's last (a head holds the first ones and runs the rest over the
+  // stages).
+  const uint32_t first = weights.layout.heldLo(), last = weights.layout.heldHi();
+  const uint32_t own = [&] {
+    uint32_t count = 0;
+    for (uint32_t application = 0; application < loop.applications(); ++application) {
+      const uint32_t layer = loop.weightLayer(application);
+      count += layer >= first && layer < last ? 1 : 0;
+    }
+    return count;
+  }();
+  if (weights.layers.size() != own || weights.loop.has_value() != weights.layout.looped())
     throw std::invalid_argument("Qwen4 weights do not match their layout's loop");
   applications_.resize(loop.applications());
   for (uint32_t application = 0; application < loop.applications(); ++application) {
@@ -733,7 +744,8 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
       geometry.include(layer.ple->value);
     }
   }
-  hyper(weights.finalHyper);
+  // A stage past the head loads no final mix: it includes nothing.
+  if (weights.finalHyper.down.outputSize) hyper(weights.finalHyper);
 }
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,

@@ -44,12 +44,16 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
   moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
   prefillProjections = decodeProjections;
-  include(logits);
-  // The draft's head over its subset of the vocabulary: a view of the head's
-  // rows (DFlashDraft), the head's shape over fewer of them.
-  ops::ProjectionShape subset = logits.shape();
-  subset.outputSize = draftVocabulary.columns(vocabularySize);
-  decodeProjections.push_back(subset);
+  // A stage past the head has no head projection: nothing of it is planned,
+  // neither the head nor the draft's view of its rows.
+  if (logits.outputSize) {
+    include(logits);
+    // The draft's head over its subset of the vocabulary: a view of the head's
+    // rows (DFlashDraft), the head's shape over fewer of them.
+    ops::ProjectionShape subset = logits.shape();
+    subset.outputSize = draftVocabulary.columns(vocabularySize);
+    decodeProjections.push_back(subset);
+  }
   for (auto *shapes : {&prefillProjections, &decodeProjections, &gateUpProjections}) {
     std::sort(shapes->begin(), shapes->end());
     shapes->erase(std::unique(shapes->begin(), shapes->end()), shapes->end());

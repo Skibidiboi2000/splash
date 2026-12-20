@@ -501,45 +501,52 @@ int printFamilies(int argc) {
 
 // A stage of a layer split (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md):
 // stage-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto HOST:PORT
-// [MAX_CACHE_DISK_BYTES] [native options], the head's address last. It starts
-// the engine of its run of layers, connects to its head, and serves the head's
-// passes (model::RuntimeModel::serveStage), which answer each with the rows'
-// state after its layers.
+// [MAX_CACHE_DISK_BYTES] [native options], its own address last (where its head
+// reaches it). It starts the engine of its run of layers, listens for its
+// head, and serves the head's passes (model::RuntimeModel::serveStage), which
+// answer each with the rows' state after its layers.
 int serveStage(int argc, char **argv) {
   if (argc < 6)
-    throw engine::UsageError("stage-native requires MODEL_DIRECTORY, MAX_CONTEXT, MAX_MEMORY_BYTES and the head's HOST:PORT");
-  // The head's address is the last argument; the rest is serve-native's.
-  const std::string head = argv[argc - 1];
+    throw engine::UsageError("stage-native requires MODEL_DIRECTORY, MAX_CONTEXT, MAX_MEMORY_BYTES and its own HOST:PORT");
+  // Its own address is the last argument; the rest is serve-native's.
+  const std::string mine = argv[argc - 1];
   std::vector<const char *> forwarded(argv, argv + argc - 1);
   const engine::NativeArguments arguments = engine::parseNativeArguments(int(forwarded.size()), forwarded.data());
 
-  const size_t colon = head.rfind(':');
+  const size_t colon = mine.rfind(':');
   if (colon == std::string::npos || colon == 0)
-    throw engine::UsageError("the head's address must be HOST:PORT");
-  const std::string host = head.substr(0, colon), port = head.substr(colon + 1);
+    throw engine::UsageError("the stage's address must be HOST:PORT");
+  const std::string host = mine.substr(0, colon), port = mine.substr(colon + 1);
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
   addrinfo *found = nullptr;
   if (const int err = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &found); err != 0)
-    throw engine::UsageError(std::string("cannot resolve the head ") + host + ": " + ::gai_strerror(err));
-  int fd = -1;
+    throw engine::UsageError(std::string("cannot resolve the stage's address ") + host + ": " + ::gai_strerror(err));
+  int listener = -1;
   std::string why = "no address for " + host;
-  for (addrinfo *ai = found; ai != nullptr && fd < 0; ai = ai->ai_next) {
+  for (addrinfo *ai = found; ai != nullptr && listener < 0; ai = ai->ai_next) {
     const int candidate = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (candidate < 0) continue;
-    if (::connect(candidate, ai->ai_addr, ai->ai_addrlen) == 0) {
-      fd = candidate;
+    const int one = 1;
+    ::setsockopt(candidate, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (::bind(candidate, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(candidate, 1) == 0) {
+      listener = candidate;
     } else {
-      why = "cannot reach the head " + head + " (" + std::strerror(errno) + ")";
+      why = "cannot listen on " + mine + " (" + std::strerror(errno) + ")";
       ::close(candidate);
     }
   }
   ::freeaddrinfo(found);
-  if (fd < 0) throw engine::UsageError(why);
+  if (listener < 0) throw engine::UsageError(why);
 
   engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
   auto runtime = engine::ServingRuntime::start(std::move(config), [](std::span<const uint8_t>) {}, [] { return 100.0; });
+  // One head at a time: the first connection the head makes.
+  const int fd = ::accept(listener, nullptr, nullptr);
+  ::close(listener);
+  if (fd < 0) throw engine::UsageError(std::string("no head connected (") + std::strerror(errno) + ")");
   const int status = runtime->modelRuntime().serveStage(fd);
   ::close(fd);
   return status;
