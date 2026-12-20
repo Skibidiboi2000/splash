@@ -36,6 +36,9 @@ enum Op : uint16_t {
   kFlush = 17,
   kRope = 18,
   kPing = 19,
+  // The head's acceptance of a decode step: the rows its path retained (a
+  // mask, header a), which the stage's commit writes.
+  kCommit = 20,
 };
 inline constexpr uint16_t kFail = 1; // a header's flag: the stage could not do it
 

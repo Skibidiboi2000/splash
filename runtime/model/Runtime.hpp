@@ -72,8 +72,9 @@ public:
   // A stage's pass (a split's lo > 0): one command over this Mac's layers for
   // the head's sequence `seq`, at `pos` with `rows` rows, whose state the
   // target's stage hooks copy in and out. `is_prefill` says whether it is a
-  // prompt chunk (the rows' history is written) or a decode step.
-  void runStagePass(int seq, int pos, uint32_t rows, bool is_prefill);
+  // prompt chunk (the rows' history is written) or a decode step, whose
+  // layout (its lane cap, tree rows and lane rows) the wire carried.
+  void runStagePass(int seq, int pos, uint32_t rows, bool is_prefill, uint32_t lane_cap = 0);
   // The head's handshake and messages on `fd` (a stage's serveStage), and the
   // rows one carries: the row size comes from the target.
   int serveStage(int fd) override;

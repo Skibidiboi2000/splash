@@ -68,6 +68,8 @@ public:
   // state to the other Macs at the end of its layers, where they run theirs
   // and send it back (remote, null on a stage and on a Mac that runs alone).
   void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
+  // The stages a head sends its rows to: none on a stage or a Mac alone.
+  [[nodiscard]] const std::shared_ptr<Remote> &splitRemote() const noexcept { return remote_; }
   [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
   [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
   // The first trunk layer this Mac holds, lo (QwenTarget::heldLo).
@@ -75,12 +77,14 @@ public:
   // A head's final hidden of its last pass, which its mix wrote after the hop
   // (addPrefillExperts): rows of the hidden size.
   [[nodiscard]] metal::MetalBuffer splitFinalHidden() const;
-  // A stage's pass (lo > 0): the rows the head sent, x, y and inj of `rows`
-  // rows, into this Mac's buffers before the layers run, and the state after
-  // them out (a prefill's x alone, its last block's injection applied) once
-  // the command has run them.
-  void stageRowsIn(metal::CommandGraph &graph, uint32_t rows, const void *x, const void *y, const void *inj);
-  void stageRowsOut(metal::CommandGraph &graph, uint32_t rows, bool prefill, void *x, void *y, void *inj);
+  // The rows the head sent, x, y and inj of `rows` rows, into the step's
+  // scratch (`scratch`: the prefill chunk's or the verify step's) before the
+  // layers run, and the state after them out (a prefill's x alone, its last
+  // block's injection applied) once the command has run them.
+  void stageRowsIn(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rows, const void *x,
+                   const void *y, const void *inj);
+  void stageRowsOut(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rows, bool prefill, void *x,
+                    void *y, void *inj);
   // A stage's next pass: where its rows come from and where they go, the
   // wire's buffers (set by the stage's runtime before it encodes the pass).
   struct StageRows {
@@ -105,7 +109,8 @@ public:
   [[nodiscard]] size_t splitStreamBytes() const noexcept {
     return size_t(geometry_.streamWidth()) * sizeof(float);
   }
-  [[nodiscard]] size_t splitHiddenBytes() const noexcept { return size_t(geometry_.hiddenSize) * sizeof(float); }
+  // The block output (Qwen4Scratch::branch) is bf16 rows of the hidden size.
+  [[nodiscard]] size_t splitHiddenBytes() const noexcept { return size_t(geometry_.hiddenSize) * sizeof(uint16_t); }
   [[nodiscard]] size_t splitInjectionBytes() const noexcept {
     return size_t(geometry_.hyperConnections) * sizeof(float);
   }

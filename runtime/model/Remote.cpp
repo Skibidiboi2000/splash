@@ -6,7 +6,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace splash::model {
@@ -32,24 +34,32 @@ std::string SocketRemote::connect(const std::string &host, const std::string &po
   if (const int err = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &found); err != 0)
     return std::string("cannot resolve ") + host + ": " + ::gai_strerror(err);
   std::string why = "no address for " + host;
-  for (addrinfo *ai = found; ai != nullptr; ai = ai->ai_next) {
-    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0) continue;
-    if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
-      // A stage that stops answering fails a read, never hangs the head: the
-      // hop waits on the CPU between GPU commands, and a stuck wait there
-      // stops the engine with no reason.
-      timeval timeout{};
-      timeout.tv_sec = kAnswerTimeoutSeconds;
-      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
-      std::lock_guard<std::mutex> lock(mutex_);
-      fd_ = fd;
-      why.clear();
-      break;
+  // The stage's engine binds its port as it starts, after the server that
+  // took the assignment has spawned it: a refused connection is retried for a
+  // minute before the link is called unreachable.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  for (;;) {
+    for (addrinfo *ai = found; ai != nullptr && fd_ < 0; ai = ai->ai_next) {
+      const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+      if (fd < 0) continue;
+      if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+        // A stage that stops answering fails a read, never hangs the head: the
+        // hop waits on the CPU between GPU commands, and a stuck wait there
+        // stops the engine with no reason.
+        timeval timeout{};
+        timeout.tv_sec = kAnswerTimeoutSeconds;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+        std::lock_guard<std::mutex> lock(mutex_);
+        fd_ = fd;
+        why.clear();
+        break;
+      }
+      why = std::string("cannot reach ") + host + ":" + port + " (" + std::strerror(errno) + ")";
+      ::close(fd);
     }
-    why = std::string("cannot reach ") + host + ":" + port + " (" + std::strerror(errno) + ")";
-    ::close(fd);
+    if (fd_ >= 0 || std::chrono::steady_clock::now() >= deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   ::freeaddrinfo(found);
   return why;
@@ -137,8 +147,8 @@ bool SocketRemote::exchange(const split::Header &sent, const void *payload, void
   return !(answer.flags & split::kFail);
 }
 
-bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int snap, int snap_row, void *x,
-                        void *y, void *inj, size_t xb, size_t yb, size_t ib) {
+bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
+                        size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib) {
   std::lock_guard<std::mutex> lock(mutex_);
   split::Header h;
   h.op = kind;
@@ -146,11 +156,12 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
   h.pos = pos;
   h.rows = rows;
   h.n_pend = n_pend;
-  h.a = snap;
-  h.b = snap_row;
+  h.a = lane_cap;
+  h.b = 0;
   h.id = next_id_++;
-  // The rows as they are, in one payload: x, then y, then inj.
-  const size_t bytes = xb + yb + ib;
+  // The rows as they are, in one payload: x, then y, then inj, then a decode
+  // step's layout (its tree rows and lane rows).
+  const size_t bytes = xb + yb + ib + layout_bytes;
   h.bytes = bytes;
   if (!lost_.empty() || fd_ < 0) return false;
   if (!split::writeAll(fd_, &h, sizeof h)) {
@@ -158,7 +169,7 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
     return false;
   }
   if ((xb && !split::writeAll(fd_, x, xb)) || (yb && !split::writeAll(fd_, y, yb)) ||
-      (ib && !split::writeAll(fd_, inj, ib))) {
+      (ib && !split::writeAll(fd_, inj, ib)) || (layout_bytes && !split::writeAll(fd_, layout, layout_bytes))) {
     lost_ = "the stage stopped answering (the connection failed)";
     return false;
   }

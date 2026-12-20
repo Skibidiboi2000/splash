@@ -147,7 +147,9 @@ void QwenTarget::requireLayers(size_t layers, size_t attentionLayers) const {
 }
 
 void QwenTarget::requireLayerPartition(uint32_t gdnLayers, uint32_t attentionLayers) const {
-  if (gdnLayers != geometry_.stateLayout.layers || attentionLayers != geometry_.kvLayout.attentionLayers)
+  // The step's counters are the trunk's; the layouts are the held run's.
+  if (gdnLayers - geometry_.gdnLayersBeforeHeld() != geometry_.stateLayout.layers ||
+      attentionLayers - geometry_.attentionLayersBeforeHeld() != geometry_.kvLayout.attentionLayers)
     throw std::logic_error("Qwen target layer partition mismatch");
 }
 
@@ -251,7 +253,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
                                  BlockOutput output) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
-  const uint32_t layer = step.gdnLayer++;
+  // The step's counters are the trunk's; a Mac of a split holds a run of the
+  // layers, whose state cells are indexed from the run's first.
+  const uint32_t layer = geometry_.heldGdn(step.gdnLayer++);
   linear.add(step.graph,
              {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
@@ -308,8 +312,11 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
                                  BlockOutput output, std::span<const ops::AttentionBlocks> blocks) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
-  const uint32_t layer = step.attentionLayer++;
-  const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
+  // The step's counter is the trunk's; the KV pool, its layers and their
+  // tables are indexed from the first layer this Mac holds.
+  const uint32_t trunk = step.attentionLayer++;
+  const uint32_t layer = geometry_.heldAttention(trunk);
+  const ops::AttentionVariant variant = geometry_.attentionVariant(trunk);
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
   // A layer that outputs its read rows alone adds its output to their

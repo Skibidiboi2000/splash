@@ -734,7 +734,8 @@ protected:
       // stage's spilled history is its own layers' KV pool).
       uint32_t trunkAttentionLayers = 0;
       for (uint32_t before = 0; before < index; ++before) trunkAttentionLayers += geometry_.isFullAttentionLayer(before);
-      for (Step &step : steps) layers.addPrefillLayer(step, index - base);
+      // The family's layers are the trunk's: it translates to its own run.
+      for (Step &step : steps) layers.addPrefillLayer(step, index);
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
       // (AneFfn); here where no other step's mixer comes next, or where the
@@ -758,9 +759,9 @@ protected:
       if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
-    // A stage's range ends at its last held layer, not the trunk's: its pass
-    // ends where its layers do.
-    if (range.end != geometry_.layers && range.end != base + geometry_.heldHi()) return outputs;
+    // Only the head's range ends the rows: at its last held layer (a Mac that
+    // runs alone holds every layer). A stage past it never ends them.
+    if (base != 0 || range.end != geometry_.heldHi()) return outputs;
     outputs.reserve(steps.size());
     for (Step &step : steps) {
       requireLayerPartition(step.gdnLayer, step.attentionLayer);
