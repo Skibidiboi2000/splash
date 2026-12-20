@@ -1635,36 +1635,6 @@ def parse_args(argv=None):
         default=False,
         help="run the model here and route nothing to peers",
     )
-    # A layer split: this Mac's stages, or this Mac as a stage of a head.
-    parser.add_argument(
-        "--split",
-        action="append",
-        type=serve_options.parse_address,
-        default=[],
-        metavar="HOST:PORT",
-        help="run the model's layers across Macs: the stage at HOST:PORT "
-        "(repeatable, in layer order)",
-    )
-    parser.add_argument(
-        "--stage",
-        type=serve_options.parse_address,
-        metavar="HOST:PORT",
-        help="hold a run of the model's layers for the head at HOST:PORT",
-    )
-    parser.add_argument(
-        "--stage-port",
-        type=serve_options.parse_port,
-        default=0,
-        metavar="PORT",
-        help="the port this stage listens on for its head (default: 9330)",
-    )
-    parser.add_argument(
-        "--split-layers",
-        type=serve_options.parse_layer_run,
-        metavar="A-B",
-        help="the layers this Mac holds, 0-based and inclusive (default: the "
-        "head places them)",
-    )
     parser.add_argument(
         "--cluster-route",
         action="store_true",
