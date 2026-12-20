@@ -70,6 +70,9 @@ public:
   void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
   [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
   [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
+  // A head's final hidden of its last pass, which its mix wrote after the hop
+  // (addPrefillExperts): rows of the hidden size.
+  [[nodiscard]] metal::MetalBuffer splitFinalHidden() const;
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
@@ -164,6 +167,9 @@ private:
   // its last value (mutable: the hop runs inside a const layer step).
   mutable metal::SharedEvent hopEvent_{};
   mutable uint64_t hopValue_ = 0;
+  // A head's final hidden of its last pass (splitFinalHidden), written by its
+  // final mix after the hop.
+  mutable metal::MetalBuffer splitFinalHidden_{};
 };
 
 } // namespace splash::model

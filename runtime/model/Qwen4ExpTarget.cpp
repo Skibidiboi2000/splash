@@ -100,6 +100,8 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
 
+metal::MetalBuffer Qwen4ExpTarget::splitFinalHidden() const { return splitFinalHidden_; }
+
 void Qwen4ExpTarget::setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote) {
   const uint32_t layers = geometry_.layers;
   if (lo > hi || hi > layers)
@@ -331,10 +333,18 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The head's last layer: the rows go to the Macs that run the rest, and
-  // come back after their layers. The GPU signals the event once this
+  // come back after their layers; then its own final mix, which the runtime
+  // reads instead of addPrefillEnd's. The GPU signals the event once this
   // command's work is done; the hop runs on the CPU while the GPU waits,
   // never inside a GPU wait a slow network could time out.
-  if (remote_ && index + 1 == hi_) addHop(step);
+  if (remote_ && index + 1 == hi_) {
+    addHop(step);
+    // The final mix of the rows the hop brought back, into the streams, of
+    // which the hidden rows are the head's final hidden (addPrefillEnd's
+    // mix, which the runtime skips for a split).
+    splitFinalHidden_ = step.scratch.streams;
+    addMix(step, weights_.finalHyper, splitFinalHidden_, false);
+  }
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).

@@ -789,10 +789,12 @@ struct Runtime::Impl {
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     // A split (RuntimeContext::splitLo/High/Remote): this Mac's run of layers,
-    // and, for a head, the Macs that run the rest.
+    // and, for a head, the Macs that run the rest. Its passes run its layers
+    // alone (limits below).
     if (auto *qwen4 = dynamic_cast<Qwen4ExpTarget *>(targetModel.get())) {
       const uint32_t hi = value.splitHi ? value.splitHi : geometry.target.layers;
       qwen4->setSplit(value.splitLo, hi, value.splitRemote);
+      if (value.splitLo || hi < geometry.target.layers) limits.layers = hi - value.splitLo;
     } else if (value.splitLo || value.splitHi || value.splitRemote) {
       throw std::invalid_argument("only the Qwen4 target splits across Macs");
     }
@@ -2422,7 +2424,11 @@ struct Runtime::Impl {
                                     std::span<const ModelBatchItem> items,
                                     std::array<Request *, kLaneCount> &entries, SpilledKvReads &reads,
                                     QwenPrefillLayers layers) {
-    const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
+    // The ends of a split's pass: the layers held here, then the head's mix
+    // (the final hidden) after the hop the target made at its last layer.
+    const uint32_t full = geometry.target.layers;
+    const bool split = limits.layers != full;
+    const bool begins = !layers.first, ends = layers.end == (split ? limits.layers : full);
     const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
@@ -2545,8 +2551,14 @@ struct Runtime::Impl {
       if (ends) {
         const auto [c, s] = parts[lane].back();
         const PrefillSequence &last = chunks[c].sequences[s];
-        const MetalBuffer lastRow =
-            prefillU16(finalHidden[c], last.rowBegin + last.part.tokenCount - 1, 1, geometry.target.hiddenSize);
+        MetalBuffer lastRow = prefillU16(finalHidden[c], last.rowBegin + last.part.tokenCount - 1, 1,
+                                         geometry.target.hiddenSize);
+        // A head's final mix after the hop wrote its rows (the target ran the
+        // layers it holds; the Macs they went to ran the rest), which the
+        // head reads.
+        if (split)
+          lastRow = prefillU16(static_cast<Qwen4ExpTarget *>(targetModel.get())->splitFinalHidden(),
+                               last.rowBegin + last.part.tokenCount - 1, 1, geometry.target.hiddenSize);
         if (const auto selection = finishPrompt(graph, *entries[lane], items[lane], lastRow, lane))
           selections[selectionCount++] = *selection;
         outputs.lastRows[lane] = lastRow;
@@ -3907,7 +3919,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
     throw std::invalid_argument("Qwen prefill cannot resume a mask plan");
   }
   const QwenPrefillLayers layers = impl_->passLayers(plan);
-  const bool begins = !layers.first, ends = layers.end == impl_->geometry.target.layers;
+  // A split's pass ends at the layers held here; its head's mix runs after the hop.
+  const uint32_t full = impl_->geometry.target.layers;
+  const bool split = impl_->limits.layers != full;
+  const bool begins = !layers.first, ends = layers.end == (split ? impl_->limits.layers : full);
 
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.
