@@ -2601,7 +2601,8 @@ MetalBuffer MetalBackend::reserveBuffer(uint64_t bytes,
                                         std::string_view label,
                                         BufferReach reach) {
     checkOperation();
-    if (!bytes) throw MetalBackendError("Metal buffer size must be positive");
+    if (!bytes)
+        throw MetalBackendError("Metal buffer size must be positive: " + std::string(label));
     if (bytes > impl_->capabilities.maxBufferLengthBytes) {
         throw MetalBackendError("Metal buffer exceeds maxBufferLength");
     }

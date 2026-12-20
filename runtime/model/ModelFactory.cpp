@@ -107,7 +107,15 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .readers = options.readers,
                                    .floorChunkBytes = apple7or8 ? kExpertElasticChunkBytes : 0};
   return std::visit(
-      [&](const auto &layout) -> TargetWeights {
+      [&](const auto &given) -> TargetWeights {
+        // A split's Mac holds a run of the layers, and its family reads the
+        // same window the loader plans: the layer weights are indexed by it,
+        // and the KV and state layouts are those of its layers.
+        auto layout = given;
+        if (options.split()) {
+          layout.splitLo = options.splitLo;
+          layout.splitHi = options.splitHi;
+        }
         const std::filesystem::path directory = root / "target";
         // A streamed table's store: its memory and readers here, the rows a
         // step stages and prefetches from the family.
@@ -116,8 +124,12 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.readers = options.readers;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
-                                         options.weights);
+          SafetensorsTargetPlan plan = safetensorsTargetPlan(layout);
+          if (options.split()) {
+            plan.layerLo = options.splitLo;
+            plan.layerHi = options.splitHi ? options.splitHi : plan.layerImages;
+          }
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
