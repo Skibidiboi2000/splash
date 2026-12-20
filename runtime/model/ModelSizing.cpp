@@ -10,6 +10,7 @@
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
 
+#include <algorithm>
 #include <span>
 #include <vector>
 
@@ -35,10 +36,12 @@ uint64_t loadedBytes(std::span<const gguf::Image> images) {
 // takes, while their sources are open: what loads while every part `streams`
 // lets stream does, and what each such part adds where it loads instead,
 // the routed experts' slot table with them. Its images begin with
-// `layerImages` layer images, the first MoE layer's `firstMoeLayer`.
+// `layerImages` layer images, the first MoE layer's `firstMoeLayer`; a Mac
+// that holds trunk layers [layerLo, layerHi) of them sizes those alone.
 template <class Layout, class Plan>
 StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams,
-                                uint32_t layerImages, uint32_t firstMoeLayer) {
+                                uint32_t layerImages, uint32_t firstMoeLayer, uint32_t layerLo = 0,
+                                uint32_t layerHi = 0) {
   streams.streamExperts = streams.streamExperts && layout.ffnKind == QwenFfnKind::SparseMoe;
   StreamableWeights result;
   std::vector<gguf::Image> streamed;
@@ -74,8 +77,10 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
         loadedBytes(plan({.streamTable = result.tableBytes != 0, .weights = streams.weights})) - result.loadedBytes +
         residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
-    blocks.blocks = gguf::streamedExperts(
-        std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));
+    // The layers this Mac holds, from their first MoE block on.
+    const uint32_t hi = layerHi ? layerHi : layerImages;
+    const uint32_t moeFirst = std::max(layerLo, firstMoeLayer);
+    blocks.blocks = gguf::streamedExperts(std::span(streamed).subspan(moeFirst, hi > moeFirst ? hi - moeFirst : 0));
     result.expertMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape());
   }
   return result;
@@ -84,24 +89,27 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
 } // namespace
 
 StreamableWeights streamableWeights(const std::filesystem::path &root, const ModelDescriptor &descriptor,
-                                    gguf::PlanOptions streams, bool apple7Or8) {
+                                    gguf::PlanOptions streams, bool apple7Or8, uint32_t splitLo = 0,
+                                    uint32_t splitHi = 0) {
   StreamableWeights result = std::visit(
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
         if (descriptor.targetSource == TargetSource::Gguf) {
           const OpenGguf target(findTargetGgufs(directory));
-          const GgufTargetPlan plan = ggufTargetPlan(layout);
+          GgufTargetPlan plan = ggufTargetPlan(layout);
+          plan.layerLo = splitLo;
+          plan.layerHi = splitHi;
           return targetWeights(
               layout,
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
-              streams, plan.layerImages, plan.firstMoeLayer);
+              streams, plan.layerImages, plan.firstMoeLayer, splitLo, splitHi);
         }
         const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,
             [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
-            streams, plan.layerImages, plan.firstMoeLayer);
+            streams, plan.layerImages, plan.firstMoeLayer, splitLo, splitHi);
       },
       descriptor.target);
   if (apple7Or8) {

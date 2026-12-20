@@ -202,6 +202,12 @@ struct RuntimeResourcesConfig {
   // does (startAneFfn); and it serves this context where its plan holds it
   // (ServingRuntime::start). Zero for none.
   uint32_t relaunchContext = 0;
+  // A model split across Macs (NativeArguments::splitLo/splitHi/splitPeer):
+  // this Mac's trunk layers [lo, hi), hi zero for every one, and the first
+  // stage's HOST:PORT when this Mac is the head, which create() connects to.
+  uint32_t splitLo = 0;
+  uint32_t splitHi = 0;
+  std::string splitPeer;
   // The process's existing pressure observer runs before resource assembly;
   // it only publishes a level. Bootstrap checks it at Metal operation
   // boundaries; after Ready the transport control handler keeps it current.
@@ -399,7 +405,8 @@ private:
                    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-                   model::VerifyRows verifyRows);
+                   model::VerifyRows verifyRows, std::shared_ptr<model::Remote> splitRemote = nullptr,
+                   uint32_t splitLo = 0, uint32_t splitHi = 0);
   // Takes back the restore points the last process left in a persistent
   // tier (Cache::adopt) and opens its files for this one.
   void adoptPersistentCache();
@@ -443,6 +450,10 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  // The split, which modelContext() passes on.
+  std::shared_ptr<model::Remote> splitRemote_;
+  uint32_t splitLo_ = 0;
+  uint32_t splitHi_ = 0;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

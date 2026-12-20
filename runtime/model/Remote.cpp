@@ -1,0 +1,235 @@
+#include "model/Remote.hpp"
+
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace splash::model {
+
+SocketRemote::~SocketRemote() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (fd_ >= 0) {
+    ::shutdown(fd_, SHUT_RDWR);
+    ::close(fd_);
+    fd_ = -1;
+  }
+}
+
+std::string SocketRemote::connect(const std::string &host, const std::string &port) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo *found = nullptr;
+  if (const int err = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &found); err != 0)
+    return std::string("cannot resolve ") + host + ": " + ::gai_strerror(err);
+  std::string why = "no address for " + host;
+  for (addrinfo *ai = found; ai != nullptr; ai = ai->ai_next) {
+    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      fd_ = fd;
+      why.clear();
+      break;
+    }
+    why = std::string("cannot reach ") + host + ":" + port + " (" + std::strerror(errno) + ")";
+    ::close(fd);
+  }
+  ::freeaddrinfo(found);
+  return why;
+}
+
+std::string SocketRemote::hello(std::string_view digest, std::span<const std::pair<uint32_t, uint32_t>> assignment) {
+  // The head's hello, which the stage server reads as it reads its own
+  // (server/stage_server.py HeadSession): JSON with the wire's version, the
+  // files' digest and the assignment.
+  std::string body = "{\"proto\":1,\"digest\":\"" + std::string(digest) + "\",\"chain\":[],\"query\":false,\"assign\":[";
+  for (size_t index = 0; index < assignment.size(); ++index)
+    body += (index ? std::string(",") : std::string()) + "[" + std::to_string(assignment[index].first) + "," +
+            std::to_string(assignment[index].second) + "]";
+  body += "]}";
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!lost_.empty() || fd_ < 0) return "the stage is not connected";
+  split::Header h;
+  h.op = split::kHello;
+  h.id = next_id_++;
+  h.bytes = body.size();
+  if (!split::writeMessage(fd_, h, body.data(), body.size())) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return lost_;
+  }
+  split::Header answer;
+  if (!split::readHeader(fd_, &answer)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return lost_;
+  }
+  std::vector<char> payload(size_t(answer.bytes));
+  if (answer.bytes && !split::readExact(fd_, payload.data(), payload.size())) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return lost_;
+  }
+  const std::string text(payload.begin(), payload.end());
+  if (answer.flags & split::kFail) {
+    lost_ = "the stage refused the split";
+    return text.empty() ? lost_ : text;
+  }
+  return text;
+}
+
+std::string SocketRemote::lost() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return lost_;
+}
+
+bool SocketRemote::exchange(const split::Header &sent, const void *payload, void *back, size_t bytes) {
+  // One message in flight: the ring answers in order (the mutex is held by
+  // the caller).
+  if (!lost_.empty() || fd_ < 0) return false;
+  if (!split::writeMessage(fd_, sent, payload, sent.bytes)) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return false;
+  }
+  split::Header answer;
+  if (!split::readHeader(fd_, &answer)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return false;
+  }
+  if (answer.id != sent.id) {
+    lost_ = "the stage answered a message that was not sent";
+    return false;
+  }
+  if (back != nullptr && answer.bytes > 0) {
+    const size_t take = size_t(std::min<uint64_t>(answer.bytes, bytes));
+    if (!split::readExact(fd_, back, take)) {
+      lost_ = "the stage stopped answering (the connection ended)";
+      return false;
+    }
+    // Anything past what the buffers hold is read and dropped.
+    std::vector<uint8_t> rest(size_t(answer.bytes) - take);
+    if (!rest.empty() && !split::readExact(fd_, rest.data(), rest.size())) {
+      lost_ = "the stage stopped answering (the connection ended)";
+      return false;
+    }
+  } else if (answer.bytes > 0) {
+    std::vector<uint8_t> drop(size_t(answer.bytes));
+    if (!split::readExact(fd_, drop.data(), drop.size())) {
+      lost_ = "the stage stopped answering (the connection ended)";
+      return false;
+    }
+  }
+  return !(answer.flags & split::kFail);
+}
+
+bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int snap, int snap_row, void *x,
+                        void *y, void *inj, size_t xb, size_t yb, size_t ib) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  split::Header h;
+  h.op = kind;
+  h.seq = seq;
+  h.pos = pos;
+  h.rows = rows;
+  h.n_pend = n_pend;
+  h.a = snap;
+  h.b = snap_row;
+  h.id = next_id_++;
+  // The rows as they are, in one payload: x, then y, then inj.
+  const size_t bytes = xb + yb + ib;
+  h.bytes = bytes;
+  if (!lost_.empty() || fd_ < 0) return false;
+  if (!split::writeAll(fd_, &h, sizeof h)) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return false;
+  }
+  if ((xb && !split::writeAll(fd_, x, xb)) || (yb && !split::writeAll(fd_, y, yb)) ||
+      (ib && !split::writeAll(fd_, inj, ib))) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return false;
+  }
+  split::Header answer;
+  if (!split::readHeader(fd_, &answer)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return false;
+  }
+  if (answer.id != h.id || (answer.flags & split::kFail)) {
+    lost_ = "the stage refused the pass";
+    return false;
+  }
+  // A prefill comes back as its residual streams alone, its last block's
+  // injection already applied; a step and a verify as all three.
+  const size_t expect = kind == split::kPrefill ? xb : bytes;
+  if (answer.bytes != expect) {
+    lost_ = "the stage sent the wrong number of bytes back";
+    return false;
+  }
+  if (xb && !split::readExact(fd_, x, xb)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return false;
+  }
+  if (kind != split::kPrefill) {
+    if ((yb && !split::readExact(fd_, y, yb)) || (ib && !split::readExact(fd_, inj, ib))) {
+      lost_ = "the stage stopped answering (the connection ended)";
+      return false;
+    }
+  }
+  return true;
+}
+
+int SocketRemote::control(split::Op op, int seq, int pos, int n_pend, int a, int b) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  split::Header h;
+  h.op = op;
+  h.seq = seq;
+  h.pos = pos;
+  h.n_pend = n_pend;
+  h.a = a;
+  h.b = b;
+  h.id = next_id_++;
+  if (!lost_.empty() || fd_ < 0) return -1;
+  if (!split::writeMessage(fd_, h, nullptr, 0)) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return -1;
+  }
+  split::Header answer;
+  if (!split::readHeader(fd_, &answer)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return -1;
+  }
+  if (answer.flags & split::kFail) return -1;
+  switch (op) {
+  case split::kNewSeq:
+    return answer.seq;
+  case split::kGrow:
+    return answer.b;
+  case split::kNewCkpt:
+    return answer.a;
+  default:
+    return 0;
+  }
+}
+
+void SocketRemote::rope(int seq, int rope_n, int rope_delta, const int32_t *table) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  split::Header h;
+  h.op = split::kRope;
+  h.seq = seq;
+  h.a = rope_n;
+  h.b = rope_delta;
+  h.id = next_id_++;
+  const size_t bytes = rope_n > 0 && table ? size_t(rope_n) * 3 * sizeof(int32_t) : 0;
+  if (!lost_.empty() || fd_ < 0) return;
+  if (!split::writeMessage(fd_, h, table, bytes)) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return;
+  }
+  split::Header answer;
+  if (!split::readHeader(fd_, &answer)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return;
+  }
+}
+
+} // namespace splash::model

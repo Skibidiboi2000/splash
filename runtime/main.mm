@@ -13,6 +13,8 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #include <mach/mach_error.h>
 #include <sysexits.h>
 #include <unistd.h>
@@ -254,6 +256,9 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
   config.resources.lanes = arguments.lanes;
+  config.resources.splitLo = arguments.splitLo;
+  config.resources.splitHi = arguments.splitHi;
+  config.resources.splitPeer = arguments.splitPeer;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
@@ -529,6 +534,52 @@ int printFamilies(int argc) {
   return 0;
 }
 
+// A stage of a layer split (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md):
+// stage-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto HOST:PORT
+// [MAX_CACHE_DISK_BYTES] [native options], the head's address last. It starts
+// the engine of its run of layers, connects to its head, and serves the head's
+// passes (model::RuntimeModel::serveStage), which answer each with the rows'
+// state after its layers.
+int serveStage(int argc, char **argv) {
+  if (argc < 6)
+    throw engine::UsageError("stage-native requires MODEL_DIRECTORY, MAX_CONTEXT, MAX_MEMORY_BYTES and the head's HOST:PORT");
+  // The head's address is the last argument; the rest is serve-native's.
+  const std::string head = argv[argc - 1];
+  std::vector<const char *> forwarded(argv, argv + argc - 1);
+  const engine::NativeArguments arguments = engine::parseNativeArguments(int(forwarded.size()), forwarded.data());
+
+  const size_t colon = head.rfind(':');
+  if (colon == std::string::npos || colon == 0)
+    throw engine::UsageError("the head's address must be HOST:PORT");
+  const std::string host = head.substr(0, colon), port = head.substr(colon + 1);
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo *found = nullptr;
+  if (const int err = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &found); err != 0)
+    throw engine::UsageError(std::string("cannot resolve the head ") + host + ": " + ::gai_strerror(err));
+  int fd = -1;
+  std::string why = "no address for " + host;
+  for (addrinfo *ai = found; ai != nullptr && fd < 0; ai = ai->ai_next) {
+    const int candidate = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (candidate < 0) continue;
+    if (::connect(candidate, ai->ai_addr, ai->ai_addrlen) == 0) {
+      fd = candidate;
+    } else {
+      why = "cannot reach the head " + head + " (" + std::strerror(errno) + ")";
+      ::close(candidate);
+    }
+  }
+  ::freeaddrinfo(found);
+  if (fd < 0) throw engine::UsageError(why);
+
+  engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
+  auto runtime = engine::ServingRuntime::start(std::move(config), [](std::span<const uint8_t>) {}, [] { return 100.0; });
+  const int status = runtime->modelRuntime().serveStage(fd);
+  ::close(fd);
+  return status;
+}
+
 } // namespace
 } // namespace splash
 
@@ -546,6 +597,8 @@ int main(int argc, char **argv) {
         return splash::printFamilies(argc);
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
+      if (command == "stage-native")
+        return splash::serveStage(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
                                                        : "unknown command " + std::string(command));
     } catch (const std::exception &) {

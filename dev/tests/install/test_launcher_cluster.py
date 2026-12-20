@@ -46,6 +46,53 @@ class ClusterFlagsTests(unittest.TestCase):
         self.assertIn("--private", command)
         self.assertIn("--peer=10.0.0.2", command)
 
+    def test_stage_command_parses(self):
+        args = launcher.parse_args(
+            [
+                "stage",
+                "--model",
+                "owner/repo",
+                "--layers",
+                "10-30",
+                "--stage-port",
+                "9331",
+                "--mem-budget",
+                "24G",
+            ]
+        )
+        self.assertEqual(args.command, "stage")
+        self.assertEqual(args.split_layers, "10-30")
+        self.assertEqual(args.stage_port, 9331)
+        self.assertEqual(args.mem_budget, 24 * 1024**3)
+
+    def test_stage_command_line_carries_the_split(self):
+        args = launcher.parse_args(
+            ["stage", "--model", "owner/repo", "--layers", "10-30"]
+        )
+        command, _ = launcher._server(
+            args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
+        )
+        self.assertIn("--split-layers=10-30", command)
+
+    def test_serve_split_flags(self):
+        args = launcher.parse_args(
+            [
+                "serve",
+                "--model",
+                "owner/repo",
+                "--split",
+                "10.55.0.2:9330",
+                "--split",
+                "10.55.0.3:9330",
+            ]
+        )
+        self.assertEqual(args.split, ["10.55.0.2:9330", "10.55.0.3:9330"])
+        command, _ = launcher._server(
+            args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
+        )
+        self.assertIn("--split=10.55.0.2:9330", command)
+        self.assertIn("--split=10.55.0.3:9330", command)
+
     def test_cluster_subcommand_parses(self):
         args = launcher.parse_args(["cluster", "--json", "--peer", "10.0.0.2"])
         self.assertEqual(args.command, "cluster")

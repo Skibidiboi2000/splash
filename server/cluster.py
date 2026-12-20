@@ -324,6 +324,62 @@ def pick_server(peers, model, runs_whole_here):
     return best
 
 
+def pick_pair(peers, model, max_rtt_ms=15.0):
+    """The peer a Mac streaming `model` pairs with: one that streams the same
+    model, answers, and is within the round trip (Thunderbolt). The earliest
+    started wins (`since`, then id). None when no peer qualifies."""
+    if not model:
+        return None
+    base = model_base(model)
+    best = None
+    best_key = None
+    for p in peers:
+        if not (
+            p.proto == PROTO
+            and not p.whole
+            and not p.routes_to
+            and not p.stage_port
+            and p.rtt_ms > 0
+            and p.rtt_ms <= max_rtt_ms
+            and p.host
+            and p.port > 0
+            and model_base(p.model) == base
+        ):
+            continue
+        key = (p.since if p.since > 0 else 1e18, p.id)
+        if best_key is None or key < best_key:
+            best, best_key = p, key
+    return best
+
+
+def pick_head_for_stage(peers, model, max_rtt_ms=15.0):
+    """The peer a stage pairs with: the earliest peer that runs `model` alone
+    (streams it, routes nothing) within the round trip. None when no peer
+    qualifies."""
+    if not model:
+        return None
+    base = model_base(model)
+    best = None
+    best_key = None
+    for p in peers:
+        if not (
+            p.proto == PROTO
+            and not p.whole
+            and not p.routes_to
+            and not p.stage_port
+            and p.rtt_ms > 0
+            and p.rtt_ms <= max_rtt_ms
+            and p.host
+            and p.port > 0
+            and model_base(p.model) == base
+        ):
+            continue
+        key = (p.since if p.since > 0 else 1e18, p.id)
+        if best_key is None or key < best_key:
+            best, best_key = p, key
+    return best
+
+
 def _chip_short(chip):
     return chip[len("Apple ") :] if chip.startswith("Apple ") else chip
 

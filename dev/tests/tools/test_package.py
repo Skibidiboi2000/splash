@@ -1025,6 +1025,15 @@ class InstallerTests(unittest.TestCase):
                 )
         self.assertEqual((hub / "latest").read_text(), "1.0\n")
 
+    def test_the_runtime_ships_every_module_the_server_imports(self):
+        # A server module left out of the allowlist is a packaged runtime
+        # that crashes on import ("cannot import name 'cluster'").
+        server = package.ROOT / "server"
+        modules = {p.name for p in server.glob("*.py")}
+        self.assertEqual(modules - set(package.SERVER_FILES), set())
+        dialects = {p.name for p in (server / "dialects").glob("*.py")}
+        self.assertEqual(dialects - set(package.DIALECT_FILES), set())
+
 
 if __name__ == "__main__":
     unittest.main()

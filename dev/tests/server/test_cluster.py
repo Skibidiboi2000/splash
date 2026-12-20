@@ -26,6 +26,36 @@ def peer(**kw):
     return PeerInfo(**base)
 
 
+class PairingTests(unittest.TestCase):
+    def test_pick_pair_takes_the_earliest_streaming_peer_within_the_round_trip(self):
+        peers = [
+            peer(whole=False, model="m:4bit", rtt_ms=30, id="far", since=0),
+            peer(whole=False, model="m:4bit", rtt_ms=2, id="later", since=5),
+            peer(whole=False, model="m:4bit", rtt_ms=2, id="first", since=1),
+        ]
+        self.assertEqual(cluster.pick_pair(peers, "m:4bit").since, 1)
+
+    def test_pick_pair_skips_a_peer_that_is_no_pair(self):
+        peers = [
+            peer(whole=True, id="whole"),
+            peer(whole=False, routes_to="x", id="routes"),
+            peer(whole=False, stage_port=9330, id="stage"),
+            peer(whole=False, model="other:4bit", id="other"),
+            peer(whole=False, rtt_ms=40, id="slow"),
+        ]
+        self.assertIsNone(cluster.pick_pair(peers, "m:4bit"))
+
+    def test_pick_head_for_stage_skips_a_head_that_is_not_streamed_alone(self):
+        peers = [
+            peer(whole=True, id="whole", since=1),
+            peer(whole=False, routes_to="x", id="routes", since=2),
+            peer(whole=False, rtt_ms=3, since=9, id="head"),
+        ]
+        self.assertEqual(
+            cluster.pick_head_for_stage(peers, "qwen3.8-flash-next:4bit").since, 9
+        )
+
+
 class TxtTests(unittest.TestCase):
     def test_txt_round_trips_the_short_fields(self):
         m = peer(model="qwen3.8-27b:4bit", whole=False, tok_s=61.0, ram_gb=64)

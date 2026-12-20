@@ -14,6 +14,8 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -110,23 +112,80 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
                                metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                uint32_t prefillChunks)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
-      steps_(weights, geometry_, backend, prefillChunks) {
+      steps_(weights, geometry_, backend, prefillChunks), hi_(geometry.layers) {
+  setSplit(0, geometry.layers, nullptr);
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   const LayerLoop loop = weights.layout.loop();
-  if (weights.layers.size() != loop.weightLayers || weights.loop.has_value() != weights.layout.looped())
+  // A stage holds a run of the layers: its vector begins at that run's first
+  // (the loader's images), and an application of another layer is none (the
+  // stage runs none of them).
+  const uint32_t first = weights.layout.heldLo();
+  if (weights.layers.size() != loop.weightLayers - first || weights.loop.has_value() != weights.layout.looped())
     throw std::invalid_argument("Qwen4 weights do not match their layout's loop");
-  for (uint32_t application = 0; application < loop.applications(); ++application)
-    applications_.push_back(&weights.layers[loop.weightLayer(application)]);
-  requireLayers(applications_.size(),
-                static_cast<size_t>(std::ranges::count_if(applications_, [](const Qwen4ExpLayerWeights *layer) {
-                  return std::holds_alternative<QwenAttentionWeights>(layer->mixer);
-                })));
+  applications_.resize(loop.applications());
+  for (uint32_t application = 0; application < loop.applications(); ++application) {
+    const uint32_t layer = loop.weightLayer(application);
+    if (layer >= first) applications_[application] = &weights.layers[layer - first];
+  }
+  // The applications this Mac holds, and the attention layers among them
+  // (the trunk's first `heldHi` applications).
+  const uint32_t held = weights.layout.heldHi();
+  requireLayers(held,
+                static_cast<size_t>(std::ranges::count_if(applications_.begin(), applications_.begin() + held,
+                                                         [](const Qwen4ExpLayerWeights *layer) {
+                                                           return std::holds_alternative<QwenAttentionWeights>(
+                                                               layer->mixer);
+                                                         })));
   requireSharedAttention();
   requireDraftRows(false, false);
 }
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
+
+metal::MetalBuffer Qwen4ExpTarget::splitFinalHidden() const { return splitFinalHidden_; }
+
+void Qwen4ExpTarget::stageRowsIn(metal::CommandGraph &graph, uint32_t rows, const void *x, const void *y,
+                                 const void *inj) {
+  // The prefill scratch of the pass's chunk (prefillScratch(0)): the streams the
+  // layers read, the block output, and the injection weights.
+  const Qwen4Scratch &h = steps_.prefillScratch(0);
+  const size_t xb = size_t(rows) * geometry_.streamWidth() * sizeof(float);
+  const size_t yb = size_t(rows) * geometry_.hiddenSize * sizeof(float);
+  const size_t ib = size_t(rows) * geometry_.hyperConnections * sizeof(float);
+  graph.host([streams = h.streams, branch = h.branch, weights = h.weights, x, y, inj, xb, yb, ib] {
+    std::memcpy(streams.contents(), x, xb);
+    std::memcpy(branch.contents(), y, yb);
+    std::memcpy(weights.contents(), inj, ib);
+  });
+}
+
+void Qwen4ExpTarget::stageRowsOut(metal::CommandGraph &graph, uint32_t rows, bool prefill, void *x, void *y,
+                                  void *inj) {
+  const Qwen4Scratch &h = steps_.prefillScratch(0);
+  const size_t xb = size_t(rows) * geometry_.streamWidth() * sizeof(float);
+  const size_t yb = size_t(rows) * geometry_.hiddenSize * sizeof(float);
+  const size_t ib = size_t(rows) * geometry_.hyperConnections * sizeof(float);
+  graph.host([streams = h.streams, branch = h.branch, weights = h.weights, x, y, inj, xb, yb, ib, prefill] {
+    std::memcpy(x, streams.contents(), xb);
+    if (prefill) return;  // a prefill's way back carries the streams alone
+    std::memcpy(y, branch.contents(), yb);
+    std::memcpy(inj, weights.contents(), ib);
+  });
+}
+
+void Qwen4ExpTarget::setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote) {
+  const uint32_t layers = geometry_.layers;
+  if (lo > hi || hi > layers)
+    throw std::invalid_argument("a split's layers are a run of the model's");
+  if (lo != 0 && remote)
+    throw std::invalid_argument("a stage (layers after the head's) sends nothing on");
+  if (lo == 0 && hi < layers && !remote)
+    throw std::invalid_argument("a head with layers left over needs the Macs that run them");
+  lo_ = lo;
+  hi_ = hi;
+  remote_ = std::move(remote);
+}
 
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
@@ -170,6 +229,16 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     }
   }
   if (begins && !chunks.front().decode) steps_.readAhead(chunks);
+  // A stage: the head's rows in before its layers, and the state after them out.
+  const bool stage = lo_ > 0;
+  if (stage) {
+    const QwenTargetPrefillChunk &chunk = chunks.front();
+    const uint32_t rows = chunk.rows;
+    stageRowsIn(graph, rows, stageIn_.x, stageIn_.y, stageIn_.inj);
+    const std::vector<metal::MetalBuffer> outputs = addPrefillLayers(std::span(steps), *this, layers);
+    stageRowsOut(graph, rows, !chunk.decode, stageOut_.x, stageOut_.y, stageOut_.inj);
+    return outputs;
+  }
   return addPrefillLayers(std::span(steps), *this, layers);
 }
 
@@ -216,15 +285,17 @@ void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
 }
 
 bool Qwen4ExpTarget::attends(uint32_t index) const {
-  return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
+  return index >= lo_ && std::holds_alternative<QwenAttentionWeights>(applications_[index - lo_]->mixer);
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
   if (!step.decode && (!step.singleStep || index < step.rangeFirst ||
                        (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
     return false;
-  const bool next = index + 1 < applications_.size();
-  const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
+  // A head hands its rows off after this layer: they are complete before the
+  // hop, so the combine runs here (Remote::pass reads them).
+  const bool next = index + 1 < hi_;
+  const bool readsStreams = next && (applications_[index + 1 - lo_]->ple || loops(index + 1));
   return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
@@ -238,7 +309,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const auto u16Rows = [&](const metal::MetalBuffer &buffer, uint32_t begin, uint32_t count, uint32_t width) {
     return rowsOf<uint16_t>(buffer, begin, count, width);
   };
-  const Qwen4ExpLayerWeights &layer = *applications_[index];
+  const Qwen4ExpLayerWeights &layer = *applications_[index - lo_];
   addLoop(step, index);
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
@@ -270,18 +341,23 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
                                         historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
                                         f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
-    for (const QwenTargetPrefillSequence &sequence : step.sequences)
-      for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
-        addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
+    // A stage's rows arrive with their history, and it captures no state at
+    // the pass's end: its history out is its scratch.
+    if (!lo_)
+      for (const QwenTargetPrefillSequence &sequence : step.sequences)
+        for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
+          addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
   }
   std::visit(
       [&](const auto &mixer) {
-        const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized,
-                                                index && defersCombine(step, index - 1), &mixer.inputProjection);
+        // The mix before this layer's is a held layer's: the layer before index
+        // is index - 1, unless the stage's run begins here.
+        const bool before = index > lo_ && defersCombine(step, index - 1);
+        const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized, before, &mixer.inputProjection);
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
-        if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
+        if (geometry_.draftReadsNextMix && index > lo_) addDraftCapture(step, index - 1, b.normalized);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
         else
@@ -294,6 +370,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
 }
 
 bool Qwen4ExpTarget::loops(uint32_t index) const {
+  index -= lo_;
   if (!weights_.loop) return false;
   const LayerLoop loop = weights_.layout.loop();
   const uint32_t layer = loop.weightLayer(index);
@@ -303,8 +380,9 @@ bool Qwen4ExpTarget::loops(uint32_t index) const {
           (loop.pass(index) && std::ranges::find(mixers, layer, &Qwen4LoopMixer::layer) != mixers.end()));
 }
 
-void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
-  if (!loops(index)) return;
+void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t application) const {
+  if (!loops(application)) return;
+  const uint32_t index = application - lo_;
   const LayerLoop loop = weights_.layout.loop();
   const uint32_t layer = loop.weightLayer(index), pass = loop.pass(index), rows = step.rows;
   const Qwen4Scratch &h = step.scratch;
@@ -351,11 +429,11 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
                     ops::FloatOutput::Float32, linear.ggufFloatTile(step.rows, up.outputSize, segment(up).formatId));
 }
 
-const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }
+const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index - lo_]->ffn; }
 
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
-  const auto &ffn = applications_[index]->ffn;
+  const auto &ffn = applications_[index - lo_]->ffn;
   ops::MoE::addExpertOutputs(step.graph, step.ffn, ffn, *step.moe);
   if (ffn.sharedLora) {
     // Use the ordinary dense projections for the adapted expert. Replace
@@ -367,7 +445,21 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   }
   ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
   if (!defersCombine(step, index))
+  if (index == lo_ || !defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+  // The head's last layer: the rows go to the Macs that run the rest, and
+  // come back after their layers; then its own final mix, which the runtime
+  // reads instead of addPrefillEnd's. The GPU signals the event once this
+  // command's work is done; the hop runs on the CPU while the GPU waits,
+  // never inside a GPU wait a slow network could time out.
+  if (remote_ && index + 1 == hi_) {
+    addHop(step);
+    // The final mix of the rows the hop brought back, into the streams, of
+    // which the hidden rows are the head's final hidden (addPrefillEnd's
+    // mix, which the runtime skips for a split).
+    splitFinalHidden_ = step.scratch.streams;
+    addMix(step, weights_.finalHyper, splitFinalHidden_, false);
+  }
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
@@ -383,9 +475,53 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   });
 }
 
+// The head's hop: the command signals an event once its work is done, the
+// host step waits for that on the CPU, sends the rows' state to the stages
+// and writes theirs back into the same buffers.
+void Qwen4ExpTarget::addHop(PrefillStep &step) const {
+  if (!hopEvent_) hopEvent_ = backend_.newSharedEvent();
+  const uint64_t value = ++hopValue_;
+  const metal::SharedEvent event = hopEvent_;
+  const std::shared_ptr<Remote> remote = remote_;
+  void *x = step.scratch.streams.contents();
+  void *y = step.scratch.branch.contents();
+  void *inj = step.scratch.weights.contents();
+  const int rows = static_cast<int>(step.rows);
+  const size_t xb = step.rows * geometry_.streamWidth() * sizeof(float);
+  const size_t yb = step.rows * geometry_.hiddenSize * sizeof(float);
+  const size_t ib = step.rows * geometry_.hyperConnections * sizeof(float);
+  const split::Op kind = step.decode ? split::kStep : split::kPrefill;
+  const int pos = step.sequences.empty() ? 0 : static_cast<int>(step.sequences.front().rowBegin);
+  const int n_pend = step.decode ? static_cast<int>(step.decode->step.rows) : 0;
+  step.graph.signal(event, value);
+  // The host step runs while the GPU is held at the wait: its work waits for
+  // the GPU's own signal (the event's notify), then does the hop, and the
+  // dispatches after it (the reply's) wait for the work to return. This
+  // milestone serves one request at a time on a split, so the head's sequence
+  // is the first lane's (0), at its position.
+  step.graph.host([event, value, remote, kind, pos, rows, n_pend, x, y, inj, xb, yb, ib] {
+    std::mutex mutex;
+    std::condition_variable reached;
+    bool signaled = false;
+    event.notify(value, [&mutex, &reached, &signaled] {
+      std::lock_guard<std::mutex> lock(mutex);
+      signaled = true;
+      reached.notify_all();
+    });
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      reached.wait(lock, [&signaled] { return signaled; });
+    }
+    remote->pass(kind, 0, pos, rows, n_pend, -1, 0, x, y, inj, xb, yb, ib);
+  });
+}
+
 // A decode step's head reads every row of the final mix, which takes the
 // table the head's plan reads where it runs in one pass (addHead).
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
+  // A stage holds the model's last layers but not its mix and head, which the
+  // head runs after its rows come back (addHop): its pass ends with its rows out.
+  if (lo_ > 0) return {};
   const bool combines = defersCombine(step, geometry_.layers - 1);
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
@@ -419,7 +555,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     return ops::IndexerSequence{sequence.rows,
                                 static_cast<uint32_t>(sequence.chunk.committed_tokens),
                                 sequence.indexTable,
-                                step.indexOffsets[layer],
+                                step.indexOffsets[attentionLayersBefore(geometry_, layer + lo_)],
                                 topBlocks,
                                 h.maskWords,
                                 h.scoreStride,
@@ -450,15 +586,17 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
   for (size_t index = 0; index < step.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
     const metal::MetalBuffer keys = u16Rows(h.qsaKeys, sequence, keyWidth);
-    const metal::MetalBuffer pending = steps_.qsaPending(sequence.auxiliaryIn, layer);
+    // The stage's auxiliary state begins at its first attention layer.
+    const uint32_t pendingLayer = attentionLayersBefore(geometry_, layer + lo_);
+    const metal::MetalBuffer pending = steps_.qsaPending(sequence.auxiliaryIn, pendingLayer);
     const ops::IndexerSequence rows = qsaRows(sequence);
     ops::BlockIndexer::addPool(step.graph, {step.blocks[index].records, step.blocks[index].count, keys, pending},
                                indexer.keyNorm, b.ropeInverseFrequencies, geometry_.ropeScaling.attentionFactor(),
                                rows, operators_.calibration().simdgroupMma);
-    ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(sequence.auxiliaryOut, layer),
+    ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(sequence.auxiliaryOut, pendingLayer),
                                   rows.firstPosition, sequence.rows);
     for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
-      ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(capture.auxiliary, layer),
+      ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(capture.auxiliary, pendingLayer),
                                     rows.firstPosition, capture.row);
     if (!ops::BlockIndexer::sparse(rows.firstPosition, sequence.rows, topBlocks)) continue;
     ops::BlockIndexer::addSelect(step.graph, u16Rows(h.qsaQueries, sequence, queryWidth), h.qsaScores, h.scoreRows,
@@ -524,7 +662,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                   step.rows,
                                   laneCap,
                                   std::span(firstPositions).first(lanes),
-                                  {std::span(indexTables).first(lanes), step.indexOffsets[layer]},
+                                  {std::span(indexTables).first(lanes),
+                                   step.indexOffsets[attentionLayersBefore(geometry_, layer + lo_)]},
                                   topBlocks,
                                   h.maskWords,
                                   h.scoreStride,
@@ -535,7 +674,10 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const metal::MetalBuffer keys = rowsOf<uint16_t>(h.qsaKeys, layer * h.keyLayerRows, step.rows, keyWidth);
   const metal::MetalBuffer blockKeys = rowsOf<uint16_t>(h.qsaBlockKeys, layer * h.keyLayerRows, step.rows, keyWidth);
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> pending;
-  for (uint32_t lane = 0; lane < lanes; ++lane) pending[lane] = steps_.qsaPending(step.sequences[lane].auxiliaryIn, layer);
+  // The stage's auxiliary state begins at its first attention layer.
+  const uint32_t pendingLayer = attentionLayersBefore(geometry_, layer + lo_);
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    pending[lane] = steps_.qsaPending(step.sequences[lane].auxiliaryIn, pendingLayer);
   const ops::IndexerBlocks pooled{step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
                                    step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)};
   if (!sparse) {

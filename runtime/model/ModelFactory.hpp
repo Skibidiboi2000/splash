@@ -5,6 +5,7 @@
 #include "ExpertChunkLayout.hpp"
 #include "GgufImage.hpp"
 #include "ModelDescriptor.hpp"
+#include "Remote.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "VisionLoader.hpp"
@@ -61,6 +62,15 @@ struct ModelLoadOptions final {
   // Reuse the sizing pass's snapshot (including an absent sidecar); without
   // that pass a direct Inkling load discovers the adapter itself.
   std::optional<Inkling2LoopAdapter> adapter = {};
+  // A split's trunk layers this Mac loads, [splitLo, splitHi): a stage's run
+  // (its images begin at splitLo), or a head's first layers; hi zero for every
+  // layer (a Mac that runs alone). A head runs the model's mix and head, and
+  // plans them, after its layers; a stage runs neither (GgufTargetPlan::
+  // withTail).
+  uint32_t splitLo = 0;
+  uint32_t splitHi = 0;
+  [[nodiscard]] bool split() const noexcept { return splitLo != 0 || splitHi != 0; }
+  [[nodiscard]] bool runsTail() const noexcept { return splitLo == 0; }
 };
 
 struct LoadedModel final {
@@ -157,6 +167,12 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // A model split across Macs (Qwen4ExpTarget::setSplit): the trunk layers
+  // this Mac holds, [lo, hi), hi zero for every layer, and the Remote to the
+  // stages the head sends its rows to, if this Mac is a head.
+  uint32_t splitLo = 0;
+  uint32_t splitHi = 0;
+  std::shared_ptr<Remote> splitRemote{};
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -210,7 +226,8 @@ loadModel(metal::MetalBackend &backend,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
                                                        gguf::Float16Weights weights,
-                                                       std::optional<Inkling2LoopAdapter> adapter = {});
+                                                       std::optional<Inkling2LoopAdapter> adapter = {},
+                                                       uint32_t splitLo = 0, uint32_t splitHi = 0);
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none

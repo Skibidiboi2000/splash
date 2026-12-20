@@ -552,14 +552,24 @@ def _server(args, model_dir, record):
         str(record),
         *serve_options.serve_argv(args),
     ]
-    if args.private:
+    # The cluster flags belong to serve alone; a stage holds layers for its
+    # head and pairs with nobody.
+    if getattr(args, "private", False):
         command.append("--private")
-    for addr in args.peer:
+    for addr in getattr(args, "peer", ()):
         command.append(f"--peer={addr}")
-    if args.local:
+    if getattr(args, "local", False):
         command.append("--local")
-    if args.cluster_route:
+    if getattr(args, "cluster_route", False):
         command.append("--cluster-route")
+    for address in args.split:
+        command.append(f"--split={address}")
+    if args.stage is not None:
+        command.append(f"--stage={args.stage}")
+    if args.stage_port:
+        command.append(f"--stage-port={args.stage_port}")
+    if args.split_layers is not None:
+        command.append(f"--split-layers={args.split_layers}")
     environment = dict(
         os.environ,
         PYTHONUNBUFFERED="1",
@@ -1037,6 +1047,65 @@ def parse_args(argv=None):
         help="another Splash server to reach by address (repeatable; the port "
         "defaults to 8000)",
     )
+    stage_command = commands.add_parser(
+        "stage",
+        help="hold a run of the model's layers for a head on another Mac",
+        description="Hold a run of the model's layers for another Mac's split, which runs the "
+        "model across both. The head runs `serve --split HOST:PORT` with this Mac's address; this "
+        "Mac answers its passes on the stage port.",
+        epilog=(
+            "Examples:\n"
+            "  splash stage --model owner/repo --layers 10-30\n"
+            "  splash stage --model owner/repo --port 9330 --mem-budget 24G\n\n"
+            "Both Macs need the same prepared model files. Thunderbolt between them keeps a "
+            "prefill's rows fast to send."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    stage_groups = serve_options.option_groups(stage_command)
+    stage_groups["model"].add_argument(
+        "--model",
+        type=serve_options.parse_model_id,
+        required=True,
+        metavar="OWNER/REPO[:VARIANT]",
+        help="the model to hold a run of (the head's)",
+    )
+    stage_groups["model"].add_argument(
+        "--model-dir",
+        type=_local_path,
+        metavar="DIRECTORY",
+        help="local model directory instead of a Hub repository",
+    )
+    stage_groups["network"].add_argument(
+        "--layers",
+        dest="split_layers",
+        type=serve_options.parse_layer_run,
+        metavar="A-B",
+        help="the layers to hold, 0-based and inclusive (default: what the head assigns)",
+    )
+    stage_groups["network"].add_argument(
+        "--port",
+        type=serve_options.parse_port,
+        default=serve_options.DEFAULT_PORT,
+        metavar="PORT",
+        help=f"HTTP port the head reaches this stage's record on (default: {serve_options.DEFAULT_PORT})",
+    )
+    stage_groups["network"].add_argument(
+        "--mem-budget",
+        type=serve_options.parse_max_memory,
+        metavar="SIZE",
+        help="the GPU memory this stage may use (default: Metal's working set less a margin)",
+    )
+    serve_options.add_serve_arguments(stage_command, stage_groups)
+    # A stage listens on every network by default (its head reaches it over
+    # Thunderbolt), unlike a server, which serves this Mac alone.
+    for action in stage_command._actions:
+        if "--host" in action.option_strings:
+            action.default = "0.0.0.0"
+            action.help = (
+                "the address both ports listen on (default: 0.0.0.0, every network)"
+            )
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -1133,7 +1202,7 @@ def main(argv=None):
             )
         raise
     try:
-        if args.command == "serve":
+        if args.command in ("serve", "stage"):
             return serve(args)
         if args.command in ("cluster", "macs"):
             return run_cluster(args)
