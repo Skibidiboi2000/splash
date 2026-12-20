@@ -1915,10 +1915,6 @@ def _start_stage(args, server, model_root, held):
         if args.stage
         else (discovery.lan_address() or "127.0.0.1", port)
     )
-    # The address the head reaches this stage at, as the head's connection came
-    # to it (the listener's local address), else this Mac's on the local
-    # network.
-    advertised_host = ""
     info = stage_server.StageInfo(
         name=socket.gethostname().removesuffix(".local"), lo=0, hi=0, rows=2048
     )
