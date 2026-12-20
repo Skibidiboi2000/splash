@@ -822,8 +822,25 @@ struct Runtime::Impl {
     } else if (value.splitLo || value.splitHi || value.splitRemote) {
       throw std::invalid_argument("only the Qwen4 target splits across Macs");
     }
-    if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
-        kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
+    // A Mac of a split holds a run of the layers: its KV and state are those
+    // layers' layouts alone, as RuntimeResources planned them.
+    model::CompositeStateLayout expectedState =
+        model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes);
+    kv::Layout expectedKv = model.targetKvLayout(kvPages.layout().format);
+    if (value.splitLo || value.splitHi) {
+      std::visit(
+          [&](auto layout) {
+            layout.splitLo = value.splitLo;
+            layout.splitHi = value.splitHi;
+            expectedState.target = layout.gdnStateLayout();
+            expectedKv = layout.kvLayout();
+          },
+          model.descriptor.target);
+      expectedState.target.format = states.layout().target.format;
+      expectedState.target.cachedCodes = states.layout().target.cachedCodes;
+      expectedKv.format = kvPages.layout().format;
+    }
+    if (states.layout() != expectedState || kvPages.layout() != expectedKv || !blockCache != !historyStream) {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
@@ -2208,7 +2225,7 @@ struct Runtime::Impl {
     CommandGraph graph;
     SpilledKvReads reads;
     static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
-                                              {0, geometry.target.layers}, nullptr));
+                                              {geometry.target.heldLo(), geometry.target.heldHi()}, nullptr));
     backend.preparePipelines(graph.dispatches());
   }
 

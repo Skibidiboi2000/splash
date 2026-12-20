@@ -42,10 +42,11 @@ std::vector<ops::Projection> contextKvRows(const metal::MetalBackend &backend,
 }
 
 // The head's rows of the subset's tokens (ops::DraftVocabulary::rows); the
-// head itself for the whole vocabulary.
+// head itself for the whole vocabulary, or for a stage of a split, which
+// holds no head and never runs its draft.
 ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projection &head,
                            ops::DraftVocabulary subset) {
-  if (subset == ops::DraftVocabulary{}) return head;
+  if (subset == ops::DraftVocabulary{} || !head.outputSize) return head;
   const std::array<ops::Projection::RowRange, 2> rows = subset.rows(head.outputSize);
   return head.rows(backend, {rows[0], rows[1]});
 }
@@ -150,6 +151,9 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
       selector_(finish.tokens, stopTokens), head_(head), subset_(subset), finish_(finish),
       subsetHead_(subsetRows(backend, head, subset)),
       contextKvProjections_(contextKvRows(backend, weights)) {
+  // A stage of a split holds no head: its draft is built for the runtime's
+  // shape alone and never runs (the head drafts).
+  if (!head.outputSize) return;
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||

@@ -108,11 +108,9 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
     const uint32_t layer = loop.weightLayer(application);
     if (layer >= first && layer < last) applications_[application] = &weights.layers[layer - first];
   }
-  // The applications this Mac holds, and the attention layers among them
-  // (the trunk's first `heldHi` applications).
-  const uint32_t held = weights.layout.heldHi();
-  requireLayers(held,
-                static_cast<size_t>(std::ranges::count_if(applications_.begin(), applications_.begin() + held,
+  // The applications this Mac holds, and the attention layers among them.
+  requireLayers(last - first,
+                static_cast<size_t>(std::ranges::count_if(applications_.begin() + first, applications_.begin() + last,
                                                          [](const Qwen4ExpLayerWeights *layer) {
                                                            return std::holds_alternative<QwenAttentionWeights>(
                                                                layer->mixer);
@@ -252,14 +250,14 @@ void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
 }
 
 bool Qwen4ExpTarget::attends(uint32_t index) const {
-  return index >= lo_ && std::holds_alternative<QwenAttentionWeights>(applications_[index - lo_]->mixer);
+  return index >= lo_ && std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
   // A head hands its rows off after this layer: they are complete before the
   // hop, so the combine runs here (Remote::pass reads them).
   const bool next = index + 1 < hi_;
-  const bool readsStreams = next && (applications_[index + 1 - lo_]->ple || loops(index + 1));
+  const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
   return step.decode && !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
@@ -273,7 +271,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   const auto u16Rows = [&](const metal::MetalBuffer &buffer, uint32_t begin, uint32_t count, uint32_t width) {
     return rowsOf<uint16_t>(buffer, begin, count, width);
   };
-  const Qwen4ExpLayerWeights &layer = *applications_[index - lo_];
+  const Qwen4ExpLayerWeights &layer = *applications_[index];
   addLoop(step, index);
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
@@ -393,11 +391,11 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
                     ops::FloatOutput::Float32, linear.ggufFloatTile(step.rows, up.outputSize, segment(up).formatId));
 }
 
-const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index - lo_]->ffn; }
+const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }
 
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
-  ops::MoE::addRouted(step.graph, step.ffn, applications_[index - lo_]->ffn, *step.moe);
+  ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
   if (index == lo_ || !defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The head's last layer: the rows go to the Macs that run the rest, and

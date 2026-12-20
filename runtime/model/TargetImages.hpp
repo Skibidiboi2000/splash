@@ -63,7 +63,10 @@ public:
   [[nodiscard]] const ExpertStoreOptions &expertStoreOptions() const noexcept { return experts_; }
   [[nodiscard]] StreamedBlocks streamedExperts() const {
     const std::span layers = std::span(*images_).first(heldLayers_);
-    return {gguf::streamedExperts(layers.subspan(firstMoeLayer_)), images_, {checkUnchanged_}};
+    // The first MoE block among the layers held: the trunk's first MoE layer,
+    // or the run's first when it begins past it.
+    const uint32_t firstMoe = std::max(firstMoeLayer_, layerBase_);
+    return {gguf::streamedExperts(layers.subspan(firstMoe - layerBase_)), images_, {checkUnchanged_}};
   }
   // The block of the ExpertStore of trunk layer `layer` (streamedExperts):
   // the held MoE layer's, the first held one block 0 (the leading dense

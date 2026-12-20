@@ -183,9 +183,10 @@ struct RuntimeGeometry final {
 // stays in memory; whether its experts stream; and in one attention layer
 // the pairs of a full chunk at the end of the native window.
 [[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows) noexcept {
+  // A Mac of a split runs its run of the layers: its passes are those.
   return {.commandRows = geometry.prefillChunks * geometry.prefillChunkRows,
-          .layers = geometry.target.layers,
-          .maximumPasses = aneFfnRows ? 1u : geometry.target.layers,
+          .layers = geometry.target.heldLayers(),
+          .maximumPasses = aneFfnRows ? 1u : geometry.target.heldLayers(),
           .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
           .lanesPastChunk = 1,
           .lanes = geometry.target.lanes,

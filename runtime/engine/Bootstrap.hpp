@@ -161,7 +161,9 @@ public:
         KvPool &kvPool,
         WarmupProgress progress,
         ActualMemoryReporter memoryReporter,
-        const std::function<uint32_t(double gpuMilliseconds)> &setUp = {});
+        const std::function<uint32_t(double gpuMilliseconds)> &setUp = {},
+        // A stage of a split runs no warmup: its passes are its head's rows.
+        bool stage = false);
 
     ServingRuntime(const ServingRuntime &) = delete;
     ServingRuntime &operator=(const ServingRuntime &) = delete;

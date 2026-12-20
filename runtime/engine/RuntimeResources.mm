@@ -1213,11 +1213,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
-  const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
+  // A Mac of a split holds a run of the layers: its state and KV are those
+  // of the run (the layouts the plan was made with).
+  const model::CompositeStateLayout states = stateLayout;
   try {
     cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
-                                             config.buildId, loaded.targetKvLayout(config.kvFormat),
-                                             loaded.descriptor.ropeScaling);
+                                             config.buildId, kvLayout, loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
   } catch (const std::exception &error) {
@@ -1361,8 +1362,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         *kvPages,
         model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
     auto stateStorage = std::make_unique<model::QwenStateStorage>(
-        *backend, memoryGovernor->allocationAdmission(),
-        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
+        *backend, memoryGovernor->allocationAdmission(), stateLayout, disk.states);
     std::unique_ptr<KvPageTier> kvTier;
     if (!disk.kv.empty())
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);

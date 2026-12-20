@@ -59,16 +59,11 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                                    gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->source.checkUnchanged(); },
-                   {plan.layerLo, plan.layerHi ? plan.layerHi : plan.layerImages}, plan.firstMoeLayer,
+                   {plan.layerLo, (plan.layerHi ? plan.layerHi : plan.layerImages) - plan.layerLo}, plan.firstMoeLayer,
                    std::move(table), experts, weights),
       planned_(std::move(planned)), layerLo_(plan.layerLo), layerHi_(plan.layerHi ? plan.layerHi : plan.layerImages) {
   const gguf::PlanOptions options = readingValues(planOptions());
   std::vector<gguf::Image> every = plan.images(planned_->source.file(), options);
-  std::fprintf(stderr, "DEBUG window lo=%u hi=%u images=%zu", layerLo_, layerHi_, every.size());
-  for (const gguf::Image &image : every)
-    for (const gguf::Fill &fill : image.fills)
-      if (fill.bytes.size() == 56) std::fprintf(stderr, " DESC %s @%llu %02x%02x", image.name.c_str(), (unsigned long long)fill.offset, fill.bytes[0], fill.bytes[1]);
-  std::fprintf(stderr, "\n");
   if (layerLo_ == 0 && layerHi_ == plan.layerImages) {
     planned_->images = std::move(every);
     return;

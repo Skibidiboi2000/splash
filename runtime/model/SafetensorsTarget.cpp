@@ -47,7 +47,7 @@ SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, W
                                                  gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->checkpoint.checkUnchanged(); },
-                   {plan.layerLo, plan.layerHi ? plan.layerHi : plan.layerImages}, plan.firstMoeLayer,
+                   {plan.layerLo, (plan.layerHi ? plan.layerHi : plan.layerImages) - plan.layerLo}, plan.firstMoeLayer,
                    std::move(table), experts, weights),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());

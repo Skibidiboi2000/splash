@@ -1897,7 +1897,7 @@ def _assigned_layers(answer, lo, hi):
     )
 
 
-def _start_stage(args, server, model_root, held, on_warming=None):
+def _start_stage(args, server, model_root, on_warming=None):
     """This Mac as a stage of a head: listens on its stage port first (the head
     reads the layers assigned from the answer), then serves it, the engine of
     the layers it holds started once the head's hello names them (an engine
@@ -1930,15 +1930,17 @@ def _start_stage(args, server, model_root, held, on_warming=None):
         listener.release_port()
         args.split = [f"{host}:{listener.bound_port}"]
         running = engine_runtime.MultiplexedRuntime(
-            _native_command(args, held),
+            _native_command(args, model_root),
             relaunch_command=lambda first: _native_command(
-                args, held, first.max_context_tokens
+                args, model_root, first.max_context_tokens
             ),
             pending_limit=args.queue_size,
         )
         if on_warming is not None:
             running.on_warming = on_warming
-        running.command_after_failure = _shorter_prefill_after_display_stall(args, held)
+        running.command_after_failure = _shorter_prefill_after_display_stall(
+            args, model_root
+        )
         started["runtime"] = running
         listener.runtime = running
         running.start()
@@ -2256,7 +2258,7 @@ def main():
         # neither is given: this listen, then start.
         args.split_lo, args.split_hi = 0, 0
         stage = (
-            _start_stage(args, server, model_root, held, on_warming=warming)
+            _start_stage(args, server, model_root, on_warming=warming)
             if args.stage
             else None
         )

@@ -142,7 +142,8 @@ void QwenTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers 
 }
 
 void QwenTarget::requireLayers(size_t layers, size_t attentionLayers) const {
-  if (layers != geometry_.layers || attentionLayers != geometry_.kvLayout.attentionLayers)
+  // A Mac of a split holds a run of the layers: its geometry's held ones.
+  if (layers != geometry_.heldLayers() || attentionLayers != geometry_.kvLayout.attentionLayers)
     throw std::invalid_argument("Qwen target weights do not match execution geometry");
 }
 
