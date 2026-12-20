@@ -73,6 +73,28 @@ public:
   // A head's final hidden of its last pass, which its mix wrote after the hop
   // (addPrefillExperts): rows of the hidden size.
   [[nodiscard]] metal::MetalBuffer splitFinalHidden() const;
+  // A stage's pass (lo > 0): the rows the head sent, x, y and inj of `rows`
+  // rows, into this Mac's buffers before the layers run, and the state after
+  // them out (a prefill's x alone, its last block's injection applied) once
+  // the command has run them.
+  void stageRowsIn(metal::CommandGraph &graph, uint32_t rows, const void *x, const void *y, const void *inj);
+  void stageRowsOut(metal::CommandGraph &graph, uint32_t rows, bool prefill, void *x, void *y, void *inj);
+  // A stage's next pass: where its rows come from and where they go, the
+  // wire's buffers (set by the stage's runtime before it encodes the pass).
+  struct StageRows {
+    const void *x = nullptr;
+    const void *y = nullptr;
+    const void *inj = nullptr;
+  };
+  struct StageResult {
+    void *x = nullptr;
+    void *y = nullptr;
+    void *inj = nullptr;
+  };
+  void setStageRows(StageRows in, StageResult out) {
+    stageIn_ = in;
+    stageOut_ = out;
+  }
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
@@ -170,6 +192,9 @@ private:
   // A head's final hidden of its last pass (splitFinalHidden), written by its
   // final mix after the hop.
   mutable metal::MetalBuffer splitFinalHidden_{};
+  // A stage's rows of the next pass (setStageRows).
+  StageRows stageIn_{};
+  StageResult stageOut_{};
 };
 
 } // namespace splash::model

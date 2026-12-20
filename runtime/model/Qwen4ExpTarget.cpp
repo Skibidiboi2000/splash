@@ -102,6 +102,35 @@ QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { 
 
 metal::MetalBuffer Qwen4ExpTarget::splitFinalHidden() const { return splitFinalHidden_; }
 
+void Qwen4ExpTarget::stageRowsIn(metal::CommandGraph &graph, uint32_t rows, const void *x, const void *y,
+                                 const void *inj) {
+  // The prefill scratch of the pass's chunk (prefillScratch(0)): the streams the
+  // layers read, the block output, and the injection weights.
+  const Qwen4Scratch &h = steps_.prefillScratch(0);
+  const size_t xb = size_t(rows) * geometry_.streamWidth() * sizeof(float);
+  const size_t yb = size_t(rows) * geometry_.hiddenSize * sizeof(float);
+  const size_t ib = size_t(rows) * geometry_.hyperConnections * sizeof(float);
+  graph.host([streams = h.streams, branch = h.branch, weights = h.weights, x, y, inj, xb, yb, ib] {
+    std::memcpy(streams.contents(), x, xb);
+    std::memcpy(branch.contents(), y, yb);
+    std::memcpy(weights.contents(), inj, ib);
+  });
+}
+
+void Qwen4ExpTarget::stageRowsOut(metal::CommandGraph &graph, uint32_t rows, bool prefill, void *x, void *y,
+                                  void *inj) {
+  const Qwen4Scratch &h = steps_.prefillScratch(0);
+  const size_t xb = size_t(rows) * geometry_.streamWidth() * sizeof(float);
+  const size_t yb = size_t(rows) * geometry_.hiddenSize * sizeof(float);
+  const size_t ib = size_t(rows) * geometry_.hyperConnections * sizeof(float);
+  graph.host([streams = h.streams, branch = h.branch, weights = h.weights, x, y, inj, xb, yb, ib, prefill] {
+    std::memcpy(x, streams.contents(), xb);
+    if (prefill) return;  // a prefill's way back carries the streams alone
+    std::memcpy(y, branch.contents(), yb);
+    std::memcpy(inj, weights.contents(), ib);
+  });
+}
+
 void Qwen4ExpTarget::setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote) {
   const uint32_t layers = geometry_.layers;
   if (lo > hi || hi > layers)
@@ -154,6 +183,16 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     }
   }
   if (begins && !chunks.front().decode) steps_.readAhead(chunks);
+  // A stage: the head's rows in before its layers, and the state after them out.
+  const bool stage = lo_ > 0;
+  if (stage) {
+    const QwenTargetPrefillChunk &chunk = chunks.front();
+    const uint32_t rows = chunk.rows;
+    stageRowsIn(graph, rows, stageIn_.x, stageIn_.y, stageIn_.inj);
+    const std::vector<metal::MetalBuffer> outputs = addPrefillLayers(std::span(steps), *this, layers);
+    stageRowsOut(graph, rows, !chunk.decode, stageOut_.x, stageOut_.y, stageOut_.inj);
+    return outputs;
+  }
   return addPrefillLayers(std::span(steps), *this, layers);
 }
 
