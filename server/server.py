@@ -1897,12 +1897,13 @@ def _assigned_layers(answer, lo, hi):
     )
 
 
-def _start_stage(args, server, model_root, held):
+def _start_stage(args, server, model_root, held, on_warming=None):
     """This Mac as a stage of a head: listens on its stage port first (the head
     reads the layers assigned from the answer), then serves it, the engine of
     the layers it holds started once the head's hello names them (an engine
     plans its memory before it loads, so it starts after the assignment).
-    Returns the listener, which main keeps until the server ends."""
+    Returns the listener, which main keeps until the server ends; its
+    `runtime_ready` event is set once the engine is started (its `runtime`)."""
     host = args.host
     # This listener answers the head's queries before its engine starts: on
     # the stage port until then (the engine takes the port over once it
@@ -1929,10 +1930,19 @@ def _start_stage(args, server, model_root, held):
         listener.release_port()
         args.split = [f"{host}:{listener.bound_port}"]
         running = engine_runtime.MultiplexedRuntime(
-            _native_command(args, held), pending_limit=args.queue_size
+            _native_command(args, held),
+            relaunch_command=lambda first: _native_command(
+                args, held, first.max_context_tokens
+            ),
+            pending_limit=args.queue_size,
         )
+        if on_warming is not None:
+            running.on_warming = on_warming
+        running.command_after_failure = _shorter_prefill_after_display_stall(args, held)
         started["runtime"] = running
+        listener.runtime = running
         running.start()
+        listener.runtime_ready.set()
         print_status(f"Stage · layers {lo}-{hi - 1} · port {listener.bound_port}")
 
     def layers(assign):
@@ -1958,6 +1968,9 @@ def _start_stage(args, server, model_root, held):
         listener.info_layers = (first, last + 1)
     # The head this stage serves, as it said hello (the session reads it).
     listener.head = None
+    # The engine, once the head's assignment names this stage's layers.
+    listener.runtime = None
+    listener.runtime_ready = threading.Event()
     threading.Thread(
         target=listener.serve_forever, name="splash-stage", daemon=True
     ).start()
@@ -2242,7 +2255,11 @@ def main():
         # stage's first layer, which the stage answers. Neither is known,
         # neither is given: this listen, then start.
         args.split_lo, args.split_hi = 0, 0
-        stage = _start_stage(args, server, model_root, held) if args.stage else None
+        stage = (
+            _start_stage(args, server, model_root, held, on_warming=warming)
+            if args.stage
+            else None
+        )
         if args.split and stage is None:
             args.split_hi = _assign_stage(args)
         elif not args.stage and not args.private and not args.local:
@@ -2253,18 +2270,25 @@ def main():
                 # The peer's stage port, which it listens for a head on.
                 args.split.append(f"{peer.host}:{STAGE_PORT}")
                 args.split_hi = _assign_stage(args)
-        runtime = engine_runtime.MultiplexedRuntime(
-            _native_command(args, model_root),
-            relaunch_command=lambda first: _native_command(
-                args, model_root, first.max_context_tokens
-            ),
-            pending_limit=args.queue_size,
-        )
-        runtime.on_warming = warming
-        runtime.command_after_failure = _shorter_prefill_after_display_stall(
-            args, model_root
-        )
-        runtime.start()
+        if stage is not None:
+            # A stage's engine starts when the head's assignment names its
+            # layers (the stage listener's start_engine): wait for it.
+            while not stage.runtime_ready.wait(0.5):
+                pass
+            runtime = stage.runtime
+        else:
+            runtime = engine_runtime.MultiplexedRuntime(
+                _native_command(args, model_root),
+                relaunch_command=lambda first: _native_command(
+                    args, model_root, first.max_context_tokens
+                ),
+                pending_limit=args.queue_size,
+            )
+            runtime.on_warming = warming
+            runtime.command_after_failure = _shorter_prefill_after_display_stall(
+                args, model_root
+            )
+            runtime.start()
         # Imported here, while the engine loads: transformers takes 0.35-0.75 s.
         from transformers import AutoTokenizer
 
