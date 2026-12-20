@@ -2189,7 +2189,7 @@ def main():
         # hello as it serves it; a head's are its first ones, up to its first
         # stage's first layer, which the stage answers. Neither is known,
         # neither is given: this listen, then start.
-        args.split_hi = 0
+        args.split_lo, args.split_hi = 0, 0
         stage = _start_stage(args, server, model_root, held) if args.stage else None
         if args.split and stage is None:
             args.split_hi = _first_stage_layers(args)
