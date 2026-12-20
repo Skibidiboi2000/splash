@@ -772,6 +772,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // (ContextBounds::disk) with the room it leaves active KV, before the
   // weights load and again once the files open.
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
+  // A stage of a layer split holds a run of layers: its KV and state are the
+  // layouts of those layers alone, as a model of that many would plan them.
+  if (config.splitLo || config.splitHi) {
+    std::visit(
+        [&](auto layout) {
+          layout.splitLo = config.splitLo;
+          layout.splitHi = config.splitHi;
+          stateLayout.target = layout.gdnStateLayout();
+        },
+        config.model.target);
+  }
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
   const uint64_t stateBytes = stateLayout.cachedBytes();
@@ -807,6 +818,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // stores the plan gives. It rests too on the SSD cache's room for active KV
   // and whether its KV file opened.
   kv::Layout kvLayout = config.model.targetKvLayout;
+  if (config.splitLo || config.splitHi) {
+    std::visit(
+        [&](auto layout) {
+          layout.splitLo = config.splitLo;
+          layout.splitHi = config.splitHi;
+          kvLayout = layout.kvLayout();
+        },
+        config.model.target);
+  }
   kvLayout.format = config.kvFormat;
   // How the KV tier lays a block out in its slots, a file for each of its
   // components, and so the slots' size, the parts' together a block's.

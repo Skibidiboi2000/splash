@@ -193,6 +193,26 @@ struct QwenTargetDimensions {
   isFullAttentionLayer(uint32_t layer) const noexcept {
     return fullAttentionPeriod && (layer + 1) % fullAttentionPeriod == 0;
   }
+  // A split across Macs (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md):
+  // this Mac holds trunk layers [splitLo, splitHi), and its KV and state
+  // layouts are those of the layers it holds alone, as a model of that many
+  // layers would lay them out (a model that runs alone holds every layer:
+  // splitLo 0, splitHi 0 or layers). Set from the start's arguments before
+  // the layouts are read.
+  uint32_t splitLo = 0;
+  uint32_t splitHi = 0;
+  [[nodiscard]] constexpr uint32_t heldLo() const noexcept { return splitLo; }
+  [[nodiscard]] constexpr uint32_t heldHi() const noexcept {
+    return splitHi == 0 || splitHi > layers ? layers : splitHi;
+  }
+  [[nodiscard]] constexpr uint32_t heldLayers() const noexcept { return heldHi() - heldLo(); }
+  [[nodiscard]] constexpr uint32_t heldAttentionLayers() const noexcept {
+    if (heldLo() == 0 && heldHi() == layers) return attentionLayerCount();
+    uint32_t count = 0;
+    for (uint32_t layer = heldLo(); layer < heldHi(); ++layer) count += isFullAttentionLayer(layer) ? 1 : 0;
+    return count;
+  }
+  [[nodiscard]] constexpr uint32_t heldGdnLayers() const noexcept { return heldLayers() - heldAttentionLayers(); }
   [[nodiscard]] constexpr uint32_t attentionLayerCount() const noexcept {
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
   }
@@ -279,6 +299,18 @@ struct QwenTargetDimensions {
                                     GdnStateLayout::bfloat16Bytes
                               : 0;
   }
+  // The PLE history and the indexer's pending keys of the layers held here:
+  // the PLE block's where it is held, the pending keys of the attention layers
+  // held.
+  [[nodiscard]] constexpr uint64_t heldPleHistoryBytes() const noexcept {
+    const bool ple = pleLayer >= heldLo() && pleLayer < heldHi();
+    return ple ? pleHistoryBytes() : 0;
+  }
+  [[nodiscard]] constexpr uint64_t heldIndexerPendingBytes() const noexcept {
+    return indexerBlockTokens ? uint64_t{heldAttentionLayers()} * (indexerBlockTokens - 1) * indexerHeadDimension *
+                                    GdnStateLayout::bfloat16Bytes
+                              : 0;
+  }
   bool operator==(const QwenTargetDimensions &) const = default;
 };
 
@@ -327,7 +359,7 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // row's.
   [[nodiscard]] constexpr kv::Layout kvLayout() const noexcept {
     const kv::Reads reads = hasIndexer() ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage;
-    return {.attentionLayers = attentionLayerCount(),
+    return {.attentionLayers = heldAttentionLayers(),
             .kvHeads = attentionKvHeads,
             .headDimension = attentionHeadDimension,
             .indexDimension = indexerHeadDimension,
@@ -339,13 +371,13 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // The GDN layers' state and, after it in a cell, a PLE convolution's
   // history and the QSA indexer's pending keys.
   [[nodiscard]] constexpr GdnStateLayout gdnStateLayout() const noexcept {
-    return {.layers = gdnLayerCount(),
-            .convolutionHistory = gdnLayerCount() ? kGdnConvolutionTaps - 1 : 0,
+    return {.layers = heldGdnLayers(),
+            .convolutionHistory = heldGdnLayers() ? kGdnConvolutionTaps - 1 : 0,
             .convolutionChannels = convolutionDimension,
             .recurrentGroups = gdnValueHeads,
             .recurrentRows = gdnHeadDimension,
             .recurrentColumns = gdnHeadDimension,
-            .auxiliaryBytes = pleHistoryBytes() + indexerPendingBytes()};
+            .auxiliaryBytes = heldPleHistoryBytes() + heldIndexerPendingBytes()};
   }
   bool operator==(const QwenHybridLayout &) const = default;
 };

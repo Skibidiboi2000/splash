@@ -432,8 +432,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 1.7.5's 35,175 for its kernels' and prefill rules' extra lines. 35,616 adds
 # 47 for a split across Macs: the layer range, the hop's event and host wait,
 # the stage's passes, and the engine's arguments for them
-# (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md).
-ENGINE_LINE_BUDGET = 35_616
+# (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md). 35,636 adds 20
+# for a stage's KV and state planned over the layers it holds alone
+# (RuntimeResources::create).
+ENGINE_LINE_BUDGET = 35_636
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
