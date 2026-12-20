@@ -29,14 +29,19 @@ struct SafetensorsTargetPlan final {
   };
   uint32_t layerImages = 0;
   uint32_t firstMoeLayer = 0;
+  // The layers planned, [layerLo, layerHi): a split's run, as GgufTargetPlan's
+  // (a Mac that runs alone plans every one).
+  uint32_t layerLo = 0;
+  uint32_t layerHi = 0;
   std::function<Images(const SafetensorsCheckpoint &, gguf::PlanOptions)> images;
 };
 // A family whose checkpoints safetensors::planImages plans, an image a layer,
 // its norms as its checkpoint stores them (safetensors::normStorage); a
 // family that plans its own declares its overload beside its layout.
 template <class Layout> [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Layout &layout) {
-  return {layout.layers, layout.leadingDenseLayers,
-          [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
+  return {.layerImages = layout.layers,
+          .firstMoeLayer = layout.leadingDenseLayers,
+          .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             const safetensors::NormStorage norms = safetensors::normStorage(checkpoint, layout);
             return SafetensorsTargetPlan::Images{safetensors::planImages(checkpoint, layout, norms, options),
                                                  safetensors::float32Norms(norms, layout)};

@@ -3,7 +3,10 @@
 #include "model/SplitWire.hpp"
 
 #include <mutex>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -47,6 +50,11 @@ public:
   // engine's own since the server hands it no descriptor. Returns why not, or
   // "" once connected.
   std::string connect(const std::string &host, const std::string &port);
+  // The head's HELLO to its stages: its wire's version and the digest of its
+  // model files (both Macs run the same ones), and the layers it assigns
+  // ([lo, hi) runs, its own first). Returns the first stage's answer as the
+  // stages describe themselves, or why the split cannot be made.
+  std::string hello(std::string_view digest, std::span<const std::pair<uint32_t, uint32_t>> assignment);
 
   bool pass(split::Op kind, int seq, int pos, int rows, int n_pend, int snap, int snap_row, void *x, void *y,
             void *inj, size_t xb, size_t yb, size_t ib) override;

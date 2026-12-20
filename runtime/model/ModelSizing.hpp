@@ -45,7 +45,10 @@ struct StreamableWeights final {
 // loaders plan them, without loading them, with the parts `streams` lets
 // stream as parts of their own: one it does not is among the images that
 // load. Its 16-bit projections take the planes streams.weights gives them.
+// A stage of a layer split (`splitLo`, `splitHi`: ModelLoadOptions) plans only
+// its run of layers, the images it loads.
 [[nodiscard]] StreamableWeights streamableWeights(const std::filesystem::path &root,
-                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams);
+                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams,
+                                                  uint32_t splitLo = 0, uint32_t splitHi = 0);
 
 } // namespace splash::model

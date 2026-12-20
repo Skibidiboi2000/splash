@@ -484,6 +484,34 @@ def parse_host(value):
     return value
 
 
+def parse_port(value):
+    """A TCP port a stage listens on."""
+    try:
+        port = int(value)
+    except ValueError:
+        port = 0
+    if not 0 < port <= 65535:
+        raise argparse.ArgumentTypeError(f"{value} is not a port")
+    return port
+
+
+def parse_address(value):
+    """HOST:PORT of a Mac, as the split's options take it."""
+    host, colon, port = value.rpartition(":")
+    if not host or not colon or not port.isdigit() or not 0 < int(port) <= 65535:
+        raise argparse.ArgumentTypeError(f"{value} is not HOST:PORT")
+    return value
+
+
+def parse_layer_run(value):
+    """A-B, layers 0-based and inclusive, A at most B (the launcher passes
+    the parsed run on again, so a run parses to its text)."""
+    first, dash, last = value.partition("-")
+    if not dash or not first.isdigit() or not last.isdigit() or int(first) > int(last):
+        raise argparse.ArgumentTypeError(f"{value} is not A-B, as 10-30")
+    return value
+
+
 def parse_allowed_origin(value):
     """An --allowed-origin value as the server compares Origin headers with it."""
     try:
@@ -1267,6 +1295,51 @@ SERVE_OPTIONS = (
             "stays awake until they finish; the display may still sleep)",
         ),
         engine=EngineArgument("--idle-sleep", text=_spelled("allow")),
+    ),
+    # A split across Macs: the head's stages, or this Mac as a stage. Neither
+    # is a serve-native option: the server starts the engine with the split's
+    # own arguments (the layers each Mac holds, the head's address).
+    ServeOption(
+        "--split",
+        "network",
+        dict(
+            action="append",
+            type=parse_address,
+            default=[],
+            metavar="HOST:PORT",
+            help="run the model's layers across Macs: the stage at HOST:PORT "
+            "(repeatable, in layer order; a stage runs `splash stage`)",
+        ),
+    ),
+    ServeOption(
+        "--stage",
+        "network",
+        dict(
+            type=parse_address,
+            metavar="HOST:PORT",
+            help="hold a run of the model's layers for the head at HOST:PORT "
+            "(what `splash stage` starts)",
+        ),
+    ),
+    ServeOption(
+        "--stage-port",
+        "network",
+        dict(
+            type=parse_port,
+            default=0,
+            metavar="PORT",
+            help="the port this stage listens on for its head (default: 9330)",
+        ),
+    ),
+    ServeOption(
+        "--split-layers",
+        "network",
+        dict(
+            type=parse_layer_run,
+            metavar="A-B",
+            help="the layers this Mac holds, 0-based and inclusive (default: "
+            "the head places them by memory and bandwidth)",
+        ),
     ),
 )
 

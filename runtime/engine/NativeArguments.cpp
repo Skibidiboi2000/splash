@@ -198,9 +198,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--kv-spill requires always");
       result.kvSpillAlways = true;
     } else if (option == "--split-lo" || option == "--split-hi") {
+      // A layer index, from zero (a head's lo is 0; a stage's lo, its first layer).
       uint32_t layers = 0;
-      if (!parsePositive(value, layers))
-        throw UsageError(std::string(option) + " requires a positive layer count");
+      const char *end = value.data() + value.size();
+      const std::from_chars_result parsed = std::from_chars(value.data(), end, layers);
+      if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw UsageError(std::string(option) + " requires a layer index");
       (option == "--split-lo" ? result.splitLo : result.splitHi) = layers;
     } else if (option == "--split-peer") {
       const size_t colon = value.rfind(':');

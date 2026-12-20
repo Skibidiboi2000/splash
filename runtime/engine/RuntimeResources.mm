@@ -772,17 +772,16 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // (ContextBounds::disk) with the room it leaves active KV, before the
   // weights load and again once the files open.
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
-  // A stage of a layer split holds a run of layers: its KV and state are the
-  // layouts of those layers alone, as a model of that many would plan them.
-  if (config.splitLo || config.splitHi) {
-    std::visit(
-        [&](auto layout) {
-          layout.splitLo = config.splitLo;
-          layout.splitHi = config.splitHi;
-          stateLayout.target = layout.gdnStateLayout();
-        },
-        config.model.target);
-  }
+  // A Mac of a layer split holds a run of layers (a head the first ones): its
+  // KV and state are the layouts of those layers alone, as a model of that
+  // many would plan them.
+  const auto heldLayout = [&](auto layout) {
+    layout.splitLo = config.splitLo;
+    layout.splitHi = config.splitHi;
+    return layout;
+  };
+  if (config.splitLo || config.splitHi)
+    std::visit([&](auto layout) { stateLayout.target = heldLayout(layout).gdnStateLayout(); }, config.model.target);
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
   const uint64_t stateBytes = stateLayout.cachedBytes();
@@ -818,15 +817,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // stores the plan gives. It rests too on the SSD cache's room for active KV
   // and whether its KV file opened.
   kv::Layout kvLayout = config.model.targetKvLayout;
-  if (config.splitLo || config.splitHi) {
-    std::visit(
-        [&](auto layout) {
-          layout.splitLo = config.splitLo;
-          layout.splitHi = config.splitHi;
-          kvLayout = layout.kvLayout();
-        },
-        config.model.target);
-  }
+  if (config.splitLo || config.splitHi)
+    std::visit([&](auto layout) { kvLayout = heldLayout(layout).kvLayout(); }, config.model.target);
   kvLayout.format = config.kvFormat;
   // How the KV tier lays a block out in its slots, a file for each of its
   // components, and so the slots' size, the parts' together a block's.
@@ -968,7 +960,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights,
+                                   .splitLo = config.splitLo,
+                                   .splitHi = config.splitHi};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -979,7 +973,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     streamable = model::streamableWeights(config.modelRoot, config.model,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                           .weights = config.weights});
+                                           .weights = config.weights},
+                                          config.splitLo, config.splitHi);
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -994,7 +989,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // the target's files give its geometry.
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
-                                                 config.weights);
+                                                 config.weights, config.splitLo, config.splitHi);
     planArenas(plannedTarget);
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's
@@ -1434,7 +1429,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
 
     // A split's head: the connection to its first stage, opened here (the
-    // server starts the engine with no descriptor to hand over).
+    // server starts the engine with no descriptor to hand over), and its
+    // hello, which assigns the layers: this Mac's [0, splitHi), then the
+    // stage's [splitHi, every layer). The stage answers with its record.
     std::shared_ptr<model::SocketRemote> split_remote;
     if (!config.splitPeer.empty()) {
       const size_t colon = config.splitPeer.rfind(':');
@@ -1443,6 +1440,14 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                                        config.splitPeer.substr(colon + 1));
           !why.empty())
         throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why,
+                                    memoryPlan.breakdown().describe());
+      // Its own run first, then the stage's, which runs the layers after it.
+      const uint32_t every = std::visit([](const auto &layout) { return layout.layers; }, config.model.target);
+      const std::pair<uint32_t, uint32_t> assignment[] = {{0, config.splitHi}, {config.splitHi, every}};
+      const std::string answer = split_remote->hello(config.model.sourceIdentity, assignment);
+      if (answer.empty() || answer.starts_with("{"))
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
+                                    "split: " + (answer.empty() ? std::string("the stage answered nothing") : answer),
                                     memoryPlan.breakdown().describe());
     }
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(

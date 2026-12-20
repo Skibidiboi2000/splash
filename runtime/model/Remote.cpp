@@ -43,6 +43,43 @@ std::string SocketRemote::connect(const std::string &host, const std::string &po
   return why;
 }
 
+std::string SocketRemote::hello(std::string_view digest, std::span<const std::pair<uint32_t, uint32_t>> assignment) {
+  // The head's hello, which the stage server reads as it reads its own
+  // (server/stage_server.py HeadSession): JSON with the wire's version, the
+  // files' digest and the assignment.
+  std::string body = "{\"proto\":1,\"digest\":\"" + std::string(digest) + "\",\"chain\":[],\"query\":false,\"assign\":[";
+  for (size_t index = 0; index < assignment.size(); ++index)
+    body += (index ? std::string(",") : std::string()) + "[" + std::to_string(assignment[index].first) + "," +
+            std::to_string(assignment[index].second) + "]";
+  body += "]}";
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!lost_.empty() || fd_ < 0) return "the stage is not connected";
+  split::Header h;
+  h.op = split::kHello;
+  h.id = next_id_++;
+  h.bytes = body.size();
+  if (!split::writeMessage(fd_, h, body.data(), body.size())) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return lost_;
+  }
+  split::Header answer;
+  if (!split::readHeader(fd_, &answer)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return lost_;
+  }
+  std::vector<char> payload(size_t(answer.bytes));
+  if (answer.bytes && !split::readExact(fd_, payload.data(), payload.size())) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return lost_;
+  }
+  const std::string text(payload.begin(), payload.end());
+  if (answer.flags & split::kFail) {
+    lost_ = "the stage refused the split";
+    return text.empty() ? lost_ : text;
+  }
+  return text;
+}
+
 std::string SocketRemote::lost() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return lost_;

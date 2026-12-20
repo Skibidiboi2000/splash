@@ -352,6 +352,22 @@ OPTIONS = {
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
     "--strict-thinking": ([(["--strict-thinking"], True)], []),
+    # A split across Macs, which the server acts on rather than passing on.
+    "--split": values(
+        "--split",
+        {"10.55.0.2:9330": "10.55.0.2:9330"},
+        ("10.55.0.2", "10.55.0.2:", ":9330", "10.55.0.2:0", "10.55.0.2:x"),
+        repeatable=True,
+    ),
+    "--stage": values(
+        "--stage", {"10.55.0.1:9330": "10.55.0.1:9330"}, ("10.55.0.1", "host:port")
+    ),
+    "--stage-port": values("--stage-port", {"9330": 9330}, ("0", "-1", "many")),
+    "--split-layers": values(
+        "--split-layers",
+        {"10-30": "10-30", "0-0": "0-0"},
+        ("10", "30-10", "a-b", "-1-5"),
+    ),
 }
 
 

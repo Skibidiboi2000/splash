@@ -233,11 +233,14 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
         // The PLE hash first, from the GGUF's metadata or the checkpoint's
         // buffers, before any image loads.
         result.pleHash = readPleHash(loader, layout);
-        result.layers.reserve(weightLayout.layers);
+        // A stage loads only the layers it holds (QwenHybridLayout::splitLo/
+        // splitHi); the loader's images begin at that run.
+        const uint32_t first = layout.heldLo(), last = layout.heldHi();
+        result.layers.reserve(last - first);
         const uint32_t streams = layout.streamWidth();
-        for (uint32_t index = 0; index < weightLayout.layers; ++index) {
+        for (uint32_t index = first; index < last; ++index) {
           const bool fullAttention = layout.isFullAttentionLayer(index);
-          WeightFile file = loader.layer(index);
+          WeightFile file = loader.layer(index - first);
           Qwen4ExpLayerWeights &layer = result.layers.emplace_back();
           layer.mixerHyper = readHyper(file, format, layout, true, "mixer-hyper");
           layer.mixer = readQwenMixer(file, format, layout, fullAttention);

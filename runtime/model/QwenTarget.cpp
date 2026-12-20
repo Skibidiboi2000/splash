@@ -192,6 +192,10 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
                               chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+  // A stage's layers start after its run's first: its counters begin with the
+  // GDN and attention layers it holds before them.
+  for (uint32_t layer = 0; layer < heldLo(); ++layer)
+    ++(geometry_.isFullAttentionLayer(layer) ? step.attentionLayer : step.gdnLayer);
   step.aneFfn = aneFfn;
   return step;
 }

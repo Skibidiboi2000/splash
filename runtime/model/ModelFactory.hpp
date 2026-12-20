@@ -56,6 +56,15 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // A split's trunk layers this Mac loads, [splitLo, splitHi): a stage's run
+  // (its images begin at splitLo), or a head's first layers; hi zero for every
+  // layer (a Mac that runs alone). A head runs the model's mix and head, and
+  // plans them, after its layers; a stage runs neither (GgufTargetPlan::
+  // withTail).
+  uint32_t splitLo = 0;
+  uint32_t splitHi = 0;
+  [[nodiscard]] bool split() const noexcept { return splitLo != 0 || splitHi != 0; }
+  [[nodiscard]] bool runsTail() const noexcept { return splitLo == 0; }
 };
 
 struct LoadedModel final {
@@ -207,7 +216,8 @@ loadModel(metal::MetalBackend &backend,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
-                                                       gguf::Float16Weights weights);
+                                                       gguf::Float16Weights weights,
+                                                       uint32_t splitLo = 0, uint32_t splitHi = 0);
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none

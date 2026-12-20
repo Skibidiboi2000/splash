@@ -121,8 +121,16 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
-          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
-                                  experts, options.weights);
+          GgufTargetPlan plan = ggufTargetPlan(layout);
+          // A split's Mac loads a run of the layers: a stage's, or a head's
+          // first ones, which runs the mix and head after them.
+          if (options.split()) {
+            plan.layerLo = options.splitLo;
+            plan.layerHi = options.splitHi ? options.splitHi : plan.layerImages;
+            plan.withTail = options.runsTail();
+          }
+          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), plan, table, experts,
+                                  options.weights);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         }
@@ -135,14 +143,16 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights) {
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
+                                         uint32_t splitLo, uint32_t splitHi) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
   const TargetWeights target =
       loadTarget(backend, images, root, descriptor,
-                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights,
+                  .splitLo = splitLo, .splitHi = splitHi});
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }

@@ -530,63 +530,141 @@ git add server/stage_place.py dev/tests/server/test_stage_place.py dev/tools/pac
 git commit -m "feat(cluster): place a split's layers over the Macs"
 ```
 
-### Task 5: The runtime's split (`Remote`, the layer range and the hop)
+### Task 5: The runtime's split (`Remote`, the layer range, the hop, the stage's passes)
+
+**Status 2026-12-20:** the wire, connection and hop are done (commit 2a0eff0e):
+`runtime/model/SplitWire.hpp` (the native wire), `runtime/model/Remote.{hpp,cpp}`
+(`Remote` and `SocketRemote` over a connected socket), `Qwen4ExpTarget`'s
+`setSplit(lo, hi, remote)` with `layerLo()/layerHi()`, a hop after the head's last
+layer (a host step that waits for the GPU's own event signal, then does the hop),
+`defersCombine` stopping at the boundary, and `--split-lo/--split-hi/--split-peer`
+parsed into `RuntimeContext` through `RuntimeResources` and `main.mm`. Its test
+`dev/tests/engine/split_remote_test.cpp` passes (`make build/engine-tests/split-remote`),
+and the full CPU engine suite passed on the tree.
 
 **Files:**
-- Create: `runtime/model/Remote.hpp`
-- Modify: `runtime/model/QwenTarget.hpp` (`QwenPrefillLayers` gains the split), `runtime/model/Qwen4ExpTarget.{hpp,cpp}`, `runtime/model/Runtime.{hpp,cpp}`, `runtime/engine/NativeArguments.cpp` (`--stage-lo`, `--stage-hi`, `--split-head ADDR`), `server/protocol.py` (the start arguments and `PROTOCOL_VERSION` on both sides), `docs/server.md` if an option is documented
-- Test: `dev/tests/engine/` (a C++ test of the hop over a socket pair with a fake stage) and the existing runtime tests
+- Modify: `runtime/model/Remote.{hpp,cpp}` (connect by address), `runtime/model/Qwen4ExpTarget.{hpp,cpp}` (the stage's passes), `runtime/model/Runtime.cpp` (pass-by-pass over a split), `runtime/main.mm` (the `stage-native` command)
+- Test: `dev/tests/engine/split_remote_test.cpp` (extend), `dev/tests/engine/` as the runtime's tests are built
 
 **Interfaces:**
-- Consumes: nothing from Python (the link is the engine's own socket client of the wire header in Task 1's format).
+- Consumes: `split::Header` and its ops (SplitWire.hpp), `Remote` (Task 5's first part), `Qwen4ExpTarget::PrefillStep` and `addPrefillLayers`.
 - Produces:
-  - `class Remote` (`runtime/model/Remote.hpp`): `pass(kind, seq, pos, rows, n_pend, snap, snap_row, x, y, inj, xb, yb, ib, event, ready) -> bool`; `new_seq(limit) -> int`; `grow(seq, need) -> int`; `drop_kv(seq)`; `reset(seq)`; `new_checkpoint() -> int`; `save(seq, ckpt, pos)`; `restore(seq, ckpt)`; `flush(seq, n_pend)`; `rope(seq, n, delta, table)`; `lost() -> std::string`.
-  - `Qwen4ExpTarget`'s split: `setSplit(const Share&)` where `Share` holds `lo`, `hi` and `std::shared_ptr<Remote> remote`; `layerLo() -> uint32_t`, `layerHi() -> uint32_t`; `encodeStage(...)` for the stage side.
-
-- [ ] **Step 1: Write the failing test**
-
-A C++ test (`dev/tests/engine/` style) that makes a `Remote` over a socket pair with a thread answering as a stage does, and checks: a pass of 2 rows sends `rows * (xb + yb + ib)` bytes and writes the stage's answer back into the buffers; a lost stage makes `pass` return false and `lost()` name it. (Exact test code is written with the implementation, in the engine test file the runtime's build lists.)
-
-- [ ] **Step 2 through 6**
-
-RED, implement, GREEN, and the whole native test target passes (`make check-native-build`, and `make test-engine` for the tests that need no weights): the layer range loads only `[lo, hi)` layers' weights, a pass of `[0, hi)` hops to the Remote at its end, a stage-side pass runs `[lo, hi)` on rows from the wire, and a lone Mac (`lo == 0`, `hi == layers`, no Remote) runs exactly as before.
-
-**Plan note:** the runtime's exact hook points were surveyed on 2026-12-20: `Runtime::encodePrefillGraph` (`runtime/model/Runtime.cpp`) calls `targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn)` with the pass's `QwenPrefillLayers {first, end}` (`passLayers`, `runtime/model/CommandCost.hpp`), and `QwenTarget::addPrefillLayers` (`runtime/model/QwenTarget.hpp`) runs the range over per-family layer functions; a decode step is a one-chunk prefill (`addPrefill` with `QwenTargetPrefillChunk::decode`). The hop goes where the range ends at `hi` and the stage runs `[lo, hi)` from the wire's rows, on a host wait of a shared event (`metal::CommandGraph::signal`/`host`), as kapitsa's `enc_hop` does.
-
-### Task 6: The server's split (`stage_port`/`stage_of`, `--split`, `splash stage`, pairing)
-
-**Files:**
-- Modify: `server/server.py` (startup: `--split`, stage fields in `cluster_info`, `_start_cluster`), `server/cluster.py` (the pairing and stage selection rules), `install/launcher.py` (`serve --split`, the `stage` command), `docs/server.md`
-- Test: `dev/tests/server/test_cluster.py`, `dev/tests/server/test_cluster_routes.py`, `dev/tests/install/test_launcher_cluster.py`
-
-**Interfaces:**
-- Consumes: `stage_link.Link`, `stage_server.StageServer`, `stage_place.place`, `cluster.PeerInfo`.
-- Produces:
-  - `cluster.pick_pair(peers, model, budget) -> PeerInfo | None`: the streaming peer with the same model and a round trip under 15 ms, the earliest started first (`since`, then `id`).
-  - `cluster.pick_head_for_stage(peers, model, max_rtt_ms) -> PeerInfo | None`: for a Mac that streams the model, a head that runs it alone and streamed, within the round trip, earliest first.
-  - `PeerInfo.stage_port` and `stage_of` in `/cluster` from `cluster_info` (a stage: its listening port and its head's id).
-  - Flags: `serve --split HOST:PORT,...` (the head), the launcher's `stage` command (`--model`, `--layers A-B`, `--port` 9330 default, `--host`, `--mem-budget`, `--prefill-chunk`).
+  - `SocketRemote::connect(host: std::string, port: uint16_t) -> std::optional<std::string>`: opens the TCP connection (`getaddrinfo`, `::connect`), returning why not. The engine connects itself: the server starts it with `subprocess.Popen` and no descriptor to pass.
+  - `Qwen4ExpTarget::encodeStage(metal::CommandGraph &graph, uint32_t rows, int pos, split::Op kind)` on a stage: runs layers `[lo_, hi_)` on the rows the head sent, in this Mac's own buffers.
+  - `stage-native MODEL_DIRECTORY HOST PORT` (main.mm, NativeArguments): the stage's engine: connects to its head, loads `[lo, hi)` only, and serves its passes.
 
 - [ ] **Step 1: Write the failing tests**
 
-The pairing rules (`pick_pair`, `pick_head_for_stage`) as pure functions over `PeerInfo` lists; a `/cluster` record of a stage (an attached stage server sets `stage_port` and `stage_of`); the launcher's `stage` parse and its command line; `serve --split` reaching the server's argv.
+```cpp
+// added to dev/tests/engine/split_remote_test.cpp
+// The head's connection to a stage listening on a TCP port: the same handshake
+// and pass as over the socket pair, connected by address.
+int tcp_fds[2] = {-1, -1};
+// (a listener on 127.0.0.1:0, a thread accepting it and running `stage`)
+```
 
-- [ ] **Step 2 through 6**
+And the stage's encode: a test that builds a `Qwen4ExpTarget` fixture (the runtime's own test fixtures) with `setSplit(lo, hi, nullptr)` and checks that `encodeStage` of 2 rows runs exactly the layers `[lo, hi)` (a command's dispatch count matches the whole target's for the same range) and leaves the rows where the head reads them.
 
-RED, implement, GREEN, and the gates: the cluster test modules, `make architecture-check`, ruff over `server install dev`.
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `make build/engine-tests/split-remote && ./build/engine-tests/split-remote`
+Expected: FAIL to compile (`SocketRemote::connect` and `encodeStage` do not exist).
+
+- [ ] **Step 3: Implement**
+
+- `SocketRemote::connect(host, port)`: `getaddrinfo` for `AF_INET`, `SOCK_STREAM`; `socket()`, `::connect`; on failure return `errno`'s message. `main.mm` calls it for `--split-peer HOST:PORT` before the engine starts and passes the fd's `SocketRemote`.
+- `encodeStage`: in `Qwen4ExpTarget`, a method that builds a one-chunk step of `rows` rows from this Mac's prefill buffers (no lane state: the rows come from the wire), runs `addPrefillLayers` over `{lo_, hi_}`, and leaves x/y/inj where `SocketRemote` reads and writes them.
+- `Runtime`: when the target is a split, run its passes one at a time (a pass per layer range, `passLayers` over `[lo_, hi)`), each a full command (encode, submit, wait) so a hop's host step is never inside a command the GPU runs ahead of; a stage's pass is `encodeStage` on the rows read from the wire. In the decode step, lanes stay within `Link::rows()`; with more requests than that, they queue.
+- `stage-native`: parse `MODEL_DIRECTORY HOST PORT`, connect to the head (HELLO as the stage server's, Task 3, over the same wire), load `[lo, hi)` from the head's assignment, then serve: read a pass, `encodeStage`, write the rows back.
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `make build/engine-tests/split-remote && ./build/engine-tests/split-remote` and `make test-engine-cpu`
+Expected: PASS, and no engine suite fails.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add runtime/ dev/tests/engine/
+git commit -m "feat(engine): run a split's passes on a head and a stage"
+```
+
+### Task 6: The server's split (`--split`, `splash stage`, pairing, the stage's record)
+
+**Files:**
+- Modify: `server/server.py` (`--split`, `--stage`, `cluster_info`'s stage fields, `_start_cluster`), `server/cluster.py` (`pick_pair`, `pick_head_for_stage`), `install/launcher.py` (`serve --split`, the `stage` command), `dev/tests/server_fixtures.py` (`main_args` gains the defaults)
+- Test: `dev/tests/server/test_cluster.py`, `dev/tests/server/test_cluster_routes.py`, `dev/tests/install/test_launcher_cluster.py`
+
+**Interfaces:**
+- Consumes: `stage_link.Link`, `stage_place.place`, `cluster.PeerInfo`, the engine's `--split-lo/--split-hi/--split-peer`.
+- Produces:
+  - `cluster.pick_pair(peers, model, max_rtt_ms=15.0) -> PeerInfo | None`: the peer that streams the same model, answers, and is within the round trip; the earliest started (`since`, then `id`) wins.
+  - `cluster.pick_head_for_stage(peers, model, max_rtt_ms=15.0) -> PeerInfo | None`: the earliest peer that runs the model alone and streamed.
+  - `PeerInfo.stage_port` and `stage_of` set by `cluster_info`: a server running a stage reports the stage's port and its head's id (the `splash cluster` table's `stage` line).
+  - `serve --split HOST:PORT,...`: this Mac is the head of a split whose stages are those addresses (the engine gets `--split-lo 0 --split-hi <placed> --split-peer <first stage>`).
+  - `splash stage --model M [--layers A-B] [--port 9330] [--host H] [--mem-budget GB]`: this Mac serves a stage (the engine gets `--split-lo <lo> --split-hi <hi>` and `stage-native`).
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# dev/tests/server/test_cluster.py (add)
+def test_pick_pair_takes_the_earliest_streaming_peer_within_the_round_trip(self):
+    peers = [peer(whole=False, model="m:4bit", rtt_ms=30), peer(whole=False, model="m:4bit", rtt_ms=2, since=5),
+             peer(whole=False, model="m:4bit", rtt_ms=2, since=1)]
+    self.assertEqual(cluster.pick_pair(peers, "m:4bit").since, 1)
+
+def test_pick_head_for_stage_skips_a_head_that_is_not_streamed_alone(self):
+    peers = [peer(whole=True), peer(whole=False, routes_to="x"), peer(whole=False, rtt_ms=3, since=9)]
+    self.assertEqual(cluster.pick_head_for_stage(peers, "m:4bit").since, 9)
+```
+
+And, from the split's record: a server with a stage attached reports `stage_port` and `stage_of` in `/cluster`; the launcher's `stage` command parses (`--layers 10-30`) and builds the engine's line with `stage-native` and `--split-lo/--split-hi`.
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `.venv/bin/python -m unittest dev.tests.server.test_cluster dev.tests.install.test_launcher_cluster -v` (sandbox off)
+Expected: FAIL (`pick_pair` is not a function, `stage` is not a command).
+
+- [ ] **Step 3: Implement**
+
+- `cluster.py`: the two functions (pure, the `PeerInfo` fields).
+- `server.py`: `--split` (append of `HOST:PORT`, default []); in `_start_cluster`, with stages, `Link` connects (Task 2), the placement (Task 4) gives each Mac its run from `StageInfo` (`mem`, `gbs`) and this Mac's own budget, and the engine's command gains the split arguments (the head's `[0, first)` and the connection to the first stage); a `--stage` server reports `stage_port`/`stage_of` in `cluster_info`. When no stages are given and this Mac streams the model, pairing: `pick_pair` finds a peer, this Mac asks to be its stage (`--stage` with the head's address) or, when it started first, becomes the head with that peer as its stage.
+- `launcher.py`: `serve --split` passed through; the `stage` command with `--model/--layers/--port/--host/--mem-budget` building the server's line with `--stage` and the engine's `stage-native`.
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: the same unittest command.
+Expected: PASS
+
+- [ ] **Step 5: Gates and commit**
+
+Run: `PYTHON=.venv/bin/python make architecture-check`, ruff check and format over `server install dev`; Expected: clean.
+
+```bash
+git add server/ install/ dev/tests/
+git commit -m "feat(cluster): splash stage, serve --split and pairing"
+```
 
 ### Task 7: Docs, gates and the whole-branch review
 
 **Files:**
-- Modify: `docs/server.md` (the split in "Several Macs": `splash stage`, `serve --split`, what pairs), `docs/usage.md` if it names the cluster commands
+- Modify: `docs/server.md` (the split in "Several Macs": `splash stage`, `serve --split`, what pairs, the row widths the split keeps)
 - Test: none new; the gates.
 
-- [ ] **Step 1: The docs**, [ ] **Step 2: the gates** (`test_cluster test_discovery test_router test_cluster_routes test_stage_wire test_stage_link test_stage_server test_stage_place test_launcher_cluster`, `PYTHON=.venv/bin/python make architecture-check`, ruff check and format), [ ] **Step 3: commit**, then the whole-branch review of the split's tasks on the most capable model, one fix round, and the two-node test: `splash stage` on .95, `serve --split 10.55.0.2:9330` on .79, the same 37/97-token request timed against each node alone (58-67 tok/s) and the split.
+- [ ] **Step 1: The docs.**
 
----
+Add to `docs/server.md`'s Several Macs section: two Macs that each stream the model pair on their own (`splash stage` on one, `serve --split` on the head, or nothing: they pair), each holds a run of the layers, a pass goes around the ring once, and a prefill's rows cross the network (a 2048-row chunk is hundreds of MB, so Thunderbolt is the link for it). Name `server/stage_wire.py`, `server/stage_link.py`, `server/stage_server.py` and `server/stage_place.py` as the files.
+
+- [ ] **Step 2: The gates.**
+
+Run: `.venv/bin/python -m unittest dev.tests.server.test_cluster dev.tests.server.test_discovery dev.tests.server.test_router dev.tests.server.test_cluster_routes dev.tests.server.test_stage_wire dev.tests.server.test_stage_link dev.tests.server.test_stage_server dev.tests.server.test_stage_place dev.tests.install.test_launcher_cluster` (sandbox off)
+Run: `PYTHON=.venv/bin/python make architecture-check` and the ruff check/format over `server install dev`; Expected: PASS.
+
+- [ ] **Step 3: Commit, review, and the two-node test.**
+
+Commit the docs; then the whole-branch review of the split's commits on the most capable model, one fix round, and the two-node test over Thunderbolt: `splash stage` on .95, `serve --split 10.55.0.2:9330` on .79, the same 37/97-token request timed on each node alone and on the split, with the rows' byte counts and the ring's round trip in the log.
 
 ## Self-review notes
-
 - Spec coverage: the wire (Task 1), the head's link (Task 2), the stage (Task 3), placement (Task 4), the runtime's layers and hop (Task 5), the server and pairing (Task 6), docs and the two-node test (Task 7). The spec's "the head can run alone again" is Task 5's lone-Mac case and Task 6's `lost()` handling.
 - Type consistency: the header's fields are Task 1's `Header` on both sides; `Link.pass_` and the stage's `run_pass` agree on the reply sizes (x alone for a prefill); `StageInfo` is the stage's record in Task 2's `read_stage` and Task 3's handshake answer.
 - Review Focus mapping: the GPU never waiting is Task 5's host event; a stage that stops answering is Task 2's lost test and Task 6's `lost()`; sequence state is Task 3's sequence tests and Task 5's checkpoint checks; rows and byte counts are Task 1's round trip and Task 2's pass test; a lone Mac is Task 5's last check.

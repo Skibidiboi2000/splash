@@ -623,6 +623,9 @@ struct Runtime::Impl {
   // What one prefill command may hold (Runtime::commandLimits), which the
   // split sets (Runtime::setAneFfn).
   CommandLimits limits;
+  // The trunk layer this Mac's run starts at (RuntimeContext::splitLo): 0 for
+  // a Mac that runs alone or a head.
+  uint32_t splitLo = 0;
 
   // The history's staging (KvHistoryStream) as an elastic pool: a streaming
   // prompt's reservation allocates it, and it goes whole once no prompt
@@ -794,6 +797,7 @@ struct Runtime::Impl {
     if (auto *qwen4 = dynamic_cast<Qwen4ExpTarget *>(targetModel.get())) {
       const uint32_t hi = value.splitHi ? value.splitHi : geometry.target.layers;
       qwen4->setSplit(value.splitLo, hi, value.splitRemote);
+      splitLo = value.splitLo;
       if (value.splitLo || hi < geometry.target.layers) limits.layers = hi - value.splitLo;
     } else if (value.splitLo || value.splitHi || value.splitRemote) {
       throw std::invalid_argument("only the Qwen4 target splits across Macs");
@@ -3918,11 +3922,19 @@ Runtime::prefillAsync(const BatchPlan &plan,
   if (plan.decodeStage != DecodeStage::Regular) {
     throw std::invalid_argument("Qwen prefill cannot resume a mask plan");
   }
-  const QwenPrefillLayers layers = impl_->passLayers(plan);
-  // A split's pass ends at the layers held here; its head's mix runs after the hop.
+  // The pass's layers in the model's trunk numbering: a Mac that holds a run
+  // from the model's first layer on runs its share from layer 0 (a head; a
+  // stage of a split runs from its first layer, RuntimeContext::splitLo); a
+  // Mac that holds every layer runs its whole model. The ranges are of the
+  // layers this Mac holds.
+  const QwenPrefillLayers held = impl_->passLayers(plan);
+  const uint32_t splitLo = impl_->splitLo;
+  const QwenPrefillLayers layers{splitLo + held.first, splitLo + held.end};
+  // A pass ends at the layers held here (the head's last layer, where the hop
+  // runs and its own mix after it); a stage's never ends the rows.
   const uint32_t full = impl_->geometry.target.layers;
   const bool split = impl_->limits.layers != full;
-  const bool begins = !layers.first, ends = layers.end == (split ? impl_->limits.layers : full);
+  const bool begins = !layers.first, ends = layers.end == (split ? splitLo + impl_->limits.layers : full);
 
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.
@@ -3939,6 +3951,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
     impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
   }
+  // The pass's layers, as the KV pool numbers them: the model's trunk layers.
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
   const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
@@ -4583,6 +4596,19 @@ int Runtime::serveStage(int fd) {
   const size_t comma = body.find(',', at + 11);
   const int hi = std::stoi(body.substr(comma + 1));
   if (lo <= 0 || hi <= lo) return 1;
+  // The layers this engine holds are the ones it loaded (--split-lo/--split-hi,
+  // which the stage's server started it with after reading the same hello):
+  // a head that assigns others cannot run them.
+  const Qwen4ExpTarget *held = dynamic_cast<Qwen4ExpTarget *>(impl_->targetModel.get());
+  if (held == nullptr || held->layerLo() != uint32_t(lo) || held->layerHi() != uint32_t(hi)) {
+    const std::string loaded = std::to_string(held ? held->layerLo() : 0) + "," + std::to_string(held ? held->layerHi() : 0);
+    const std::string wanted = std::to_string(lo) + "," + std::to_string(hi);
+    const std::string refusal =
+        "{\"error\":\"this stage loaded layers [" + loaded + ") and cannot hold [" + wanted + ")\"}";
+    h.flags = split::kFail;
+    split::writeMessage(fd, h, refusal.data(), refusal.size());
+    return 1;
+  }
   {
     const std::string answer = "{\"stages\":[{\"name\":\"stage\",\"lo\":" + std::to_string(lo) + ",\"hi\":" +
                                std::to_string(hi) + ",\"rows\":2048}],\"first\":" + std::to_string(lo) + "}";

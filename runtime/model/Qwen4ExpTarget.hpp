@@ -70,6 +70,8 @@ public:
   void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
   [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
   [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
+  // The first trunk layer this Mac holds, lo (QwenTarget::heldLo).
+  [[nodiscard]] uint32_t heldLo() const noexcept override { return lo_; }
   // A head's final hidden of its last pass, which its mix wrote after the hop
   // (addPrefillExperts): rows of the hidden size.
   [[nodiscard]] metal::MetalBuffer splitFinalHidden() const;

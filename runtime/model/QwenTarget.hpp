@@ -610,6 +610,12 @@ protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              const ops::ExecutionPlans &operators);
 
+  // The first trunk layer this Mac holds: a stage of a split holds a run of
+  // the model's layers and numbers them from its first (Qwen4ExpTarget), so
+  // its weights and its per-layer counters begin there; 0 for a Mac that
+  // holds every layer (or the first ones).
+  [[nodiscard]] virtual uint32_t heldLo() const noexcept { return 0; }
+
   // The state a prefill command's layers share for one of its chunks: its
   // rows, their buffers and plans, the K/V they attend and the command's
   // reads of spilled K/V, the buffers the layer's MoE routes and runs
@@ -693,7 +699,13 @@ protected:
   template <class Step, class Layers>
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefillLayers(std::span<Step> steps, const Layers &layers,
                                                                  QwenPrefillLayers range) const {
-    if (!range.first)
+    // The range is of the model's trunk layers; a family that holds a run of
+    // them (a split's stage) numbers the layers it holds from the run's first
+    // (heldLo), which its weights and counters are indexed by.
+    const uint32_t base = layers.heldLo();
+    // Only a range of the model's layers from its first begins the steps: a
+    // stage's rows come from its head, their inputs already written.
+    if (!range.first && base == 0)
       for (Step &step : steps) layers.addPrefillBegin(step);
     for (uint32_t index = 0; index < range.first; ++index)
       for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
@@ -702,7 +714,11 @@ protected:
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
     for (uint32_t index = range.first; index < range.end; ++index) {
       const uint32_t attentionLayer = steps.front().attentionLayer;
-      for (Step &step : steps) layers.addPrefillLayer(step, index);
+      // The attention layers before this layer, by the trunk's numbering (a
+      // stage's spilled history is its own layers' KV pool).
+      uint32_t trunkAttentionLayers = 0;
+      for (uint32_t before = 0; before < index; ++before) trunkAttentionLayers += geometry_.isFullAttentionLayer(before);
+      for (Step &step : steps) layers.addPrefillLayer(step, index - base);
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
       // (AneFfn); here where no other step's mixer comes next, or where the
@@ -711,7 +727,7 @@ protected:
           split && (steps.size() == 1 || index + 1 == range.end || geometry_.captureSlot(index)))
         split->join(steps.front().graph);
       if (steps.front().attentionLayer != attentionLayer)
-        steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
+        steps.front().spilled.layerEnd(steps.front().graph, trunkAttentionLayers);
       const ops::BlockMoeWeights *ffn = layers.moe(index);
       const bool streams = ffn && ffn->stream;
       if (streams)
@@ -726,7 +742,9 @@ protected:
       if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
-    if (range.end != geometry_.layers) return outputs;
+    // A stage's range ends at its last held layer, not the trunk's: its pass
+    // ends where its layers do.
+    if (range.end != geometry_.layers && range.end != base + geometry_.heldHi()) return outputs;
     outputs.reserve(steps.size());
     for (Step &step : steps) {
       requireLayerPartition(step.gdnLayer, step.attentionLayer);
