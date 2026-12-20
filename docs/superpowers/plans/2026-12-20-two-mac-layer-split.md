@@ -532,6 +532,17 @@ git commit -m "feat(cluster): place a split's layers over the Macs"
 
 ### Task 5: The runtime's split (`Remote`, the layer range, the hop, the stage's passes)
 
+**Status 2026-12-20 (later):** the stage's side is in too (53d4cf21): a
+stage loads only its run of layers (the target loader's window), numbers its
+weights, counters, QSA pending keys and spilled history by the trunk layer,
+keeps no head, and runs its passes with the rows the wire carries; the head
+keeps its first layers with the mix and head after the hop. The server has
+`--split/--stage/--split-layers`, the stage's port and head in its peer
+record, the pairing functions, and the launcher's `stage` command. Not yet
+done: the head's placement of the layers over the Macs (it takes its first
+stage's run as assigned), the pairing wiring in a start, a split's pass over
+more than one stage, docs, and the two-node test.
+
 **Status 2026-12-20:** the wire, connection and hop are done (commit 2a0eff0e):
 `runtime/model/SplitWire.hpp` (the native wire), `runtime/model/Remote.{hpp,cpp}`
 (`Remote` and `SocketRemote` over a connected socket), `Qwen4ExpTarget`'s
