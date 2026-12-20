@@ -322,7 +322,6 @@ class ClusterRoutingTests(HarnessTestCase):
             # The relay cancels its own request, by its handle.
             self.assertEqual(cancel.call_count, 1)
             self.assertEqual(peer.backend.runtime.cancel_count, 1)
-            self.assertEqual(peer.backend.runtime.cancel_count, 1)
 
     def test_a_stream_cut_short_sends_its_error_event_and_ends_with_a_reset(self):
         # The peer answers an event stream, sends a piece, and its connection

@@ -2162,10 +2162,11 @@ def main():
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             if server is not None:
                 server.server_close()
-            # Only now, once server_close has ended the connection workers
-            # (it queues their sentinel behind what they serve), a forwarded
-            # request still running has finished: closing the router first
-            # would cut its peer connection short. The router refuses new
+            # Only now, after server_close: it queues the connection
+            # workers' sentinel behind what they serve and waits up to 2 s
+            # for them, so a forwarded request still running past that is
+            # cut by closing the router, not before. Closing it first would
+            # cut a request that had just finished. The router refuses new
             # forwards once closed, and stops the browser the advertising
             # reads.
             if router is not None:
