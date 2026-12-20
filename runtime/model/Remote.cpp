@@ -2,6 +2,7 @@
 
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,6 +10,10 @@
 #include <vector>
 
 namespace splash::model {
+
+// How long a stage may take to answer one message before the link is lost: a
+// prefill pass of a full chunk over its layers takes seconds, not minutes.
+constexpr int kAnswerTimeoutSeconds = 600;
 
 SocketRemote::~SocketRemote() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -31,6 +36,13 @@ std::string SocketRemote::connect(const std::string &host, const std::string &po
     const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (fd < 0) continue;
     if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+      // A stage that stops answering fails a read, never hangs the head: the
+      // hop waits on the CPU between GPU commands, and a stuck wait there
+      // stops the engine with no reason.
+      timeval timeout{};
+      timeout.tv_sec = kAnswerTimeoutSeconds;
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
       std::lock_guard<std::mutex> lock(mutex_);
       fd_ = fd;
       why.clear();
@@ -47,7 +59,8 @@ std::string SocketRemote::hello(std::string_view digest, std::span<const std::pa
   // The head's hello, which the stage server reads as it reads its own
   // (server/stage_server.py HeadSession): JSON with the wire's version, the
   // files' digest and the assignment.
-  std::string body = "{\"proto\":1,\"digest\":\"" + std::string(digest) + "\",\"chain\":[],\"query\":false,\"assign\":[";
+  std::string body = "{\"proto\":" + std::to_string(split::kWireProto) + ",\"digest\":\"" +
+                     std::string(digest) + "\",\"chain\":[],\"query\":false,\"assign\":[";
   for (size_t index = 0; index < assignment.size(); ++index)
     body += (index ? std::string(",") : std::string()) + "[" + std::to_string(assignment[index].first) + "," +
             std::to_string(assignment[index].second) + "]";
@@ -198,7 +211,13 @@ int SocketRemote::control(split::Op op, int seq, int pos, int n_pend, int a, int
     lost_ = "the stage stopped answering (the connection ended)";
     return -1;
   }
-  if (answer.flags & split::kFail) return -1;
+  if (answer.flags & split::kFail) {
+    // The ring answers in order: a failed message's payload is read and
+    // dropped, or the next message would read it as its header.
+    std::vector<uint8_t> drop(size_t(answer.bytes));
+    if (!drop.empty() && !split::readExact(fd_, drop.data(), drop.size())) lost_ = "the stage stopped answering (the connection ended)";
+    return -1;
+  }
   switch (op) {
   case split::kNewSeq:
     return answer.seq;
