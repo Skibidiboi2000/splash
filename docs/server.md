@@ -397,6 +397,40 @@ macOS asks once whether the app running Splash may find devices on the local
 network; refused, nothing is found or advertised. With the macOS firewall on,
 allow incoming connections to it too.
 
+### A model across Macs
+
+A model too large for one Mac can run across two whose memory holds it
+together, each holding a run of its layers: the head keeps the first layers,
+with the embedding, the PLE block, the final mix and the LM head, and a stage
+keeps a run after them. Both Macs need the same prepared model files.
+
+```
+splash stage --model owner/repo            # on the second Mac
+splash serve --model owner/repo --split 10.55.0.2:9330   # on the head
+```
+
+A stage listens on port 9330 (`--port`, on every network unless `--host`
+narrows it) and answers its head's handshake with the layers it holds. The head
+asks it first, places the layers by each Mac's memory and bandwidth, and starts
+its engine for its own share. `--layers A-B` on a stage keeps those layers
+instead (0-based, inclusive); without one, the head assigns them. A pass runs
+the head's layers, crosses the link once to the stage, and comes back for the
+head's mix and head, so a decode step costs one hand-off of its rows whatever
+its layers. The rows cross as the fp32 state the layers read and write, so a
+split's outputs are the same as the whole model's on one Mac.
+
+Two Macs that stream the same model from the SSD and are within a few
+milliseconds pair on their own when neither is told `--local` or `--private`:
+the one that started first is the head. `--split HOST:PORT` names a stage
+instead, and `--stage HOST:PORT` makes a server a stage of a named head. A
+stage advertises `stage_port` and `stage_of` (its head's id) as it serves one,
+which `splash cluster` shows. A prefill's rows are large (a 2048-row chunk of a
+35B is hundreds of MB), so Thunderbolt is the link for it. The code is in
+`server/stage_wire.py` (the wire), `server/stage_link.py` (the head's link),
+`server/stage_server.py` (the stage), `server/stage_place.py` (placement) and
+`runtime/model/Qwen4ExpTarget.cpp` with `runtime/model/Runtime.cpp` (the
+engine's layers and hand-off).
+
 ### Memory and context
 
 Splash sizes memory and context when it starts. Its Metal budget is the GPU's

@@ -775,13 +775,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // A Mac of a layer split holds a run of layers (a head the first ones): its
   // KV and state are the layouts of those layers alone, as a model of that
   // many would plan them.
-  const auto heldLayout = [&](auto layout) {
-    layout.splitLo = config.splitLo;
-    layout.splitHi = config.splitHi;
-    return layout;
-  };
   if (config.splitLo || config.splitHi)
-    std::visit([&](auto layout) { stateLayout.target = heldLayout(layout).gdnStateLayout(); }, config.model.target);
+    std::visit([&](auto layout) { stateLayout.target = layout.gdnStateLayout(); }, config.model.target);
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
   const uint64_t stateBytes = stateLayout.cachedBytes();
@@ -818,7 +813,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // and whether its KV file opened.
   kv::Layout kvLayout = config.model.targetKvLayout;
   if (config.splitLo || config.splitHi)
-    std::visit([&](auto layout) { kvLayout = heldLayout(layout).kvLayout(); }, config.model.target);
+    std::visit([&](auto layout) { kvLayout = layout.kvLayout(); }, config.model.target);
   kvLayout.format = config.kvFormat;
   // How the KV tier lays a block out in its slots, a file for each of its
   // components, and so the slots' size, the parts' together a block's.
@@ -1436,19 +1431,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!config.splitPeer.empty()) {
       const size_t colon = config.splitPeer.rfind(':');
       split_remote = std::make_shared<model::SocketRemote>();
-      if (const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),
-                                                       config.splitPeer.substr(colon + 1));
-          !why.empty())
-        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why,
-                                    memoryPlan.breakdown().describe());
-      // Its own run first, then the stage's, which runs the layers after it.
+      const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),
+                                                   config.splitPeer.substr(colon + 1));
+      if (!why.empty())
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why);
+      // The layers this Mac runs, then the stage's, which runs the rest.
       const uint32_t every = std::visit([](const auto &layout) { return layout.layers; }, config.model.target);
       const std::pair<uint32_t, uint32_t> assignment[] = {{0, config.splitHi}, {config.splitHi, every}};
       const std::string answer = split_remote->hello(config.model.sourceIdentity, assignment);
       if (answer.empty() || answer.starts_with("{"))
         throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
-                                    "split: " + (answer.empty() ? std::string("the stage answered nothing") : answer),
-                                    memoryPlan.breakdown().describe());
+                                    "split: " + (answer.empty() ? std::string("no answer") : answer));
     }
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
