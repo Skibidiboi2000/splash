@@ -77,6 +77,7 @@ SERVER_FILES = (
     "serve_record.py",
     "cluster.py",
     "stage_wire.py",
+    "stage_link.py",
     "discovery.py",
     "router.py",
     "chat.html",
