@@ -183,11 +183,16 @@ class Router:
                 "keeps looking and sends requests to one as soon as it appears; "
                 "restarted with --local it runs the model on this Mac."
             )
+        # A peer under backoff answered lately and failed: say so, not
+        # "asleep", which would send its owner looking for a network problem.
+        if self._waiting(last):
+            why = "did not answer the last requests well and is being retried shortly"
+        else:
+            why = "does not answer now (asleep, stopped or off the network)"
         return (
-            f"{model} runs on {cluster.describe(last)}, which does not answer now "
-            "(asleep, stopped or off the network). This server keeps looking "
-            "and sends requests there again once it is back; restarted with "
-            "--local it runs the model on this Mac."
+            f"{model} runs on {cluster.describe(last)}, which {why}. This "
+            "server keeps looking and sends requests there again once it "
+            "answers; restarted with --local it runs the model on this Mac."
         )
 
     def _unanswered(self, to, reason) -> str:
