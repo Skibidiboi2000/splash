@@ -213,9 +213,13 @@ struct QwenTargetDimensions {
   // the layouts are read.
   uint32_t splitLo = 0;
   uint32_t splitHi = 0;
+  // The trunk's layers, which the layout was built for (the layers field may
+  // be narrowed to a run, as a looped layout's weight layers are).
+  uint32_t splitLayers = 0;
   [[nodiscard]] constexpr uint32_t heldLo() const noexcept { return splitLo; }
   [[nodiscard]] constexpr uint32_t heldHi() const noexcept {
-    return splitHi == 0 || splitHi > layers ? layers : splitHi;
+    const uint32_t trunk = splitLayers ? splitLayers : layers;
+    return splitHi == 0 || splitHi > trunk ? trunk : splitHi;
   }
   [[nodiscard]] constexpr uint32_t heldLayers() const noexcept { return heldHi() - heldLo(); }
   [[nodiscard]] constexpr uint32_t heldAttentionLayers() const noexcept {
@@ -225,6 +229,18 @@ struct QwenTargetDimensions {
     return count;
   }
   [[nodiscard]] constexpr uint32_t heldGdnLayers() const noexcept { return heldLayers() - heldAttentionLayers(); }
+  // The GDN and attention layers of the trunk before this Mac's run, and a
+  // trunk layer counter's index among the layers this Mac holds.
+  [[nodiscard]] constexpr uint32_t attentionLayersBeforeHeld() const noexcept {
+    uint32_t count = 0;
+    for (uint32_t layer = 0; layer < heldLo(); ++layer) count += isFullAttentionLayer(layer) ? 1 : 0;
+    return count;
+  }
+  [[nodiscard]] constexpr uint32_t gdnLayersBeforeHeld() const noexcept { return heldLo() - attentionLayersBeforeHeld(); }
+  [[nodiscard]] constexpr uint32_t heldAttention(uint32_t trunkAttention) const noexcept {
+    return trunkAttention - attentionLayersBeforeHeld();
+  }
+  [[nodiscard]] constexpr uint32_t heldGdn(uint32_t trunkGdn) const noexcept { return trunkGdn - gdnLayersBeforeHeld(); }
   [[nodiscard]] constexpr uint32_t attentionLayerCount() const noexcept {
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
   }

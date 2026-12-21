@@ -101,8 +101,10 @@ int main() {
     // A pass of 2 rows: x 8 bytes, y 4 and inj 2 a row.
     std::vector<uint8_t> x(16, 1), y(8, 2), inj(4, 3);
     const bool ran = remote.pass(splash::model::split::kStep, /*seq=*/1, /*pos=*/0, /*rows=*/2,
-                                 /*n_pend=*/0, /*snap=*/-1, /*snap_row=*/0, x.data(), y.data(),
-                                 inj.data(), x.size(), y.size(), inj.size());
+                                 /*n_pend=*/0, /*lane_cap=*/2, /*layout=*/nullptr, /*layout_bytes=*/0,
+                                 x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(),
+                                 /*capture_layers=*/{}, /*capture_slots=*/{}, /*capture_spans=*/{},
+                                 /*captures=*/nullptr, /*capture_row=*/0, /*captures_row_width=*/0);
     expect(ran, "a pass over a live stage returns true");
     expect(x[0] == 7 && y[0] == 7 && inj[0] == 7, "the stage's rows come back into the buffers");
     expect(remote.newSeq(4096) == 42, "a control message carries its answer");

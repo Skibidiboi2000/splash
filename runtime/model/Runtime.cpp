@@ -56,6 +56,9 @@
 #include <utility>
 #include <vector>
 
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+
 namespace splash::model {
 namespace {
 
@@ -660,6 +663,34 @@ struct Runtime::Impl {
   // The trunk layer this Mac's run starts at (RuntimeContext::splitLo): 0 for
   // a Mac that runs alone or a head.
   uint32_t splitLo = 0;
+  // A stage's sequences (Runtime::runStagePass): each its own KV pages, from
+  // the stage's pool alone, and the decode step waiting for its accepted path.
+  struct StageSeq final {
+    std::vector<uint32_t> pageTable;
+    uint64_t revision = 0;
+    // The decode step whose accepted path the head's commit has not sent yet.
+    struct Step final {
+      uint32_t pos = 0, rows = 0, laneCap = 0;
+      bool pending = false;
+    } step;
+  };
+  std::unordered_map<uint64_t, StageSeq> stageSeqs;
+  // The next extent the stage's page allocator takes (the runway's are
+  // already allocated, and skipped).
+  uint32_t stageExtent = 0;
+  uint32_t stagePage = 0;
+  // The last decode pass's layout as the wire carried it: its rows' tree and
+  // its lane rows, which the pass writes into its decode arena.
+  std::vector<SplashTreeRow> stageTree;
+  SplashLaneRows stageLaneRows{};
+  // The draft captures of a stage's pass: its capture layers of the run (with
+  // their slots among the trunk's), the spans of their rows (the head's chunk
+  // rows and captured rows), and the rows the pass copies out for the head.
+  std::vector<uint32_t> stageCaptureLayers, stageCaptureSlots;
+  std::vector<split::CaptureSpan> stageCaptureSpans;
+  std::vector<uint8_t> stageCapturesOut;
+  // The captured hidden rows of a stage's decode step, in the decode arena.
+  metal::MetalBuffer stageDecodeCaptured;
 
   // The history's staging (KvHistoryStream) as an elastic pool: a streaming
   // prompt's reservation allocates it, and it goes whole once no prompt
@@ -854,13 +885,33 @@ struct Runtime::Impl {
     if (auto *qwen4 = dynamic_cast<Qwen4ExpTarget *>(targetModel.get())) {
       const uint32_t hi = value.splitHi ? value.splitHi : geometry.target.layers;
       qwen4->setSplit(value.splitLo, hi, value.splitRemote);
+      // The draft's target ids, which a head's hop sends to the stages that
+      // run them (their slots' captures come back to it).
+      if (value.splitRemote) qwen4->setStageCaptureIds(geometry.draft.targetLayerIds());
       splitLo = value.splitLo;
       if (value.splitLo || hi < geometry.target.layers) limits.layers = hi - value.splitLo;
     } else if (value.splitLo || value.splitHi || value.splitRemote) {
       throw std::invalid_argument("only the Qwen4 target splits across Macs");
     }
-    if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
-        kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
+    // A Mac of a split holds a run of the layers: its KV and state are those
+    // layers' layouts alone, as RuntimeResources planned them.
+    model::CompositeStateLayout expectedState =
+        model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes);
+    kv::Layout expectedKv = model.targetKvLayout(kvPages.layout().format);
+    if (value.splitLo || value.splitHi) {
+      std::visit(
+          [&](auto layout) {
+            layout.splitLo = value.splitLo;
+            layout.splitHi = value.splitHi;
+            expectedState.target = layout.gdnStateLayout();
+            expectedKv = layout.kvLayout();
+          },
+          model.descriptor.target);
+      expectedState.target.format = states.layout().target.format;
+      expectedState.target.cachedCodes = states.layout().target.cachedCodes;
+      expectedKv.format = kvPages.layout().format;
+    }
+    if (states.layout() != expectedState || kvPages.layout() != expectedKv || !blockCache != !historyStream) {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
@@ -2285,7 +2336,7 @@ struct Runtime::Impl {
     CommandGraph graph;
     SpilledKvReads reads;
     static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
-                                              {0, geometry.target.layers}, nullptr));
+                                              {geometry.target.heldLo(), geometry.target.heldHi()}, nullptr));
     backend.preparePipelines(graph.dispatches());
   }
 
@@ -2531,7 +2582,10 @@ struct Runtime::Impl {
     // (the final hidden) after the hop the target made at its last layer.
     const uint32_t full = geometry.target.layers;
     const bool split = limits.layers != full;
-    const bool begins = !layers.first, ends = layers.end == (split ? limits.layers : full);
+    // Only the head ends the rows (its last layer, where the hop runs and its
+    // own mix after it); a stage past it never does.
+    const bool begins = !layers.first;
+    const bool ends = layers.end == geometry.target.heldHi() && geometry.target.heldLo() == 0;
     const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
@@ -3265,8 +3319,10 @@ struct Runtime::Impl {
                          .auxiliaryIn = states.current(entry.stateLane).auxiliary};
     }
     const QwenTargetPrefillChunk chunk{buffers, std::span(sequences).first(lanes), step.rows, &decode};
-    static_cast<void>(
-        targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
+    // The layers this Mac holds: a split head runs its first ones and hops,
+    // a stage its run, a Mac alone every one.
+    static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
+                                              {geometry.target.heldLo(), geometry.target.heldHi()}, nullptr));
   }
 
   void encodeTargetVerifyBatchPolicy(CommandGraph &graph,
@@ -3640,7 +3696,11 @@ struct Runtime::Impl {
       output.insert(output.end(), targetTokens,
                     targetTokens + (laneResult.retained - 1));
 
-      // The lane's next step folds the path of rows acceptance retained.
+      // The lane's next step folds the path of rows acceptance retained. A
+      // split's stages commit the same path on their own layers first.
+      if (const auto *split = dynamic_cast<const Qwen4ExpTarget *>(targetModel.get());
+          split != nullptr && split->splitRemote())
+        split->splitRemote()->commit(int(lane), laneResult.retainedRows);
       states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
       const uint64_t nextLength =
           items[lane].logicalPosition + laneResult.retained;
@@ -3956,6 +4016,219 @@ struct Runtime::Impl {
     std::optional<AwakeClock::time_point> maskWaitStarted_;
     std::function<void()> wake_;
   };
+
+  // ---- a stage's passes (a split's Mac holding layers [lo, hi)) ----
+  // The next physical page of the stage's own allocator: the pool's runway
+  // extents are already allocated, so it takes the extents past them.
+  uint32_t stagePageId() {
+    const uint32_t extentPages = kvPages.extentPages();
+    const uint32_t extents = kvPages.pageCount() / extentPages;
+    for (;;) {
+      if (stageExtent >= extents) throw std::runtime_error("a split's stage has no KV page left");
+      if (!kvPages.isAllocated(stageExtent * extentPages)) {
+        const metal::AllocationResult allocated = kvPages.allocateExtent(stageExtent, kv::PageForm::Full);
+        if (!allocated)
+          throw std::runtime_error(std::string("a split's stage cannot allocate KV (") +
+                                   metal::allocationFailureName(allocated.failure) + ")");
+        stagePage = 0;
+      }
+      if (stagePage < extentPages) return stageExtent * extentPages + stagePage++;
+      ++stageExtent;
+      stagePage = 0;
+    }
+  }
+
+  // A stage's pass: this Mac's layers over the head's rows at [pos, pos +
+  // rows). The rows come in and go out through the target's stage hooks; the
+  // sequence's KV pages, state cells and lengths are the stage's own, keyed by
+  // the head's logical positions. A prompt chunk writes the rows' K/V and
+  // state; a decode step runs the head's verify rows, whose accepted path the
+  // head's commit (stageCommit) then writes.
+  void stagePass(uint64_t requestId, int pos, uint32_t rows, bool is_prefill, uint32_t lane_cap) {
+    Request &entry = request(requestId);
+    if (!entry.resident) throw std::logic_error("a split's stage pass has no lane");
+    if (pos < 0 || !rows) throw std::invalid_argument("a split's stage pass has no rows");
+    const uint32_t lane = entry.stateLane;
+    const uint32_t end = uint32_t(pos) + rows;
+    if (entry.tokens.size() < end) entry.tokens.resize(end, 0);
+    if (entry.promptTokens < end) entry.promptTokens = end;
+    StageSeq &seq = stageSeqs[entry.id];
+    // A new prompt (its first chunk at position 0): the lane starts cold, as
+    // the head's prefillLane clears its own lane at position 0. Its state
+    // cells, pending path, lengths and pending decode step are cleared; its
+    // page table stays, its entries allocated for the prompt's rows.
+    if (is_prefill && pos == 0) {
+      states.updateLengths(lane, {});
+      states.clearPendingPath(lane);
+      states.clearForColdStart(lane);
+      seq.step.pending = false;
+    }
+    if (kvPages.layout().blockPages() != 1)
+      throw std::logic_error("a split's stage holds no windowed KV layout yet");
+    // The sequence's pages for every row it writes: a page per 32 tokens.
+    const uint32_t pages = (end + kv::kPageTokens - 1) / kv::kPageTokens;
+    while (seq.pageTable.size() < pages) seq.pageTable.push_back(stagePageId());
+    ModelBatchItem item;
+    item.requestId = entry.id;
+    item.logicalPosition = uint64_t(pos);
+    item.pageTable = seq.pageTable;
+    item.pageTableRevision = ++seq.revision;
+    const LaneTables tables = synchronizedTables(entry, item);
+    const QwenPrefillLayers layers{geometry.target.heldLo(), geometry.target.heldHi()};
+    auto reads = std::make_shared<SpilledKvReads>();
+    CommandGraph graph = newGraph(is_prefill ? GraphSite::Prefill : GraphSite::DecodeTarget);
+    if (is_prefill) {
+      const GdnParityBuffers &in = states.current(lane), &out = states.next(lane);
+      const std::vector<uint32_t> tokens(rows, 0);
+      const QwenTargetPrefillBuffers buffers = prefillBuffers(*prefillArena, 0);
+      // The rows' RoPE positions, [pos, pos + rows): the stage's own tables,
+      // as the head writes its chunk's (the head's rows are the same ones).
+      auto *positions =
+          contents<uint32_t>(prefillArena->get(PrefillTensor::TargetPositions, 0), "target RoPE positions");
+      for (uint32_t index = 0; index < rows; ++index) {
+        const std::array<uint32_t, 3> rotary = ropePosition(entry, uint64_t(pos) + index);
+        std::copy(rotary.begin(), rotary.end(), positions + uint64_t{index} * 3);
+      }
+      addRopeTables(graph, prefillArena->get(PrefillTensor::TargetPositions, 0), rows,
+                    prefillArena->get(PrefillTensor::DraftPositions, 0), 0, buffers.ropeCos, buffers.ropeSin,
+                    prefillArena->get(PrefillTensor::DraftRopeCos, 0),
+                    prefillArena->get(PrefillTensor::DraftRopeSin, 0));
+      // The chunk's one sequence: its rows from row 0 (preparePrefill's
+      // lane layout, which the stage's chunk does not go through).
+      *contents<SplashLaneRows>(prefillArena->get(PrefillTensor::LaneLayout, 0), "prompt lane rows") = {
+          0, rows};
+      // The draft's captures of this run's layers: the spans the head sent
+      // (its chunk rows and the destination rows of its captured rows), which
+      // the pass's end copies out.
+      std::array<QwenTargetPrefillCapture, 2> captures{};
+      uint32_t captureCount = 0;
+      if (!stageCaptureSlots.empty())
+        for (const split::CaptureSpan &span : stageCaptureSpans) {
+          if (captureCount == captures.size()) break;
+          captures[captureCount++] = {span.source, span.dest, span.rows};
+        }
+      std::array<QwenTargetPrefillSequence, 1> sequences{};
+      sequences[0] = {.lane = 0,
+                      .rowBegin = 0,
+                      .rows = rows,
+                      .tokens = tokens,
+                      .request = targetRequest(entry),
+                      .chunk = chunkParams(uint64_t(pos), rows, seq.pageTable),
+                      .pageTables = tables.pages,
+                      .indexTable = tables.index,
+                      .convolutionIn = in.convolutionLayers,
+                      .convolutionOut = out.convolutionLayers,
+                      .recurrentIn = in.recurrentLayers,
+                      .recurrentOut = out.recurrentLayers,
+                      .captures = captures,
+                      .captureCount = captureCount,
+                      .auxiliaryIn = in.auxiliary,
+                      .auxiliaryOut = out.auxiliary};
+      // A stage's chunk ends the rows as the head's last layer does, so that the
+      // steps' layer counters are checked; its end writes no head.
+      const QwenTargetPrefillChunk chunk{buffers, sequences, rows, nullptr};
+      static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, *reads, layers, nullptr));
+    } else {
+      // The decode step's layout: the head's lane rows and tree, which the
+      // wire carried (one lane of this sequence's).
+      const uint32_t cap = lane_cap ? lane_cap : rows;
+      if (stageTree.size() != rows) throw std::logic_error("a split's stage decode step has no tree layout");
+      auto *tree = contents<SplashTreeRow>(decodeArena->batchSlice(DecodeTensor::TreeRows, 1), "verify tree rows");
+      std::memcpy(tree, stageTree.data(), rows * sizeof(SplashTreeRow));
+      *contents<ops::LaneRows>(decodeArena->get(0, DecodeTensor::LaneLayout), "lane rows") = {
+          stageLaneRows.first, stageLaneRows.rows};
+      targetModel->prepareVerifyLane(0, uint64_t(pos), targetRequest(entry), {});
+      const TargetArena &target = decodeArena->target();
+      QwenTargetPrefillBuffers buffers = targetBuffers(target, 0);
+      buffers.linearScratch = decodeArena->linearScratch();
+      buffers.denseGateScratch = decodeArena->gateScratch();
+      buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
+      buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, 1);
+      QwenTargetDecodeBuffers decode;
+      decode.step = {1, rows, cap};
+      decode.gdnTape = decodeArena->all(DecodeTensor::GdnTape);
+      decode.tree = decodeArena->batchSlice(DecodeTensor::TreeRows, 1);
+      decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
+      decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
+      decode.logits = decodeArena->all(DecodeTensor::Logits);
+      const QwenLaneMetadata &metadata = states.metadata(lane);
+      // The draft's captures of this Mac's layers write the arena's captured
+      // hidden rows, which the pass's end sends back.
+      Qwen4ExpTarget *stage = static_cast<Qwen4ExpTarget *>(targetModel.get());
+      stage->setStageDecodeCaptured(decodeArena->all(DecodeTensor::CapturedTargetHidden));
+      // The GDN decode dispatch binds every lane's state buffers: the one
+      // lane's own, repeated, as the head's forward does for a short batch.
+      for (uint32_t at = 0; at < kLaneCount; ++at) {
+        decode.currentGdnStates[at] = states.current(lane).stateBase;
+        decode.nextGdnStates[at] = states.next(lane).stateBase;
+      }
+      decode.gdnTapeLanes[0] = {decodeArena->gdnTapeSlot(lane, metadata.activeParity),
+                                decodeArena->gdnTapeSlot(lane, metadata.activeParity ^ 1), metadata.pendingPath};
+      // The step's RoPE tables, its rows' tree depths from the anchor
+      // position (encodeBatchVerifyInput's, the head's rows being the same).
+      if (geometry.target.rotaryPairs) {
+        const std::array<uint32_t, 1> anchors{uint32_t(pos)};
+        ops::RoPE::addTreeTables(graph, decodeArena->batchSlice(DecodeTensor::LaneLayout, 1),
+                                 decodeArena->batchSlice(DecodeTensor::TreeRows, 1), anchors,
+                                 prefillArena->get(PrefillTensor::TargetInverseFrequencies),
+                                 decodeArena->lanesRows(TargetTensor::RopeCos, 1),
+                                 decodeArena->lanesRows(TargetTensor::RopeSin, 1), decode.step,
+                                 geometry.target.ropeScaling.attentionFactor(),
+                                 operators.calibration().simdgroupMma, geometry.target.rotaryPairs);
+      }
+      std::array<QwenTargetPrefillSequence, 1> sequences{};
+      sequences[0] = {.lane = 0,
+                      .chunk = chunkParams(uint64_t(pos), cap, seq.pageTable),
+                      .pageTables = tables.pages,
+                      .indexTable = tables.index,
+                      .auxiliaryIn = states.current(lane).auxiliary};
+      const QwenTargetPrefillChunk chunk{buffers, sequences, rows, &decode};
+      static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, *reads, layers, nullptr));
+      seq.step = {.pos = uint32_t(pos), .rows = rows, .laneCap = cap, .pending = true};
+    }
+    recordGraph(is_prefill ? GraphSite::Prefill : GraphSite::DecodeTarget, graph);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    reads->end();
+    if (is_prefill) {
+      // A prompt chunk writes the lane's whole rows: the path a decode step
+      // before it left pending is gone.
+      states.clearPendingPath(lane);
+      states.swapParity(lane);
+      QwenLogicalLengths lengths = states.metadata(lane).lengths;
+      lengths.targetTokens = end;
+      states.updateLengths(lane, lengths);
+    }
+  }
+
+  // A decode step's accepted path, as the head's acceptance chose it (its
+  // RetainedRows mask): the stage's commit of its own layers, as the head's
+  // encodeVerifyCommit does on its own, then its lane's parity and lengths.
+  void stageCommit(uint64_t requestId, uint32_t retainedRows) {
+    const auto found = requests.find(requestId);
+    if (found == requests.end() || !found->second.resident) return;
+    Request &entry = found->second;
+    const auto seqIt = stageSeqs.find(requestId);
+    if (seqIt == stageSeqs.end() || !seqIt->second.step.pending) return;
+    const StageSeq::Step step = seqIt->second.step;
+    const uint32_t lane = entry.stateLane;
+    const ops::StepRows rows{1, step.rows, step.laneCap};
+    CommandGraph graph = newGraph(GraphSite::DecodeTarget);
+    *contents<uint32_t>(decodeArena->get(0, DecodeTensor::RetainedRows), "retained rows") = retainedRows;
+    std::array<Request *, 1> entries{&entry};
+    ModelBatchItem item;
+    item.requestId = entry.id;
+    item.logicalPosition = step.pos;
+    std::array<ModelBatchItem, 1> items{item};
+    encodeKvPathCommit(graph, entries, items, rows);
+    encodeTargetStateCommit(graph, entries, rows);
+    recordGraph(GraphSite::DecodeTarget, graph);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    states.swapDecodeParity(lane, retainedRows);
+    QwenLogicalLengths lengths = states.metadata(lane).lengths;
+    lengths.targetTokens = step.pos + uint32_t(std::popcount(retainedRows));
+    states.updateLengths(lane, lengths);
+    seqIt->second.step.pending = false;
+  }
 };
 
 Runtime::Runtime(RuntimeContext context)
@@ -4180,11 +4453,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
   const QwenPrefillLayers held = impl_->passLayers(plan);
   const uint32_t splitLo = impl_->splitLo;
   const QwenPrefillLayers layers{splitLo + held.first, splitLo + held.end};
-  // A pass ends at the layers held here (the head's last layer, where the hop
-  // runs and its own mix after it); a stage's never ends the rows.
-  const uint32_t full = impl_->geometry.target.layers;
-  const bool split = impl_->limits.layers != full;
-  const bool begins = !layers.first, ends = layers.end == (split ? splitLo + impl_->limits.layers : full);
+  // A pass ends at the head's last held layer (where the hop runs and its own
+  // mix after it); a stage's never ends the rows.
+  const bool begins = !layers.first;
+  const bool ends = layers.end == impl_->geometry.target.heldHi() && impl_->geometry.target.heldLo() == 0;
 
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.
@@ -4865,7 +5137,7 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
   return std::nullopt;
 }
 
-void Runtime::runStagePass(int seq, int pos, uint32_t rows, bool is_prefill) {
+void Runtime::runStagePass(int seq, int pos, uint32_t rows, bool is_prefill, uint32_t lane_cap) {
   // The head's sequence as this Mac's request: one lane, the rows at pos.
   const uint64_t requestId = uint64_t(seq) + 1;
   if (!impl_->requests.contains(requestId)) {
@@ -4879,26 +5151,17 @@ void Runtime::runStagePass(int seq, int pos, uint32_t rows, bool is_prefill) {
     entry.promptComplete = true;
     entry.promptTokens = uint32_t(prompt.size());
   }
-  // One pass over this Mac's layers: the target runs them on the rows the
-  // stage hooks copied in, and the history writes as a prompt's does.
-  BatchPlan plan{.kind = is_prefill ? WorkKind::Prefill : WorkKind::Decode, .items = {{requestId, rows}},
-                 .passes = 1};
-  std::vector<ModelBatchItem> items(1);
-  items[0].requestId = requestId;
-  items[0].tokenCount = rows;
-  items[0].logicalPosition = uint64_t(pos);
-  if (is_prefill) {
-    const std::vector<ModelStepResult> results = prefill(plan, items);
-    for (const ModelStepResult &result : results)
-      if (!result.failure.empty()) throw std::runtime_error(result.failure);
-  } else {
-    const std::vector<ModelStepResult> results = decode(plan, items);
-    for (const ModelStepResult &result : results)
-      if (!result.failure.empty()) throw std::runtime_error(result.failure);
-  }
+  // One pass over this Mac's layers, the stage's own: the target runs them on
+  // the rows the stage hooks copied in (Impl::stagePass).
+  impl_->stagePass(requestId, pos, rows, is_prefill, lane_cap);
 }
 
 int Runtime::serveStage(int fd) {
+  // The hop writes several small pieces for every pass. Nagle plus a delayed
+  // ACK would add tens of milliseconds to every decode cycle; the link is
+  // dedicated to this head and stage.
+  const int one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   // The handshake: the head says the wire's version and, for a ring, the
   // layers it assigns; this Mac answers with its record.
   split::Header h;
@@ -4906,10 +5169,14 @@ int Runtime::serveStage(int fd) {
   std::vector<uint8_t> payload(size_t(h.bytes));
   if (h.bytes && !split::readExact(fd, payload.data(), payload.size())) return 1;
   const std::string body(reinterpret_cast<const char *>(payload.data()), payload.size());
+  // The assignment's pairs, [[lo, hi], ...] the head's run first; this Mac
+  // runs the last one (the head keeps the first).
   const size_t at = body.find("\"assign\":[[");
   if (at == std::string::npos) return 1;
-  const int lo = std::stoi(body.substr(at + 11));
-  const size_t comma = body.find(',', at + 11);
+  const size_t last = body.rfind('[');
+  if (last == std::string::npos || last < at) return 1;
+  const int lo = std::stoi(body.substr(last + 1));
+  const size_t comma = body.find(',', last + 1);
   const int hi = std::stoi(body.substr(comma + 1));
   if (lo <= 0 || hi <= lo) return 1;
   // The layers this engine holds are the ones it loaded (--split-lo/--split-hi,
@@ -4934,8 +5201,10 @@ int Runtime::serveStage(int fd) {
   // The rows of a pass, per row: x, y and inj as the target's geometry sizes them.
   Qwen4ExpTarget *target = dynamic_cast<Qwen4ExpTarget *>(impl_->targetModel.get());
   if (target == nullptr) return 1;
+  target->setStageCaptureIds(impl_->geometry.draft.targetLayerIds());
   const size_t row = target->splitRowBytes();
-  std::vector<uint8_t> x, y, inj;
+  const size_t capture_row = size_t(impl_->geometry.target.hiddenSize) * sizeof(uint16_t);
+  std::vector<uint8_t> x, y, inj, back;
   for (;;) {
     if (!split::readHeader(fd, &h)) break;
     std::vector<uint8_t> rows(size_t(h.bytes));
@@ -4945,17 +5214,85 @@ int Runtime::serveStage(int fd) {
       const size_t xb = size_t(h.rows) * target->splitStreamBytes();
       const size_t yb = size_t(h.rows) * target->splitHiddenBytes();
       const size_t ib = size_t(h.rows) * target->splitInjectionBytes();
+      const bool is_prefill = h.op == split::kPrefill;
+      const size_t layoutBytes =
+          is_prefill ? 0 : size_t(h.rows) * sizeof(SplashTreeRow) + sizeof(SplashLaneRows);
+      const size_t at = xb + yb + ib + layoutBytes;
+      // The capture layers the head sent (the trunk ids whose capturing layers
+      // it wants back), and the spans of their rows the head wants filled: the
+      // ids after the layout, then the spans.
+      const size_t sentCount = h.pad[0], sentSpans = h.pad[1];
+      const size_t idsAt = at;
+      const size_t spansAt = at + sentCount * sizeof(uint32_t);
+      if (rows.size() < spansAt + sentSpans * sizeof(split::CaptureSpan)) break;
+      std::vector<uint32_t> captureLayers, captureSlots;
+      for (size_t index = 0; index < sentCount; ++index) {
+        uint32_t id = 0;
+        std::memcpy(&id, rows.data() + idsAt + index * sizeof(uint32_t), sizeof id);
+        const uint32_t layer = target->captureLayer(id);
+        if (layer < uint32_t(lo) || layer >= uint32_t(hi)) continue;
+        captureLayers.push_back(layer);
+        for (size_t slot = 0; slot < impl_->geometry.draft.targetLayerIds().size(); ++slot)
+          if (impl_->geometry.draft.targetLayerIds()[slot] == id) captureSlots.push_back(uint32_t(slot));
+      }
+      std::vector<split::CaptureSpan> captureSpans(sentSpans);
+      if (sentSpans) std::memcpy(captureSpans.data(), rows.data() + spansAt, sentSpans * sizeof(split::CaptureSpan));
+      uint32_t spanRows = 0;
+      for (const split::CaptureSpan &span : captureSpans) spanRows += span.rows;
+      impl_->stageCaptureLayers = captureLayers;
+      impl_->stageCaptureSlots = captureSlots;
+      target->setStageCaptures(impl_->stageCaptureLayers, impl_->stageCaptureSlots);
+      target->setStageCaptureSpans(captureSpans);
       x.assign(rows.begin(), rows.begin() + long(xb));
       y.assign(rows.begin() + long(xb), rows.begin() + long(xb + yb));
-      inj.assign(rows.begin() + long(xb + yb), rows.end());
-      target->setStageRows({x.data(), y.data(), inj.data()}, {x.data(), y.data(), inj.data()});
-      const bool is_prefill = h.op == split::kPrefill;
-      runStagePass(h.seq, h.pos, uint32_t(h.rows), is_prefill);
+      inj.assign(rows.begin() + long(xb + yb), rows.begin() + long(xb + yb + ib));
+      // The head's capture rows, which the pass's end copies out: each
+      // capture layer's rows of every span, in capture slot order.
+      const size_t captureBytes = captureLayers.size() * size_t(spanRows) * capture_row;
+      impl_->stageCapturesOut.assign(captureBytes, 0);
+      target->setStageRows({x.data(), y.data(), inj.data()},
+                           {x.data(), y.data(), inj.data(), impl_->stageCapturesOut.data()});
+      // A decode step's layout follows the rows: its tree rows, then its lane
+      // rows.
+      impl_->stageTree.clear();
+      impl_->stageLaneRows = {};
+      if (!is_prefill) {
+        const size_t treeAt = xb + yb + ib;
+        const size_t tree_bytes = size_t(h.rows) * sizeof(SplashTreeRow);
+        if (rows.size() < treeAt + tree_bytes + sizeof(SplashLaneRows)) break;
+        const auto *tree = reinterpret_cast<const SplashTreeRow *>(rows.data() + treeAt);
+        impl_->stageTree.assign(tree, tree + h.rows);
+        std::memcpy(&impl_->stageLaneRows, rows.data() + treeAt + tree_bytes, sizeof(SplashLaneRows));
+      }
+      try {
+        runStagePass(h.seq, h.pos, uint32_t(h.rows), is_prefill, uint32_t(h.a));
+      } catch (const std::exception &error) {
+        const std::string why = error.what();
+        h.flags = split::kFail;
+        if (!split::writeMessage(fd, h, why.data(), why.size())) break;
+        continue;
+      }
       // Back: a prefill's x alone (its last block's injection applied), a
-      // step's all three.
-      const size_t back = is_prefill ? xb : xb + yb + ib;
-      h.bytes = back;
-      if (!split::writeMessage(fd, h, x.data(), back)) break;
+      // step's all three, and the captures after them.
+      back.clear();
+      back.insert(back.end(), x.begin(), x.end());
+      if (!is_prefill) {
+        back.insert(back.end(), y.begin(), y.end());
+        back.insert(back.end(), inj.begin(), inj.end());
+      }
+      back.insert(back.end(), impl_->stageCapturesOut.begin(), impl_->stageCapturesOut.end());
+      h.bytes = back.size();
+      if (!split::writeMessage(fd, h, back.data(), back.size())) break;
+    } else if (h.op == split::kCommit) {
+      try {
+        impl_->stageCommit(uint64_t(h.seq) + 1, uint32_t(h.a));
+      } catch (const std::exception &error) {
+        const std::string why = error.what();
+        h.flags = split::kFail;
+        if (!split::writeMessage(fd, h, why.data(), why.size())) break;
+        continue;
+      }
+      if (!split::writeMessage(fd, h, nullptr, 0)) break;
     } else {
       if (!split::writeMessage(fd, h, nullptr, 0)) break;
     }
@@ -5517,7 +5854,10 @@ ModelMemoryActual Runtime::actualRuntimeMemory() const {
 
 void Runtime::setAneFfn(ops::AneFfn *split) {
   impl_->aneFfn = split;
+  // A split's passes run its run of layers, not the model's every one.
+  const uint32_t layers = impl_->limits.layers;
   impl_->limits = splash::model::commandLimits(impl_->geometry, split ? split->minimumRows() : 0);
+  if (layers < impl_->geometry.target.layers) impl_->limits.layers = layers;
 }
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {

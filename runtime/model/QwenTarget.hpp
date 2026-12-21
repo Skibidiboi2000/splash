@@ -169,7 +169,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
 
-  void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
+  // An empty projection (a stage holds no head image, or a weight its run does
+  // not hold) is nothing a plan can size: it is not included.
+  void include(const ops::Projection &projection) {
+    if (ops::ProjectionShape shape = projection.shape(); shape.outputSize && shape.inputSize)
+      decodeProjections.push_back(shape);
+  }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 
   // The window the target serves with its RoPE scaling, which everything
@@ -229,11 +234,19 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
-    return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
+    // A Mac of a split holds a run of the layers: its state and KV layers are
+    // those it holds (QwenHybridLayout::heldLayers); a Mac that runs alone
+    // holds every one, as its layouts describe.
+    const bool split = heldLo() || heldHi() != layers;
+    const uint32_t held = split ? heldHi() - heldLo() : layers;
+    // The head's projections are checked where the head runs: a stage past it
+    // runs none of them.
+    const bool headHere = !split || !heldLo();
+    return captured() && stateLayout.layers + kvLayout.attentionLayers == held &&
            (!stateLayout.layers || gdnShape().valid()) &&
            kvLayout.kvHeads == attentionKvHeads &&
            kvLayout.headDimension == attentionHeadDimension &&
-           sized(prefillProjections) && sized(decodeProjections) &&
+           (!headHere || (sized(prefillProjections) && sized(decodeProjections))) &&
            ((ffnKind == QwenFfnKind::Dense && dense) ||
             (ffnKind == QwenFfnKind::SparseMoe && moeBlockShape().valid() && (!leadingDenseLayers || dense)));
   }
@@ -731,8 +744,11 @@ protected:
     // stage's rows come from its head, their inputs already written.
     if (!range.first && base == 0)
       for (Step &step : steps) layers.addPrefillBegin(step);
-    for (uint32_t index = 0; index < range.first; ++index)
-      for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
+    // The layers between this Mac's run's first and this pass's, by the
+    // trunk's kinds: the step's counters already begin at the run's first
+    // (QwenTarget::prefillStep).
+    for (uint32_t index = base; index < range.first; ++index)
+      for (Step &step : steps) ++(geometry_.isFullAttentionLayer(index) ? step.attentionLayer : step.gdnLayer);
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
@@ -742,7 +758,8 @@ protected:
       // stage's spilled history is its own layers' KV pool).
       uint32_t trunkAttentionLayers = 0;
       for (uint32_t before = 0; before < index; ++before) trunkAttentionLayers += geometry_.isFullAttentionLayer(before);
-      for (Step &step : steps) layers.addPrefillLayer(step, index - base);
+      // The family's layers are the trunk's: it translates to its own run.
+      for (Step &step : steps) layers.addPrefillLayer(step, index);
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
       // (AneFfn); here where no other step's mixer comes next, or where the
@@ -766,9 +783,9 @@ protected:
       if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
-    // A stage's range ends at its last held layer, not the trunk's: its pass
-    // ends where its layers do.
-    if (range.end != geometry_.layers && range.end != base + geometry_.heldHi()) return outputs;
+    // Only the head's range ends the rows: at its last held layer (a Mac that
+    // runs alone holds every layer). A stage past it never ends them.
+    if (base != 0 || range.end != geometry_.heldHi()) return outputs;
     outputs.reserve(steps.size());
     for (Step &step : steps) {
       requireLayerPartition(step.gdnLayer, step.attentionLayer);

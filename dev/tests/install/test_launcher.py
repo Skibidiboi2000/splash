@@ -680,12 +680,16 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
-            # The cluster flags are the launcher's, not the app's.
+            # The cluster and split flags are the launcher's, not the app's.
             "--private",
             "--peer",
             "--local",
             "--cluster-route",
             "--ple-file-cache",
+            "--split",
+            "--stage",
+            "--stage-port",
+            "--split-layers",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

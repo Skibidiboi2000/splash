@@ -1,14 +1,24 @@
 #include "model/Remote.hpp"
 
+#include "AwakeClock.hpp"
+
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace splash::model {
+
+// How long a stage may take to answer one message before the link is lost: a
+// prefill pass of a full chunk over its layers takes seconds, not minutes.
+constexpr int kAnswerTimeoutSeconds = 600;
 
 SocketRemote::~SocketRemote() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -27,17 +37,37 @@ std::string SocketRemote::connect(const std::string &host, const std::string &po
   if (const int err = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &found); err != 0)
     return std::string("cannot resolve ") + host + ": " + ::gai_strerror(err);
   std::string why = "no address for " + host;
-  for (addrinfo *ai = found; ai != nullptr; ai = ai->ai_next) {
-    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0) continue;
-    if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      fd_ = fd;
-      why.clear();
-      break;
+  // The stage's engine binds its port as it starts, after the server that
+  // took the assignment has spawned it: a refused connection is retried for a
+  // minute before the link is called unreachable.
+  const auto deadline = AwakeClock::now() + std::chrono::seconds(60);
+  for (;;) {
+    for (addrinfo *ai = found; ai != nullptr && fd_ < 0; ai = ai->ai_next) {
+      const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+      if (fd < 0) continue;
+      if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+        // The hop writes several small pieces per pass. Nagle plus a delayed
+        // ACK would hold each piece for tens of milliseconds, which shows up
+        // on every decode cycle; a split's link is dedicated and trusted.
+        const int one = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        // A stage that stops answering fails a read, never hangs the head: the
+        // hop waits on the CPU between GPU commands, and a stuck wait there
+        // stops the engine with no reason.
+        timeval timeout{};
+        timeout.tv_sec = kAnswerTimeoutSeconds;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+        std::lock_guard<std::mutex> lock(mutex_);
+        fd_ = fd;
+        why.clear();
+        break;
+      }
+      why = std::string("cannot reach ") + host + ":" + port + " (" + std::strerror(errno) + ")";
+      ::close(fd);
     }
-    why = std::string("cannot reach ") + host + ":" + port + " (" + std::strerror(errno) + ")";
-    ::close(fd);
+    if (fd_ >= 0 || AwakeClock::now() >= deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   ::freeaddrinfo(found);
   return why;
@@ -47,7 +77,8 @@ std::string SocketRemote::hello(std::string_view digest, std::span<const std::pa
   // The head's hello, which the stage server reads as it reads its own
   // (server/stage_server.py HeadSession): JSON with the wire's version, the
   // files' digest and the assignment.
-  std::string body = "{\"proto\":1,\"digest\":\"" + std::string(digest) + "\",\"chain\":[],\"query\":false,\"assign\":[";
+  std::string body = "{\"proto\":" + std::to_string(split::kWireProto) + ",\"digest\":\"" +
+                     std::string(digest) + "\",\"chain\":[],\"query\":false,\"assign\":[";
   for (size_t index = 0; index < assignment.size(); ++index)
     body += (index ? std::string(",") : std::string()) + "[" + std::to_string(assignment[index].first) + "," +
             std::to_string(assignment[index].second) + "]";
@@ -124,8 +155,11 @@ bool SocketRemote::exchange(const split::Header &sent, const void *payload, void
   return !(answer.flags & split::kFail);
 }
 
-bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int snap, int snap_row, void *x,
-                        void *y, void *inj, size_t xb, size_t yb, size_t ib) {
+bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
+                        size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+                        std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                        std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+                        size_t captures_row_width) {
   std::lock_guard<std::mutex> lock(mutex_);
   split::Header h;
   h.op = kind;
@@ -133,19 +167,40 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
   h.pos = pos;
   h.rows = rows;
   h.n_pend = n_pend;
-  h.a = snap;
-  h.b = snap_row;
+  h.a = lane_cap;
+  h.b = 0;
   h.id = next_id_++;
-  // The rows as they are, in one payload: x, then y, then inj.
-  const size_t bytes = xb + yb + ib;
+  // The rows as they are, in one payload: x, then y, then inj, a decode step's
+  // layout (its tree rows and lane rows), then the capture layers' trunk ids
+  // and the spans of their rows the stage captures and sends back.
+  uint32_t capture_rows = 0;
+  for (const split::CaptureSpan &span : capture_spans) capture_rows += span.rows;
+  const size_t capture_bytes = capture_layers.size() * size_t(capture_rows) * capture_row;
+  const size_t ids_bytes = capture_layers.size() * sizeof(uint32_t);
+  const size_t spans_bytes = capture_spans.size() * sizeof(split::CaptureSpan);
+  const size_t bytes = xb + yb + ib + layout_bytes + ids_bytes + spans_bytes;
   h.bytes = bytes;
+  h.pad[0] = uint32_t(capture_layers.size());
+  h.pad[1] = uint32_t(capture_spans.size());
   if (!lost_.empty() || fd_ < 0) return false;
-  if (!split::writeAll(fd_, &h, sizeof h)) {
-    lost_ = "the stage stopped answering (the connection failed)";
-    return false;
-  }
-  if ((xb && !split::writeAll(fd_, x, xb)) || (yb && !split::writeAll(fd_, y, yb)) ||
-      (ib && !split::writeAll(fd_, inj, ib))) {
+  // One write keeps the header and every small piece of a pass on the wire
+  // together. TCP_NODELAY alone still leaves separate write syscalls, each of
+  // which can be split by the kernel around the stage's read.
+  std::vector<uint8_t> request(sizeof(split::Header) + bytes);
+  std::memcpy(request.data(), &h, sizeof h);
+  uint8_t *at = request.data() + sizeof(split::Header);
+  const auto put = [&](const void *source, size_t count) {
+    if (!count) return;
+    std::memcpy(at, source, count);
+    at += count;
+  };
+  put(x, xb);
+  put(y, yb);
+  put(inj, ib);
+  put(layout, layout_bytes);
+  put(capture_layers.data(), ids_bytes);
+  put(capture_spans.data(), spans_bytes);
+  if (!split::writeAll(fd_, request.data(), request.size())) {
     lost_ = "the stage stopped answering (the connection failed)";
     return false;
   }
@@ -155,12 +210,22 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
     return false;
   }
   if (answer.id != h.id || (answer.flags & split::kFail)) {
-    lost_ = "the stage refused the pass";
+    std::string text;
+    if (answer.bytes) {
+      text.resize(size_t(answer.bytes));
+      static_cast<void>(split::readExact(fd_, text.data(), text.size()));
+    }
+    if (answer.id != h.id)
+      lost_ = "the stage answered a message that was not sent";
+    else
+      lost_ = "the stage refused the pass: " + text;
     return false;
   }
   // A prefill comes back as its residual streams alone, its last block's
-  // injection already applied; a step and a verify as all three.
-  const size_t expect = kind == split::kPrefill ? xb : bytes;
+  // injection already applied; a step and a verify as all three (its layout
+  // went out alone); then the captures of the layers the stage runs, layer by
+  // layer in the order they went out, each span's rows.
+  const size_t expect = (kind == split::kPrefill ? xb : xb + yb + ib) + capture_bytes;
   if (answer.bytes != expect) {
     lost_ = "the stage sent the wrong number of bytes back";
     return false;
@@ -174,6 +239,18 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
       lost_ = "the stage stopped answering (the connection ended)";
       return false;
     }
+  }
+  {
+    auto *destination = static_cast<uint8_t *>(captures);
+    for (size_t at = 0; at < capture_layers.size(); ++at)
+      for (const split::CaptureSpan &span : capture_spans)
+        for (uint32_t row = 0; row < span.rows; ++row)
+          if (!split::readExact(fd_, destination + uint64_t(span.dest + row) * captures_row_width +
+                                        uint64_t(capture_slots[at]) * capture_row,
+                                capture_row)) {
+            lost_ = "the stage stopped answering (the connection ended)";
+            return false;
+          }
   }
   return true;
 }
@@ -198,7 +275,13 @@ int SocketRemote::control(split::Op op, int seq, int pos, int n_pend, int a, int
     lost_ = "the stage stopped answering (the connection ended)";
     return -1;
   }
-  if (answer.flags & split::kFail) return -1;
+  if (answer.flags & split::kFail) {
+    // The ring answers in order: a failed message's payload is read and
+    // dropped, or the next message would read it as its header.
+    std::vector<uint8_t> drop(size_t(answer.bytes));
+    if (!drop.empty() && !split::readExact(fd_, drop.data(), drop.size())) lost_ = "the stage stopped answering (the connection ended)";
+    return -1;
+  }
   switch (op) {
   case split::kNewSeq:
     return answer.seq;

@@ -20,11 +20,26 @@ class Remote {
 public:
   virtual ~Remote() = default;
 
-  // One pass of `rows` rows: x, y and inj of xb, yb and ib bytes a row. True
-  // once the stages' rows are back in the buffers, false once they are lost
-  // (the rows are then garbage; lost() says why).
-  virtual bool pass(split::Op kind, int seq, int pos, int rows, int n_pend, int snap, int snap_row, void *x,
-                    void *y, void *inj, size_t xb, size_t yb, size_t ib) = 0;
+  // One pass of `rows` rows: x, y and inj of xb, yb and ib bytes a row, and a
+  // decode step's layout (lane_cap, then `layout`: its rows' SplashTreeRow
+  // entries and one SplashLaneRows). True once the stages' rows are back in
+  // the buffers, false once they are lost (the rows are then garbage; lost()
+  // says why).
+  // `captures` is the draft's captured rows: each of the `capture_layers`
+  // (trunk ids of the capture slots `capture_slots` the stage fills) has
+  // `spans` rows ranges in the captured hidden rows, a row of `capture_row`
+  // bytes a layer: `source` is the stage's chunk row, `dest` the head's
+  // captured row, `rows` their count. The stage's runs of those layers are
+  // sent back and written at `dest`, slot `capture_slots[at]` of the
+  // captured hidden rows (`captures_row_width` bytes a row).
+  virtual bool pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
+                    size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+                    std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                    std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+                    size_t captures_row_width) = 0;
+  // A decode step's accepted path: the rows it retained (a mask,
+  // metal/abi/VerifyTree.h), which the stages' commit writes.
+  virtual void commit(int seq, uint32_t retainedRows) = 0;
   virtual int newSeq(int limit) = 0;            // the sequence's id on the stages
   virtual int grow(int seq, int need) = 0;      // the positions they hold, or -1
   virtual void dropKv(int seq) = 0;
@@ -56,8 +71,14 @@ public:
   // stages describe themselves, or why the split cannot be made.
   std::string hello(std::string_view digest, std::span<const std::pair<uint32_t, uint32_t>> assignment);
 
-  bool pass(split::Op kind, int seq, int pos, int rows, int n_pend, int snap, int snap_row, void *x, void *y,
-            void *inj, size_t xb, size_t yb, size_t ib) override;
+  bool pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
+            size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+            std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+            std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+            size_t captures_row_width) override;
+  void commit(int seq, uint32_t retainedRows) override {
+    control(split::kCommit, seq, -1, 0, int(retainedRows), 0);
+  }
   int newSeq(int limit) override { return control(split::kNewSeq, -1, 0, 0, limit, 0); }
   int grow(int seq, int need) override { return control(split::kGrow, seq, 0, 0, need, 0); }
   void dropKv(int seq) override { control(split::kDropKv, seq, -1, 0, 0, 0); }
@@ -73,7 +94,7 @@ private:
   int control(split::Op op, int seq, int pos, int n_pend, int a, int b);
   bool exchange(const split::Header &sent, const void *payload, void *back, size_t bytes);
 
-  int fd_;
+  int fd_ = -1;
   mutable std::mutex mutex_;
   uint32_t next_id_ = 1;
   std::string lost_;

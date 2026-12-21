@@ -73,6 +73,17 @@ class ClusterFlagsTests(unittest.TestCase):
             args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
         )
         self.assertIn("--split-layers=10-30", command)
+        # The server starts the stage's listener only for --stage.
+        self.assertIn(f"--stage=0.0.0.0:{launcher.STAGE_PORT}", command)
+
+    def test_stage_command_line_carries_its_stage_port(self):
+        args = launcher.parse_args(
+            ["stage", "--model", "owner/repo", "--stage-port", "9331"]
+        )
+        command, _ = launcher._server(
+            args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
+        )
+        self.assertIn("--stage=0.0.0.0:9331", command)
 
     def test_serve_split_flags(self):
         args = launcher.parse_args(

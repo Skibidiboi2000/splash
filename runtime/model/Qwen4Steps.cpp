@@ -282,6 +282,12 @@ std::vector<Qwen4Blocks> Qwen4Steps::prefillBlocks(uint32_t index, const QwenTar
         written + bytes > chunkBlockBytes(geometry_))
       throw std::invalid_argument("invalid Qwen4 prefill sequence");
     blocks.push_back(count ? Qwen4Blocks{backend_.view(records, written, bytes), count} : Qwen4Blocks{});
+    // The blocks the sequence's rows complete, their first positions and RoPE
+    // positions (the stage's chunks write them too: its rows begin past the
+    // head's).
+    if (count)
+      writeBlocks(sequence.chunk.committed_tokens, sequence.rows, sequence.request,
+                  contents<BlockIndexerBlock>(blocks.back().records));
     written += bytes;
   }
   return blocks;
@@ -401,10 +407,13 @@ std::array<uint32_t, ExecutionLimits::maximumBatchWidth> Qwen4Steps::verifyPosit
 }
 
 metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer, uint32_t layers) const {
-  const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
-  if (!layers || layer + layers > geometry_.attentionLayerCount())
+  // A Mac of a split holds only its layers' pending keys and, if the PLE
+  // block is among them, its history.
+  const uint64_t layerBytes =
+      geometry_.heldIndexerPendingBytes() / std::max(geometry_.heldAttentionLayers(), 1u);
+  if (!layers || layer + layers > geometry_.heldAttentionLayers())
     throw std::out_of_range("Qwen4 QSA pending layers");
-  return backend_.view(auxiliary, geometry_.pleHistoryBytes() + layer * layerBytes, layers * layerBytes);
+  return backend_.view(auxiliary, geometry_.heldPleHistoryBytes() + layer * layerBytes, layers * layerBytes);
 }
 
 metal::MetalBuffer Qwen4Steps::priorTokens() const {

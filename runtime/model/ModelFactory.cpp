@@ -25,7 +25,16 @@ void requireCompatibleModel(const LoadedModel &model) {
       model.descriptor.draft != model.draft.layout ||
       !std::visit(
           [&](const auto &target) {
-            return model.descriptor.target == TargetLayout{target.layout} &&
+            // The descriptor names the whole model; a split's Mac loaded a run
+            // of it, so the two compare with the same window.
+            TargetLayout described = model.descriptor.target;
+            std::visit(
+                [&](auto &layout) {
+                  layout.splitLo = target.layout.splitLo;
+                  layout.splitHi = target.layout.splitHi;
+                },
+                described);
+            return described == TargetLayout{target.layout} &&
                    target.layout.vocabularySize ==
                        model.draft.layout.vocabularySize;
           },
@@ -109,7 +118,15 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .readers = options.readers,
                                    .floorChunkBytes = apple7or8 ? kExpertElasticChunkBytes : 0};
   TargetWeights target = std::visit(
-      [&](const auto &layout) -> TargetWeights {
+      [&](const auto &given) -> TargetWeights {
+        // A split's Mac holds a run of the layers, and its family reads the
+        // same window the loader plans: the layer weights are indexed by it,
+        // and the KV and state layouts are those of its layers.
+        auto layout = given;
+        if (options.split()) {
+          layout.splitLo = options.splitLo;
+          layout.splitHi = options.splitHi;
+        }
         const std::filesystem::path directory = root / "target";
         // A streamed table's store: its memory and readers here, the rows a
         // step stages and prefetches from the family.
@@ -129,7 +146,13 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         };
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          // A split's Mac loads a run of the layers: a stage's, or a head's
+          // first ones, which runs the mix and head after them.
+          if (options.split()) {
+            plan.layerLo = options.splitLo;
+            plan.layerHi = options.splitHi ? options.splitHi : plan.layerImages;
+          }
           SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
                                          descriptor.oqh);
           return read(loader);

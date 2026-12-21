@@ -150,7 +150,8 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
     looped.loopMixerLayers = mixers;
     return looped;
   }
-  // The layout its weights load as: its own without the loop.
+  // The layout its weights load as: its own without the loop, of the layers
+  // this Mac holds (a split's run keeps its window).
   [[nodiscard]] constexpr Qwen4ExpLayout weightLayout() const noexcept {
     Qwen4ExpLayout base = *this;
     base.layers = weightLayers();

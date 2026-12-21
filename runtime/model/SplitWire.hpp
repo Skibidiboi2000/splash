@@ -18,7 +18,9 @@
 namespace splash::model::split {
 
 inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
-inline constexpr uint16_t kWireProto = 1;
+// Version 2 sends capture layer ids and row spans separately; version 1
+// carried at most two capture ids in header words and one row run per layer.
+inline constexpr uint16_t kWireProto = 2;
 
 // A pass's op is its kind; the rest are the head's control messages.
 enum Op : uint16_t {
@@ -36,6 +38,9 @@ enum Op : uint16_t {
   kFlush = 17,
   kRope = 18,
   kPing = 19,
+  // The head's acceptance of a decode step: the rows its path retained (a
+  // mask, header a), which the stage's commit writes.
+  kCommit = 20,
 };
 inline constexpr uint16_t kFail = 1; // a header's flag: the stage could not do it
 
@@ -53,6 +58,16 @@ static_assert(sizeof(Header) == 64, "the split's header is 64 bytes");
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the split's wire is little-endian");
 
 inline bool isPass(uint16_t op) { return op == kStep || op == kPrefill || op == kVerify; }
+
+// A span of the draft's capture rows a pass exchanges: the stage's chunk rows
+// [source, source + rows) of each capture layer's captured rows, which the
+// head's captured hidden rows hold at [dest, dest + rows) of the layer's slot.
+struct CaptureSpan {
+  uint32_t source = 0;
+  uint32_t dest = 0;
+  uint32_t rows = 0;
+};
+static_assert(sizeof(CaptureSpan) == 12, "a capture span is three words");
 
 // Exactly n bytes, or fewer at the end.
 inline bool readExact(int fd, void *data, size_t n) {

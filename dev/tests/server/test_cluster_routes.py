@@ -1,10 +1,12 @@
 import json
+import threading
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 from dev.tests.native_peer import status_event
 from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, Plan
-from server import cluster
+from server import cluster, stage_server
 from server import router as router_mod
 from server import server as api
 
@@ -395,3 +397,70 @@ class ClusterRoutingTests(HarnessTestCase):
                 got += response.read1(65536)
         self.assertIn(b"data: first", got)
         self.assertIn(b"stopped answering in the middle of the reply", got)
+
+
+class _StageModel:
+    """A StageModel that never runs a pass: the assignment is all these
+    tests ask of it."""
+
+    def run_pass(self, header, payload):
+        return payload
+
+
+class AssignStageTests(HarnessTestCase):
+    def start(self, queried, holds=None):
+        """A real stage on a port of its own answering a query with
+        `queried` and an assignment with `holds` (default: what it queried);
+        returns its address and the assignments it was sent."""
+        answered = []
+
+        def layers(assign):
+            answered.append(assign)
+            return holds if holds is not None else queried
+
+        server = stage_server.StageServer(
+            "127.0.0.1",
+            0,
+            stage_server.StageInfo(name="stage", lo=0, hi=0, rows=8),
+            layers,
+        )
+        # What the stage's query answers: its kept run, as --split-layers sets.
+        server.info_layers = queried
+        server.model = _StageModel()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.stop)
+        while not server.bound_port:
+            pass
+        return f"127.0.0.1:{server.bound_port}", answered
+
+    def test_a_query_answers_its_layers_from_the_top_level(self):
+        # A query's answer has lo and hi at the top, not a stage in a list.
+        answer = {"name": "stage", "rows": 8, "lo": 10, "hi": 40, "fixed": False}
+        self.assertEqual(api._assigned_layers(answer, 0, 0), (10, 40))
+        # The head's own numbers stand in for what the stage leaves out.
+        self.assertEqual(api._assigned_layers({"lo": 10}, 0, 99), (10, 99))
+        # An assignment's answer keeps the stages-first reading.
+        answer = {"stages": [{"lo": 20, "hi": 30}], "first": 20}
+        self.assertEqual(api._assigned_layers(answer, 5, 10), (20, 30))
+
+    def test_the_head_assigns_the_stage_its_run_and_reads_it_back(self):
+        addr, answered = self.start((10, 40))
+        self.assertEqual(api._assign_stage(SimpleNamespace(split=[addr])), 10)
+        # A query, then the assignment: the head keeps [0, 10), the stage
+        # holds [10, 40).
+        self.assertEqual(answered, [[(0, 10), (10, 40)]])
+
+    def test_a_stage_holding_other_layers_than_assigned_refuses_the_split(self):
+        # It says [10, 40) when asked, then holds another run.
+        addr, _ = self.start((10, 40), holds=(20, 30))
+        with self.assertRaises(api.ListenError) as refused:
+            api._assign_stage(SimpleNamespace(split=[addr]))
+        self.assertIn(
+            "holds layers 20-29, not the assigned 10-39", str(refused.exception)
+        )
+
+    def test_a_stage_with_no_layers_after_the_heads_refuses_the_split(self):
+        addr, _ = self.start((0, 0))
+        with self.assertRaises(api.ListenError) as refused:
+            api._assign_stage(SimpleNamespace(split=[addr]))
+        self.assertIn("holds no layers after the head's", str(refused.exception))

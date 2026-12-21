@@ -125,9 +125,14 @@ struct RuntimeGeometry final {
     target.shardedSelection = shardedSelection;
     result.draft = draft;
     result.target = std::move(target);
-    result.target.kvLayout = descriptor.targetKvLayout;
+    // A Mac of a layer split holds a run of the layers, whose KV and state
+    // layouts the target already has (QwenHybridLayout::splitLo/splitHi); the
+    // descriptor's describe every layer, and serve a Mac that runs alone.
+    if (!target.heldLo() && target.heldHi() == target.layers) {
+      result.target.kvLayout = descriptor.targetKvLayout;
+      result.target.stateLayout = descriptor.stateLayout.target;
+    }
     result.target.kvLayout.format = kvFormat;
-    result.target.stateLayout = descriptor.stateLayout.target;
     result.target.stateLayout.format = stateFormat;
     result.target.ropeScaling = descriptor.ropeScaling;
     if (parts.kv) result.spilledKv = descriptor.capabilities.sparseKv;
@@ -185,9 +190,10 @@ struct RuntimeGeometry final {
 // stays in memory; whether its experts stream; and in one attention layer
 // the pairs of a full chunk at the end of the native window.
 [[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows) noexcept {
+  // A Mac of a split runs its run of the layers: its passes are those.
   return {.commandRows = geometry.prefillChunks * geometry.prefillChunkRows,
-          .layers = geometry.target.layers,
-          .maximumPasses = aneFfnRows ? 1u : geometry.target.layers,
+          .layers = geometry.target.heldLayers(),
+          .maximumPasses = aneFfnRows ? 1u : geometry.target.heldLayers(),
           .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
           .lanesPastChunk = 1,
           .lanes = geometry.target.lanes,

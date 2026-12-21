@@ -70,6 +70,30 @@ public:
   // state to the other Macs at the end of its layers, where they run theirs
   // and send it back (remote, null on a stage and on a Mac that runs alone).
   void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
+  // The stages a head sends its rows to: none on a stage or a Mac alone.
+  [[nodiscard]] const std::shared_ptr<Remote> &splitRemote() const noexcept { return remote_; }
+  // A stage's draft captures of the layers it runs, which its head's draft
+  // reads: the rows after them go back to the head after the pass's state,
+  // one slot's rows per capture layer, in capture slot order.
+  void setStageCaptures(std::span<const uint32_t> layers, std::span<const uint32_t> slots) {
+    stageCaptureLayers_.assign(layers.begin(), layers.end());
+    stageCaptureSlots_.assign(slots.begin(), slots.end());
+  }
+  // The spans of a stage's pass whose rows are captured and sent back.
+  void setStageCaptureSpans(std::span<const split::CaptureSpan> spans) {
+    stageCaptureSpans_.assign(spans.begin(), spans.end());
+  }
+  // The trunk's layer ids the draft reads, its capture slots' (the draft
+  // layout's, DFlashDraftLayout::targetLayers), which the hop sends the
+  // stages past this Mac's run.
+  void setStageCaptureIds(std::span<const uint32_t> ids) { stageCaptureIds_.assign(ids.begin(), ids.end()); }
+  // The trunk layers whose mixes this Mac captures for the draft: a
+  // draftReadsNextMix family's draft reads the mix of the layer after an id,
+  // so id `d` is captured by layer `d + 1` (the head's layer 19's mix by
+  // layer 20, on a stage); any other family's by the id's own layer.
+  [[nodiscard]] uint32_t captureLayer(uint32_t id) const noexcept {
+    return geometry_.draftReadsNextMix ? id + 1 : id;
+  }
   [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
   [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
   // The first trunk layer this Mac holds, lo (QwenTarget::heldLo).
@@ -77,12 +101,14 @@ public:
   // A head's final hidden of its last pass, which its mix wrote after the hop
   // (addPrefillExperts): rows of the hidden size.
   [[nodiscard]] metal::MetalBuffer splitFinalHidden() const;
-  // A stage's pass (lo > 0): the rows the head sent, x, y and inj of `rows`
-  // rows, into this Mac's buffers before the layers run, and the state after
-  // them out (a prefill's x alone, its last block's injection applied) once
-  // the command has run them.
-  void stageRowsIn(metal::CommandGraph &graph, uint32_t rows, const void *x, const void *y, const void *inj);
-  void stageRowsOut(metal::CommandGraph &graph, uint32_t rows, bool prefill, void *x, void *y, void *inj);
+  // The rows the head sent, x, y and inj of `rows` rows, into the step's
+  // scratch (`scratch`: the prefill chunk's or the verify step's) before the
+  // layers run, and the state after them out (a prefill's x alone, its last
+  // block's injection applied) once the command has run them.
+  void stageRowsIn(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rows, const void *x,
+                   const void *y, const void *inj);
+  void stageRowsOut(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rows, bool prefill, void *x,
+                    void *y, void *inj);
   // A stage's next pass: where its rows come from and where they go, the
   // wire's buffers (set by the stage's runtime before it encodes the pass).
   struct StageRows {
@@ -94,7 +120,13 @@ public:
     void *x = nullptr;
     void *y = nullptr;
     void *inj = nullptr;
+    // The rows of the draft's captures of this run's layers (a row of every
+    // capture's hidden values), one capture layer a slot, in order.
+    void *captures = nullptr;
   };
+  // A stage's decode step captures into the decode arena's rows, which it
+  // holds for its pass's end (setStageRows' out.captures reads them).
+  void setStageDecodeCaptured(metal::MetalBuffer rows) { stageDecodeCaptured_ = std::move(rows); }
   void setStageRows(StageRows in, StageResult out) {
     stageIn_ = in;
     stageOut_ = out;
@@ -107,7 +139,8 @@ public:
   [[nodiscard]] size_t splitStreamBytes() const noexcept {
     return size_t(geometry_.streamWidth()) * sizeof(float);
   }
-  [[nodiscard]] size_t splitHiddenBytes() const noexcept { return size_t(geometry_.hiddenSize) * sizeof(float); }
+  // The block output (Qwen4Scratch::branch) is bf16 rows of the hidden size.
+  [[nodiscard]] size_t splitHiddenBytes() const noexcept { return size_t(geometry_.hiddenSize) * sizeof(uint16_t); }
   [[nodiscard]] size_t splitInjectionBytes() const noexcept {
     return size_t(geometry_.hyperConnections) * sizeof(float);
   }
@@ -205,6 +238,16 @@ private:
   uint32_t lo_ = 0;
   uint32_t hi_ = 0;
   std::shared_ptr<Remote> remote_;
+  // A stage's capture layers of its run (setStageCaptures), ascending, with
+  // each one's capture slot among the trunk's, and the decode arena's captured
+  // hidden rows of a stage's decode step.
+  std::vector<uint32_t> stageCaptureLayers_;
+  std::vector<uint32_t> stageCaptureSlots_;
+  std::vector<uint32_t> stageCaptureIds_;
+  // The rows a stage's pass captures and sends back: its chunks' rows at
+  // their source rows, each landing at the head's destination row.
+  std::vector<split::CaptureSpan> stageCaptureSpans_;
+  metal::MetalBuffer stageDecodeCaptured_;
   // The hop's event, which the GPU signals and the host step waits for, and
   // its last value (mutable: the hop runs inside a const layer step).
   mutable metal::SharedEvent hopEvent_{};

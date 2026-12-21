@@ -15,7 +15,9 @@ from typing import NamedTuple
 # The header's magic, "KPIP" read as a little-endian uint32.
 MAGIC = 0x5049504B
 # The version of the split's wire: bumped when a message's meaning changes.
-WIRE_PROTO = 1
+# Version 2 sends capture layer ids and row spans separately; version 1
+# carried at most two capture ids in header words and one row run per layer.
+WIRE_PROTO = 2
 
 # magic, op, flags, id, seq, pos, rows, n_pend, a, b, reserved, bytes, pad[4]
 HEADER = struct.Struct("<IHH I iiii ii I Q 4I")

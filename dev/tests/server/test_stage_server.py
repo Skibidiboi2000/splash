@@ -129,6 +129,56 @@ class StageServerTests(unittest.TestCase):
         self.assertEqual(payload, rows)
         self.assertEqual(server.model.payloads, [rows])
 
+    def test_an_assignment_answers_the_last_pair_it_holds(self):
+        # The head keeps the first run: the stage holds the last pair, and
+        # its answer names that, which the head reads back.
+        server, answered = self.start(held=(20, 30))
+        header, answer = self.hello(
+            self.connect(server), assign=[[0, 10], [10, 20], [20, 30]]
+        )
+        self.assertFalse(header.failed)
+        self.assertEqual(answered, [[(0, 10), (10, 20), (20, 30)]])
+        self.assertEqual(
+            (answer["stages"][0]["lo"], answer["stages"][0]["hi"]), (20, 30)
+        )
+        self.assertEqual(answer["first"], 20)
+
+    def test_release_port_frees_the_listener_and_ends_the_server(self):
+        # The engine that serves the head binds the same port: the listener
+        # gives it up from inside the head's session, which keeps its
+        # connection to answer the assignment on, and the server ends after.
+        released = []
+
+        def layers(assign):
+            server.release_port()
+            released.append(server.bound_port)
+            return 5, 10
+
+        server = stage_server.StageServer(
+            "127.0.0.1", 0, stage_server.StageInfo(name="s", lo=0, hi=1, rows=8), layers
+        )
+        server.model = EchoModel()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.stop)
+        while not server.bound_port:
+            pass
+        port = server.bound_port
+        conn = self.connect(server)
+        header, answer = self.hello(conn, assign=[[5, 10]])
+        # The assignment is answered after the port is given up.
+        self.assertFalse(header.failed)
+        self.assertEqual(answer["stages"][0]["hi"], 10)
+        self.assertEqual(released, [port])
+        # The head leaves: the session ends, and the server with it.
+        conn.close()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        # A new socket binds the port right away.
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", port))
+
     def test_a_layers_refusal_answers_failed(self):
         def layers(assign):
             raise stage_server.StageError("no layers fit")

@@ -14,12 +14,14 @@
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <mach/mach_error.h>
 #include <sysexits.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -536,50 +538,97 @@ int printFamilies(int argc) {
 
 // A stage of a layer split (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md):
 // stage-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto HOST:PORT
-// [MAX_CACHE_DISK_BYTES] [native options], the head's address last. It starts
-// the engine of its run of layers, connects to its head, and serves the head's
-// passes (model::RuntimeModel::serveStage), which answer each with the rows'
-// state after its layers.
+// [MAX_CACHE_DISK_BYTES] [native options], its own address last (where its head
+// reaches it). It starts the engine of its run of layers, listens for its
+// head, and serves the head's passes (model::RuntimeModel::serveStage), which
+// answer each with the rows' state after its layers.
 int serveStage(int argc, char **argv) {
   if (argc < 6)
-    throw engine::UsageError("stage-native requires MODEL_DIRECTORY, MAX_CONTEXT, MAX_MEMORY_BYTES and the head's HOST:PORT");
-  // The head's address is the last argument; the rest is serve-native's.
-  const std::string head = argv[argc - 1];
+    throw engine::UsageError("stage-native requires MODEL_DIRECTORY, MAX_CONTEXT, MAX_MEMORY_BYTES and its own HOST:PORT");
+  // Its own address is the last argument; the rest is serve-native's.
+  const std::string mine = argv[argc - 1];
   std::vector<const char *> forwarded(argv, argv + argc - 1);
   const engine::NativeArguments arguments =
       engine::parseNativeArguments(int(forwarded.size()), forwarded.data(), metal::hostUsesApple7Or8());
 
-  const size_t colon = head.rfind(':');
+  const size_t colon = mine.rfind(':');
   if (colon == std::string::npos || colon == 0)
-    throw engine::UsageError("the head's address must be HOST:PORT");
-  const std::string host = head.substr(0, colon), port = head.substr(colon + 1);
+    throw engine::UsageError("the stage's address must be HOST:PORT");
+  const std::string host = mine.substr(0, colon), port = mine.substr(colon + 1);
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
   addrinfo *found = nullptr;
   if (const int err = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &found); err != 0)
-    throw engine::UsageError(std::string("cannot resolve the head ") + host + ": " + ::gai_strerror(err));
-  int fd = -1;
+    throw engine::UsageError(std::string("cannot resolve the stage's address ") + host + ": " + ::gai_strerror(err));
+  int listener = -1;
   std::string why = "no address for " + host;
-  for (addrinfo *ai = found; ai != nullptr && fd < 0; ai = ai->ai_next) {
+  for (addrinfo *ai = found; ai != nullptr && listener < 0; ai = ai->ai_next) {
     const int candidate = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (candidate < 0) continue;
-    if (::connect(candidate, ai->ai_addr, ai->ai_addrlen) == 0) {
-      fd = candidate;
+    const int one = 1;
+    ::setsockopt(candidate, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (::bind(candidate, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(candidate, 1) == 0) {
+      listener = candidate;
     } else {
-      why = "cannot reach the head " + head + " (" + std::strerror(errno) + ")";
+      why = "cannot listen on " + mine + " (" + std::strerror(errno) + ")";
       ::close(candidate);
     }
   }
   ::freeaddrinfo(found);
-  if (fd < 0) throw engine::UsageError(why);
+  if (listener < 0) throw engine::UsageError(why);
 
   engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
-  auto runtime = engine::ServingRuntime::start(std::move(config), [](std::span<const uint8_t>) {},
-                                               [] { return 100.0; });
-  const int status = runtime->modelRuntime().serveStage(fd);
+  // The stage's Python server waits for Ready as any engine's does and probes
+  // /status on stdin. The stage's own listener is on the head's port, so this
+  // transport is only the control channel: it writes Ready and status frames
+  // to stdout, while main reads stdin directly between the head's passes.
+  auto output = [](std::span<const uint8_t> bytes) {
+    size_t at = 0;
+    while (at < bytes.size()) {
+      const ssize_t written = ::write(STDOUT_FILENO, bytes.data() + at, bytes.size() - at);
+      if (written > 0) {
+        at += size_t(written);
+        continue;
+      }
+      if (written < 0 && errno == EINTR) continue;
+      break;
+    }
+  };
+  auto runtime = engine::ServingRuntime::start(std::move(config), output, [] { return 100.0; });
+  runtime->announceReady();
+  // A stage's passes allocate KV extents after Ready (Runtime::stagePass),
+  // so serving needs an open memory claim; the startup claim's scope ended
+  // when Ready was announced. Keep one claim for the stage's whole life.
+  auto &governor = runtime->resources().memoryGovernor();
+  const auto claim = governor.ledger().open({.cls = engine::ClaimClass::InService});
+  engine::MemoryGovernor::Scope servingScope(governor, claim);
+  // One head at a time: the first connection the head makes.
+  const int fd = ::accept(listener, nullptr, nullptr);
+  ::close(listener);
+  if (fd < 0) throw engine::UsageError(std::string("no head connected (") + std::strerror(errno) + ")");
+  std::thread head([&] { static_cast<void>(runtime->modelRuntime().serveStage(fd)); });
+  // Run the engine's protocol loop on this thread between passes so the
+  // server's status probes are answered. The engine holds no requests through
+  // this loop, so receive() only handles status/release frames and no Metal
+  // command or memory claim is made. The head's passes run on the other
+  // thread through Runtime::serveStage.
+  while (!runtime->nativeLoop().connectionMustClose()) {
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    int ready = ::poll(&input, 1, 50);
+    if (ready > 0 && (input.revents & POLLIN)) {
+      std::array<uint8_t, 65536> bytes{};
+      const ssize_t count = ::read(STDIN_FILENO, bytes.data(), bytes.size());
+      if (count > 0)
+        static_cast<void>(runtime->nativeLoop().receive(std::span<const uint8_t>(bytes.data(), size_t(count))));
+      else if (count == 0)
+        static_cast<void>(runtime->nativeLoop().finishInput());
+    }
+  }
+  head.join();
   ::close(fd);
-  return status;
+  return 0;
 }
 
 } // namespace

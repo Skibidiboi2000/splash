@@ -251,8 +251,15 @@ void ServingRuntime::sampleThermalState() {
 RuntimeBootstrapReport ServingRuntime::requireWarmup(
     const EngineMemoryPlan &memoryPlan, std::span<const uint32_t> prefillRowClasses,
     model::RuntimeModel &modelRuntime, KvPool &kvPool, WarmupProgress progress,
-    ActualMemoryReporter memoryReporter, const std::function<uint32_t(double)> &setUp) {
+    ActualMemoryReporter memoryReporter, const std::function<uint32_t(double)> &setUp, bool stage, bool split) {
   RuntimeBootstrapReport report = reportForPlan(memoryPlan);
+  // A stage of a split runs no warmup of its own: its passes are its head's
+  // rows, which no warmup request has. Its first pass creates its kernels.
+  if (stage) {
+    report.stage = RuntimeBootstrapStage::Ready;
+    report.message = "a stage of a split warms up on its head's passes";
+    return report;
+  }
   // Its steps: the prefill of the most rows, one of each row class, each
   // decode width, the state restore and, where given, the split's set-up,
   // each counted done as it ends.
@@ -325,6 +332,12 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     const EngineMemoryPlan::Warmup fits = memoryPlan.warmup(kvPool.runwayPages());
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
+      if (split && width > 1) {
+        // A split serves one request at a time: its passes are one lane's, so
+        // wider batches are not warmed.
+        ended();
+        continue;
+      }
       if (width > fits.decodeWidth ||
           (width > 1 && report.warmup.decodeBatches[width - 2] ==
                             WarmupStepStatus::MemoryLimited)) {
@@ -590,7 +603,8 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         }
         return report;
       },
-      aneFfn);
+      aneFfn, config.resources.splitLo > 0,
+      config.resources.splitLo > 0 || config.resources.splitHi > 0);
   // The precision the runtime runs at, once warmup has planned every class of
   // chunk and step: how the target's 16-bit projections loaded, then its KV
   // cache, cached states and activations.

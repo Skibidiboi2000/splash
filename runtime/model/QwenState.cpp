@@ -559,6 +559,12 @@ void QwenStateStorage::swapParity(uint32_t index) {
   current.metadata.activeParity ^= 1;
 }
 
+void QwenStateStorage::clearPendingPath(uint32_t index) {
+  Lane &current = lane(index);
+  requireAssigned(current);
+  current.metadata.pendingPath = 0;
+}
+
 void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
   Lane &current = lane(index);
   requireAssigned(current);

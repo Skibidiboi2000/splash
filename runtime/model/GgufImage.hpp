@@ -268,6 +268,11 @@ struct Image {
   // image does not load, and stands in the weights' records as when it does,
   // as the rows read are its rows.
   std::optional<StreamedRows> streamedRows;
+  // The descriptor bytes of each quantized tensor, in plan order: a loader
+  // that opens the image while its memory is reserved (a start planning
+  // before it loads) parses them, as they are written, from the plan
+  // (WeightFile::read, `planned`).
+  std::vector<uint8_t> descriptors;
 };
 
 // How the BF16 and F16 matrices the projection kernels read load (splash

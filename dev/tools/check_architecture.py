@@ -438,8 +438,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md). 35,636 adds 20
 # for a stage's KV and state planned over the layers it holds alone
 # (RuntimeResources::create), and 35,637 the split's window of a stage's load
-# passed with its plan (RuntimeResources::create).
-ENGINE_LINE_BUDGET = 36_778
+# passed with its plan (RuntimeResources::create). 36,876 adds 98 for the
+# merged split's stage control channel and the protocol 2 capture spans.
+ENGINE_LINE_BUDGET = 36_876
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

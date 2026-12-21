@@ -844,7 +844,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   std::array<std::array<uint64_t, 2>, 2> arenaBytes{}, spillArenaBytes{};
   // The arenas' lanes, the start's (the default's where a start compares what
   // its lanes cost, below), and the target's geometry that plans them.
-  uint32_t lanes = config.lanes;
+  // A split serves one request at a time: its passes are one lane's (a
+  // decode step's rows over the ring, its commit the first lane's), so its
+  // arenas plan one lane.
+  uint32_t lanes = config.splitLo || config.splitHi || !config.splitPeer.empty() ? 1u : config.lanes;
   model::QwenTargetGeometry plannedTarget;
   // The room for active KV, which only a target whose KV may spill plans
   // with: until the tier's files open, what the volume they will take
@@ -1225,11 +1228,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
-  const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
+  // A Mac of a split holds a run of the layers: its state and KV are those
+  // of the run (the layouts the plan was made with).
+  const model::CompositeStateLayout states = stateLayout;
   try {
     cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
-                                             config.buildId, loaded.targetKvLayout(config.kvFormat),
-                                             loaded.descriptor.ropeScaling);
+                                             config.buildId, kvLayout, loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
   } catch (const std::exception &error) {
@@ -1372,8 +1376,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         *kvPages,
         model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
     auto stateStorage = std::make_unique<model::QwenStateStorage>(
-        *backend, memoryGovernor->allocationAdmission(),
-        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
+        *backend, memoryGovernor->allocationAdmission(), stateLayout, disk.states);
     std::unique_ptr<KvPageTier> kvTier;
     if (!disk.kv.empty())
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
@@ -1447,19 +1450,19 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!config.splitPeer.empty()) {
       const size_t colon = config.splitPeer.rfind(':');
       split_remote = std::make_shared<model::SocketRemote>();
-      if (const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),
-                                                       config.splitPeer.substr(colon + 1));
-          !why.empty())
-        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why,
-                                    memoryPlan.breakdown().describe());
-      // Its own run first, then the stage's, which runs the layers after it.
+      const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),
+                                                   config.splitPeer.substr(colon + 1));
+      if (!why.empty())
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why);
+      // The layers this Mac runs, then the stage's, which runs the rest.
       const uint32_t every = std::visit([](const auto &layout) { return layout.layers; }, config.model.target);
       const std::pair<uint32_t, uint32_t> assignment[] = {{0, config.splitHi}, {config.splitHi, every}};
+      // The stage answers with its record as JSON (server/stage_server.py
+      // HeadSession), or an error with the failed flag; hello returns the
+      // error alone.
       const std::string answer = split_remote->hello(config.model.sourceIdentity, assignment);
-      if (answer.empty() || answer.starts_with("{"))
-        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
-                                    "split: " + (answer.empty() ? std::string("the stage answered nothing") : answer),
-                                    memoryPlan.breakdown().describe());
+      if (!answer.empty() && !answer.starts_with("{"))
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + answer);
     }
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
