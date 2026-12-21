@@ -274,6 +274,11 @@ struct EngineSnapshot final {
   // tick or the change of share that ended it.
   uint32_t gpuSharePercent = 100;
   double pausedMilliseconds = 0.0;
+  // A split's hop: the time its pass held the head, of it the stages' compute,
+  // and the most passes it had in flight (Remote::pass, Runtime::serveStage).
+  double splitPassMilliseconds = 0.0;
+  double splitStageComputeMilliseconds = 0.0;
+  uint32_t splitInflightMax = 0;
 };
 
 // KV blocks define prefix identity; composite recurrent state is attached
