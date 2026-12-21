@@ -39,7 +39,8 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(header.payload_bytes, 4)
         self.assertEqual(payload, b"rows")
 
-    def test_the_header_is_64_bytes(self):
+    def test_the_header_is_64_bytes_and_wire_is_protocol_2(self):
+        self.assertEqual(wire.WIRE_PROTO, 2)
         self.assertEqual(wire.HEADER.size, 64)
         self.assertEqual(len(wire.encode(wire.PING)), 64)
 

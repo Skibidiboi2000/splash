@@ -1,6 +1,7 @@
 #include "model/Remote.hpp"
 
 #include "AwakeClock.hpp"
+#include "metal/abi/VerifyTree.h"
 
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -21,6 +22,12 @@ namespace splash::model {
 constexpr int kAnswerTimeoutSeconds = 600;
 
 SocketRemote::~SocketRemote() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    asyncStop_ = true;
+  }
+  asyncCv_.notify_all();
+  if (asyncThread_.joinable()) asyncThread_.join();
   std::lock_guard<std::mutex> lock(mutex_);
   if (fd_ >= 0) {
     ::shutdown(fd_, SHUT_RDWR);
@@ -155,11 +162,11 @@ bool SocketRemote::exchange(const split::Header &sent, const void *payload, void
   return !(answer.flags & split::kFail);
 }
 
-bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
-                        size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
-                        std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
-                        std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
-                        size_t captures_row_width) {
+bool SocketRemote::passLocked(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
+                              size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+                              std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                              std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+                              size_t captures_row_width) {
   std::lock_guard<std::mutex> lock(mutex_);
   split::Header h;
   h.op = kind;
@@ -253,6 +260,180 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
           }
   }
   return true;
+}
+
+void SocketRemote::asyncLoop() {
+  for (;;) {
+    std::shared_ptr<AsyncJob> job;
+    int fd = -1;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      asyncCv_.wait(lock, [this] { return asyncStop_ || !asyncQueue_.empty(); });
+      if (asyncStop_) return;
+      job = asyncQueue_.front();
+      asyncQueue_.pop_front();
+      fd = fd_;
+    }
+    if (fd < 0 || !split::writeAll(fd, &job->request, sizeof job->request) ||
+        (!job->requestPayload.empty() && !split::writeAll(fd, job->requestPayload.data(), job->requestPayload.size()))) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job->done = true;
+      job->ok = false;
+      job->why = "the stage stopped answering (the connection failed)";
+      if (lost_.empty()) lost_ = job->why;
+      asyncCv_.notify_all();
+      return;
+    }
+    split::Header answer;
+    if (!split::readHeader(fd, &answer)) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job->done = true;
+      job->ok = false;
+      job->why = "the stage stopped answering (the connection ended)";
+      if (lost_.empty()) lost_ = job->why;
+      asyncCv_.notify_all();
+      return;
+    }
+    std::vector<uint8_t> payload(size_t(answer.bytes));
+    if (answer.bytes && !split::readExact(fd, payload.data(), payload.size())) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job->done = true;
+      job->ok = false;
+      job->why = "the stage stopped answering (the connection ended)";
+      if (lost_.empty()) lost_ = job->why;
+      asyncCv_.notify_all();
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    job->reply = answer;
+    job->response = std::move(payload);
+    job->done = true;
+    job->ok = !(answer.flags & split::kFail);
+    if (!job->ok) job->why = "the stage refused the pass";
+    asyncCv_.notify_all();
+  }
+}
+
+uint32_t SocketRemote::postPass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap,
+                                const void *layout, size_t layout_bytes, const void *x, const void *y,
+                                const void *inj, size_t xb, size_t yb, size_t ib,
+                                std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                                std::span<const split::CaptureSpan> capture_spans, size_t capture_row,
+                                size_t captures_row_width) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!lost_.empty() || fd_ < 0) return 0;
+  auto job = std::make_shared<AsyncJob>();
+  job->id = next_id_++;
+  job->request = split::Header{};
+  job->request.magic = split::kMagic;
+  job->request.op = kind;
+  job->request.id = job->id;
+  job->request.seq = seq;
+  job->request.pos = pos;
+  job->request.rows = rows;
+  job->request.n_pend = n_pend;
+  job->request.a = lane_cap;
+  job->request.b = 0;
+  job->request.pad[0] = uint32_t(capture_layers.size());
+  job->request.pad[1] = uint32_t(capture_spans.size());
+
+  job->xb = xb;
+  job->yb = yb;
+  job->ib = ib;
+  job->captureLayers.assign(capture_layers.begin(), capture_layers.end());
+  job->captureSlots.assign(capture_slots.begin(), capture_slots.end());
+  job->captureSpans.assign(capture_spans.begin(), capture_spans.end());
+  job->captureRow = capture_row;
+  job->capturesRowWidth = captures_row_width;
+  const size_t idsBytes = capture_layers.size() * sizeof(uint32_t);
+  const size_t spansBytes = capture_spans.size() * sizeof(split::CaptureSpan);
+  job->request.bytes = xb + yb + ib + layout_bytes + idsBytes + spansBytes;
+  job->requestPayload.resize(size_t(job->request.bytes));
+  uint8_t *at = job->requestPayload.data();
+  const auto put = [&](const void *source, size_t count) {
+    if (!count) return;
+    std::memcpy(at, source, count);
+    at += count;
+  };
+  put(x, xb);
+  put(y, yb);
+  put(inj, ib);
+  put(layout, layout_bytes);
+  put(capture_layers.data(), idsBytes);
+  put(capture_spans.data(), spansBytes);
+
+  // Keep the reply layout in the job: waitPass uses these sizes, so no caller
+  // buffer needs to stay alive between post and wait.
+  job->why = std::string();
+  asyncJobs_[job->id] = job;
+  asyncQueue_.push_back(job);
+  if (!asyncThread_.joinable()) asyncThread_ = std::thread([this] { asyncLoop(); });
+  asyncCv_.notify_all();
+  return job->id;
+}
+
+bool SocketRemote::waitPass(uint32_t id, void *x, void *y, void *inj, size_t, size_t, size_t,
+                            void *captures, size_t, size_t, std::string *why) {
+  std::shared_ptr<AsyncJob> job;
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    asyncCv_.wait(lock, [this, id] {
+      auto found = asyncJobs_.find(id);
+      return (found != asyncJobs_.end() && found->second->done) || !lost_.empty();
+    });
+    auto found = asyncJobs_.find(id);
+    if (found == asyncJobs_.end()) {
+      if (why) *why = lost_.empty() ? "no such split reply" : lost_;
+      return false;
+    }
+    job = found->second;
+  }
+  if (!job->ok) {
+    if (why) *why = job->why;
+    return false;
+  }
+  const auto &answer = job->reply;
+  const auto &payload = job->response;
+  if (answer.id != id) {
+    if (why) *why = "the stage answered a message that was not sent";
+    return false;
+  }
+  size_t at = 0;
+  const auto take = [&](void *destination, size_t count) {
+    if (destination) std::memcpy(destination, payload.data() + at, count);
+    at += count;
+  };
+  take(x, job->xb);
+  if (answer.op != split::kPrefill) {
+    take(y, job->yb);
+    take(inj, job->ib);
+  }
+  for (size_t layer = 0; layer < job->captureLayers.size(); ++layer)
+    for (const split::CaptureSpan &span : job->captureSpans)
+      for (uint32_t row = 0; row < span.rows; ++row) {
+        uint8_t *destination = static_cast<uint8_t *>(captures) + uint64_t(span.dest + row) * job->capturesRowWidth +
+                               uint64_t(job->captureSlots[layer]) * job->captureRow;
+        take(destination, job->captureRow);
+      }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    asyncJobs_.erase(id);
+  }
+  return true;
+}
+
+bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
+                        size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+                        std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                        std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+                        size_t captures_row_width) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  asyncCv_.wait(lock, [this] { return asyncQueue_.empty() && asyncJobs_.empty(); });
+  lock.unlock();
+  // Keep the original synchronous path exactly as it was; async jobs never
+  // share the socket with it.
+  return passLocked(kind, seq, pos, rows, n_pend, lane_cap, layout, layout_bytes, x, y, inj, xb, yb, ib,
+                    capture_layers, capture_slots, capture_spans, captures, capture_row, captures_row_width);
 }
 
 int SocketRemote::control(split::Op op, int seq, int pos, int n_pend, int a, int b) {
