@@ -3586,6 +3586,44 @@ void hostStepBesideDispatches(const std::string &metallibPath) {
     std::cout << "PASS a host step's beside dispatches run while its work runs\n";
 }
 
+// A graph cut in two (CommandGraph::cut) runs as two commands, with another
+// command and the host's work between them, each with its own event steps.
+void cutGraphRunsAsTwoCommands(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const uint32_t count = 1, one = 1;
+    uint32_t first = 0, second = 0;
+    CommandGraph graph;
+    const auto add = [&] {
+        graph.add("test_add_u32", {buffer}, count, {1, 1, 1}, {1, 1, 1});
+        graph.alsoBind(one);
+    };
+    add();
+    graph.host([&] { first = *value; });
+    add();
+    const CommandGraph::Cut cut = graph.cut();
+    add();
+    graph.host([&] { second = *value; });
+    add();
+    const Command before = graph.before(cut);
+    require(before.dispatches.size() == 2 && before.events.size() == 1,
+            "a cut graph's first command is not its first part");
+    (void)backend.submitCommandAsync(before).wait();
+    require(first == 1 && *value == 2 && !second, "a cut graph's first command ran other than its first part");
+    *value += 100;
+    const std::vector<ComputeDispatch> other{addition(buffer, count, one)};
+    (void)backend.submitCommandAsync(other).wait();
+    const Command after = graph.after(cut);
+    require(after.dispatches.size() == 2 && after.events.size() == 1 && after.events[0].before == 1,
+            "a cut graph's second command does not count its event steps by its own dispatches");
+    (void)backend.submitCommandAsync(after).wait();
+    require(second == 104 && *value == 105, "a cut graph's second command did not go on from the first");
+    require(backend.healthy(), "a cut graph marked the backend unhealthy");
+    std::cout << "PASS a cut graph runs as two commands\n";
+}
+
 // A snapshot (BackendInstrumentation::snapshotEvery) of a dispatch among a
 // host step's beside dispatches, as decode-profile's --census and --experts
 // take a MoE route's while a streamed PLE table's rows stage, is taken right
@@ -4454,6 +4492,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"failedCommandRunsNoLaterHostStep", [] { failedCommandRunsNoLaterHostStep(metallib); }},
         {"hostStepThen", [] { hostStepThen(metallib); }},
         {"hostStepBesideDispatches", [] { hostStepBesideDispatches(metallib); }},
+        {"cutGraphRunsAsTwoCommands", [] { cutGraphRunsAsTwoCommands(metallib); }},
         {"snapshotAmongBesideDispatches", [] { snapshotAmongBesideDispatches(metallib); }},
         {"besideDispatchesUseNoLineTheStepWrites", [] { besideDispatchesUseNoLineTheStepWrites(metallib); }},
         {"failedBesideBufferSkipsLaterSteps", [] { failedBesideBufferSkipsLaterSteps(metallib); }},

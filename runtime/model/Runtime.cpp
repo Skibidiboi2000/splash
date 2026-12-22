@@ -477,6 +477,9 @@ struct Runtime::Impl {
     uint32_t chain = 0;
     bool forced = false;
     std::vector<float> chances;
+    // Whether its rows are the host's alone, without a draft step beside
+    // them: a guessed cycle's (AheadDecodeTicket).
+    bool hostOnly = false;
   };
 
   // Two disjoint views in idle prefill workspace alternate: a rejected
@@ -2982,7 +2985,8 @@ struct Runtime::Impl {
       // lane's grammar finds each row's mask along the row's path
       // (ConstrainedDecodeTicket).
       tree.children = proposals[lane].forced ? 0 : SPLASH_TREE_CHILDREN;
-      grammarOnly = grammarOnly && proposals[lane].forced && entry.constraint == ConstraintMode::TokenMask;
+      grammarOnly = grammarOnly && proposals[lane].forced &&
+                    (proposals[lane].hostOnly || entry.constraint == ConstraintMode::TokenMask);
       tree.chain = std::min(proposals[lane].chain, tree.depth);
       entry.lookupChain.resize(std::min<size_t>(entry.lookupChain.size(), tree.chain));
       // Its draft steps' estimates are its policy's acceptance model's, a
@@ -3013,7 +3017,7 @@ struct Runtime::Impl {
         d(DecodeTensor::DraftTreeDraws),  d(DecodeTensor::DraftTreeNext),   d(DecodeTensor::DraftTreeCaps),
         d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),        d(DecodeTensor::LaneLayout),
         d(DecodeTensor::VerifySources)};
-    // Only skip a whole batch of forced grammar lanes. An ordinary or
+    // Only skip a whole batch of forced grammar lanes, or a guessed cycle's lane. An ordinary or
     // mixed batch keeps its draft, including its probabilities and draws.
     if (grammarOnly) {
       if (layers == DraftLayers::Run)
@@ -3843,7 +3847,10 @@ struct Runtime::Impl {
   };
 
   // Plans the cycle of `items` and writes the inputs the host makes of it.
-  DecodeCycle planCycle(std::span<const ModelBatchItem> items, DraftLayers layers, double cycleBoundMilliseconds) {
+  // `guessed` is the chain a guessed cycle's one lane verifies in place of
+  // proposals of its own.
+  DecodeCycle planCycle(std::span<const ModelBatchItem> items, DraftLayers layers, double cycleBoundMilliseconds,
+                        std::span<const uint32_t> guessed = {}) {
     const uint32_t width = static_cast<uint32_t>(items.size());
     DecodeCycle cycle;
     cycle.lanes.resize(width);
@@ -3897,7 +3904,13 @@ struct Runtime::Impl {
       const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
       const uint32_t left = verifyBudget ? remaining : kDecodeRows;
       depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
-      proposals[lane] = proposeChain(entry, lane, policy, depths[lane]);
+      if (guessed.empty()) {
+        proposals[lane] = proposeChain(entry, lane, policy, depths[lane]);
+      } else {
+        entry.lookupChain.clear();
+        proposals[lane] = proposeForcedChain(lane, guessed, depths[lane]);
+        proposals[lane].hostOnly = true;
+      }
       curves[lane] = laneCurve(entry, proposals[lane], depths[lane]);
       // The rows the lane holds: its anchor and its tree to its depth, or, for
       // a forced chain, which grows no tree beside it, the chain.
@@ -4198,146 +4211,271 @@ struct Runtime::Impl {
     if (Qwen4ExpTarget *split = splitHead()) split->useDecodeGroup(group);
   }
 
-  // Whether a decode command of `items` runs as a split's ticket: a head
-  // with two groups of lanes to run, none of which waits for the host's
-  // masks, and no warmup's or test's forced step.
+  // Whether a decode command of `items` may run as a split's ticket: a head
+  // with two arenas, no lane that waits for the host's masks, and no
+  // warmup's or test's forced step.
   [[nodiscard]] bool overlapsStage(std::span<const ModelBatchItem> items) {
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (plainRows) return false;
 #endif
-    return decodeArenas.size() > 1 && items.size() > 1 && !forcedStep && splitHead() &&
+    return decodeArenas.size() > 1 && !forcedStep && splitHead() &&
            std::ranges::none_of(items, [&](const ModelBatchItem &item) {
              return request(item.requestId).constraint == ConstraintMode::TokenMask || item.pageSources;
            });
   }
 
-  // A split head's decode of several lanes: two groups of them, several
-  // cycles each, where the head runs one group's layers while the stage runs
-  // the other's. A cycle is two commands with the exchange between them
-  // (Qwen4ExpTarget::DecodeHop): its draft and the head's layers, then the
-  // final mix, the head, the acceptance and the commit. One command runs at
-  // a time, and a group's rows go to the stage only once the other group's
-  // cycle committed there, so the stage holds one uncommitted step. Each
-  // group has its own arena and scratch, as its step lives across the
-  // other's commands. All transitions run on the engine thread; the exchange
-  // runs on a thread of its own, which touches its step's buffers alone.
-  class SplitDecodeTicket final : public ModelBatchTicket {
+  // Where a cycle of a split's ticket is: none, its first command, waiting to
+  // go to the stage, at the stage, its second command.
+  enum class SplitStage : uint8_t { Idle, Layers, Ready, Away, Finish };
+
+  // A cycle a split's ticket runs in one of the head's arenas, as two
+  // commands with the exchange between them (Qwen4ExpTarget::DecodeHop): its
+  // draft and the head's layers, then the final mix, the head, the
+  // acceptance and the commit.
+  struct SplitCycle final {
+    SplitStage stage = SplitStage::Idle;
+    DecodeCycle plan;
+    CommandGraph graph;
+    Qwen4ExpTarget::DecodeHop hop;
+    std::shared_ptr<SpilledKvReads> reads;
+    // The exchange, on a thread of its own, which touches its step's buffers
+    // alone. The wake comes before the future is ready, so the ticket reads
+    // the flag, set before the wake.
+    std::future<void> exchange;
+    std::shared_ptr<std::atomic<bool>> arrived;
+    double seconds = 0.0, gpuSeconds = 0.0;
+
+    ~SplitCycle() {
+      if (exchange.valid()) exchange.wait();
+    }
+    void send(const std::function<void()> &wake) {
+      stage = SplitStage::Away;
+      arrived = std::make_shared<std::atomic<bool>>(false);
+      exchange = std::async(std::launch::async, [run = hop.exchange, arrived = arrived, wake] {
+        run();
+        arrived->store(true, std::memory_order_release);
+        if (wake) wake();
+      });
+    }
+    [[nodiscard]] bool back() const { return arrived->load(std::memory_order_acquire); }
+  };
+
+  // Plans and builds a cycle of `items` in group `group`'s arena, after the
+  // work its graph holds, and gives its first command.
+  metal::Command buildSplitCycle(SplitCycle &cycle, uint32_t group, std::span<const ModelBatchItem> items,
+                                 std::span<const uint32_t> guessed = {}) {
+    useDecodeGroup(group);
+    cycle.seconds = cycle.gpuSeconds = 0.0;
+    cycle.reads = decodeReads(items);
+    cycle.plan = planCycle(items, DraftLayers::Run, std::numeric_limits<double>::infinity(), guessed);
+    const DecodeCycle &plan = cycle.plan;
+    const auto lanes = static_cast<uint32_t>(items.size());
+    const std::span<Request *const> entries(plan.requests.data(), lanes);
+    CommandGraph &graph = cycle.graph;
+    encodeDraftBatchGraph(graph, entries, {plan.positions.data(), lanes}, {plan.depths.data(), lanes},
+                          plan.proposals, plan.step, plan.floor, DraftLayers::Run);
+    targetModel->startVerifyReads();
+    encodeBatchVerifyInput(graph, plan.step, anchorPositions(entries, items));
+    encodeBatchEmbedding(graph, DecodeTensor::InputTokens, decodeArena->lanesRows(TargetTensor::Hidden0, lanes),
+                         lanes, plan.step.rows);
+    Qwen4ExpTarget *split = splitHead();
+    split->deferDecodeHop(&cycle.hop);
+    try {
+      encodeTargetDecodeForward(graph, entries, items, plan.step, *cycle.reads);
+    } catch (...) {
+      split->deferDecodeHop(nullptr);
+      throw;
+    }
+    split->deferDecodeHop(nullptr);
+    encodeVerifyCommit(graph, entries, items, {plan.maximumRetained.data(), lanes}, plan.step);
+    recordGraph(GraphSite::DecodeTarget, graph);
+    cycle.stage = SplitStage::Layers;
+    return graph.before(cycle.hop.cut);
+  }
+
+  // Whether every lane holds the KV of another cycle's rows.
+  static bool holdsCycle(std::span<const ModelBatchItem> items) {
+    return std::ranges::all_of(items, [](const ModelBatchItem &item) {
+      return item.logicalPosition + ExecutionLimits::targetVerifyRows <=
+             uint64_t{item.pageTable.size()} * kv::kPageTokens;
+    });
+  }
+
+  // Commits a cycle whose second command completed, here and on the stage,
+  // and adds its lanes' results to theirs of the ticket, `results[places]`,
+  // and to the output to send. `sampled` is the time the cycle took, where
+  // it teaches its cost. Whether a lane ended.
+  bool commitSplitCycle(SplitCycle &cycle, uint32_t group, std::span<ModelBatchItem> items,
+                        std::span<const size_t> places, std::vector<ModelStepResult> &results,
+                        std::vector<ModelOutput> &output, std::optional<double> sampled) {
+    useDecodeGroup(group);
+    CommandTiming timing;
+    timing.wallSeconds = cycle.seconds;
+    timing.gpuSeconds = cycle.gpuSeconds;
+    std::optional<AwakeClock::time_point> planned;
+    if (sampled && (costLine || stepCosts))
+      planned = AwakeClock::now() -
+                std::chrono::duration_cast<AwakeClock::duration>(std::chrono::duration<double>(*sampled));
+    std::vector<ModelStepResult> committed =
+        finalizeDecode(cycle.plan.lanes, items, timing, *cycle.reads, cycle.plan.step, planned, false);
+    bool ended = false;
+    for (size_t lane = 0; lane < committed.size(); ++lane) {
+      ModelStepResult &from = committed[lane], &to = results[places[lane]];
+      const Request &entry = *cycle.plan.lanes[lane].request;
+      if (!from.outputTokens.empty()) output.push_back({from.requestId, from.outputTokens});
+      to.outputTokens.insert(to.outputTokens.end(), from.outputTokens.begin(), from.outputTokens.end());
+      to.draftedTokens += from.draftedTokens;
+      to.acceptedDraftTokens += from.acceptedDraftTokens;
+      ++to.cycles;
+      to.finished = from.finished;
+      to.outputTokensWithoutKv = from.outputTokensWithoutKv;
+      to.failure = std::move(from.failure);
+      to.unreadableKvBlocks = std::move(from.unreadableKvBlocks);
+      std::ranges::move(from.capturedStates, std::back_inserter(to.capturedStates));
+      items[lane].logicalPosition += cycle.plan.lanes[lane].retained;
+      // The one state its lane captures is of the first page it reached.
+      items[lane].stateCaptures.clear();
+      ended = ended || to.finished || to.outputTokensWithoutKv || !to.failure.empty() ||
+              !to.unreadableKvBlocks.empty() || entry.generatedTokens >= entry.maxNewTokens;
+    }
+    cycle.reads.reset();
+    cycle.stage = SplitStage::Idle;
+    return ended;
+  }
+
+  // What a split head's tickets share: the one command that runs, their
+  // results and output, and how they end. All transitions run on the engine
+  // thread.
+  class SplitTicket : public ModelBatchTicket {
   public:
-    SplitDecodeTicket(Impl &impl, std::span<const ModelBatchItem> items, WorkCount count,
-                      std::function<void()> completion)
-        : impl_(impl), count_(std::move(count)), wake_(std::move(completion)), results_(items.size()) {
-      const size_t first = (items.size() + 1) / 2;
-      for (size_t at = 0; at < items.size(); ++at) {
-        Group &group = groups_[at < first ? 0 : 1];
-        group.items.push_back(items[at]);
-        group.places.push_back(at);
-        results_[at].requestId = items[at].requestId;
-        results_[at].cycles = 0;
-      }
-      advance();
-    }
-
-    ~SplitDecodeTicket() override {
-      // The exchange writes its step's buffers.
-      for (Group &group : groups_)
-        if (group.exchange.valid()) group.exchange.wait();
-      impl_.useDecodeGroup(0);
-    }
-
     void advance() override {
       while (!done_) {
         if (running_) {
           if (!command_.ready()) return;
           const CommandTiming timing = command_.wait();
-          timing_.gpuSeconds += timing.gpuSeconds;
-          Group &group = groups_[*running_];
-          group.seconds += timing.wallSeconds;
-          group.gpuSeconds += timing.gpuSeconds;
-          if (group.stage == Stage::Layers) {
-            group.stage = Stage::Ready;
-          } else {
-            commit(*running_);
-          }
-          running_.reset();
+          const uint32_t index = *std::exchange(running_, std::nullopt);
+          SplitCycle &cycle = cycles_[index];
+          cycle.seconds += timing.wallSeconds;
+          cycle.gpuSeconds += timing.gpuSeconds;
+          if (cycle.stage == SplitStage::Layers)
+            cycle.stage = SplitStage::Ready;
+          else
+            commit(index);
         }
         if (!next()) return;
       }
     }
-
     bool ready() const noexcept override { return done_; }
-
     std::vector<ModelOutput> takeOutput() override { return std::exchange(output_, {}); }
     void finishSoon() noexcept override { stop_ = true; }
-
     std::vector<ModelStepResult> wait() override {
-      if (!done_) throw std::logic_error("split decode ticket is not complete");
-      for (Group &group : groups_) group.items.clear();
-      timing_.wallSeconds = std::chrono::duration<double>(AwakeClock::now() - started_).count();
+      if (!done_) throw std::logic_error("a split's decode ticket is not complete");
+      seconds_ = std::chrono::duration<double>(AwakeClock::now() - started_).count();
       work_ = count_.realize();
+      letGo();
       return std::move(results_);
     }
+    CommandSample sample() const noexcept override { return {.work = work_, .wallMilliseconds = seconds_ * 1000.0}; }
 
-    CommandSample sample() const noexcept override {
-      return {.work = work_, .wallMilliseconds = timing_.wallSeconds * 1000.0};
+  protected:
+    SplitTicket(Impl &impl, std::span<const ModelBatchItem> items, WorkCount count, std::function<void()> completion)
+        : impl_(impl), count_(std::move(count)), wake_(std::move(completion)), results_(items.size()) {
+      for (size_t at = 0; at < items.size(); ++at) {
+        results_[at].requestId = items[at].requestId;
+        results_[at].cycles = 0;
+      }
     }
-
-  private:
-    // Where a group's cycle is: none, its first command, waiting to go to
-    // the stage, at the stage, its second command.
-    enum class Stage : uint8_t { Idle, Layers, Ready, Away, Finish };
-    struct Group final {
-      std::vector<ModelBatchItem> items;
-      std::vector<size_t> places;
-      Stage stage = Stage::Idle;
-      uint32_t cycles = 0;
-      DecodeCycle cycle;
-      CommandGraph graph;
-      Qwen4ExpTarget::DecodeHop hop;
-      std::shared_ptr<SpilledKvReads> reads;
-      std::future<void> exchange;
-      std::shared_ptr<std::atomic<bool>> arrived;
-      double seconds = 0.0, gpuSeconds = 0.0;
-    };
+    ~SplitTicket() override { impl_.useDecodeGroup(0); }
 
     // Starts what may start; false once the ticket waits for a command or
-    // the stage.
-    bool next() {
-      const auto at = [&](Stage stage) -> std::optional<uint32_t> {
-        for (uint32_t group = 0; group < groups_.size(); ++group)
-          if (groups_[group].stage == stage) return group;
-        return std::nullopt;
-      };
-      const std::optional<uint32_t> away = at(Stage::Away), ready = at(Stage::Ready);
-      const std::optional<uint32_t> starts = startable();
-      if (away && (ready || !starts)) {
-        Group &group = groups_[*away];
-        if (!group.arrived->load(std::memory_order_acquire)) return false;
-        group.exchange.get();
-        group.stage = Stage::Finish;
-        submit(*away, group.graph.after(group.hop.cut));
-        return true;
-      }
-      if (ready) {
-        Group &group = groups_[*ready];
-        group.stage = Stage::Away;
-        // The wake comes before the future is ready, so the ticket reads a
-        // flag set before the wake.
-        group.arrived = std::make_shared<std::atomic<bool>>(false);
-        group.exchange =
-            std::async(std::launch::async, [exchange = group.hop.exchange, arrived = group.arrived, wake = wake_] {
-              exchange();
-              arrived->store(true, std::memory_order_release);
-              if (wake) wake();
-            });
-        return true;
-      }
-      if (starts) {
-        start(*starts);
-        return true;
-      }
+    // the stage, or is done.
+    virtual bool next() = 0;
+    virtual void commit(uint32_t index) = 0;
+    // Drops what the items hold, before the engine applies the results.
+    virtual void letGo() = 0;
+
+    std::optional<uint32_t> at(SplitStage stage) const {
+      for (uint32_t index = 0; index < cycles_.size(); ++index)
+        if (cycles_[index].stage == stage) return index;
+      return std::nullopt;
+    }
+    void submit(uint32_t index, const metal::Command &command) {
+      command_ = impl_.backend.submitCommandAsync(command, wake_);
+      running_ = index;
+    }
+    // The second command of the cycle at the stage, once its rows are back.
+    bool finishAway(uint32_t index) {
+      SplitCycle &cycle = cycles_[index];
+      if (!cycle.back()) return false;
+      cycle.exchange.get();
+      cycle.stage = SplitStage::Finish;
+      submit(index, cycle.graph.after(cycle.hop.cut));
+      return true;
+    }
+    bool finish() {
       done_ = true;
       impl_.useDecodeGroup(0);
       return false;
+    }
+
+    Impl &impl_;
+    WorkCount count_;
+    CommandWork work_;
+    std::function<void()> wake_;
+    std::vector<ModelStepResult> results_;
+    std::vector<ModelOutput> output_;
+    // A cycle in each arena, each living across the other's commands. The
+    // command goes before them, as it runs on their buffers.
+    std::array<SplitCycle, 2> cycles_;
+    std::optional<uint32_t> running_;
+    CommandTicket command_;
+    AwakeClock::time_point started_ = AwakeClock::now();
+    double seconds_ = 0.0;
+    // Whether no lane that ran a cycle starts another.
+    bool stop_ = false;
+
+  private:
+    bool done_ = false;
+  };
+
+  // A split head's decode of several lanes: two groups of them, several
+  // cycles each, where the head runs one group's layers while the stage runs
+  // the other's. A group's rows go to the stage only once the other group's
+  // cycle committed there, so the stage holds one uncommitted step.
+  class SplitDecodeTicket final : public SplitTicket {
+  public:
+    SplitDecodeTicket(Impl &impl, std::span<const ModelBatchItem> items, WorkCount count,
+                      std::function<void()> completion)
+        : SplitTicket(impl, items, std::move(count), std::move(completion)) {
+      const size_t first = (items.size() + 1) / 2;
+      for (size_t at = 0; at < items.size(); ++at) {
+        Group &group = groups_[at < first ? 0 : 1];
+        group.items.push_back(items[at]);
+        group.places.push_back(at);
+      }
+      advance();
+    }
+
+  private:
+    struct Group final {
+      std::vector<ModelBatchItem> items;
+      std::vector<size_t> places;
+      uint32_t cycles = 0;
+    };
+
+    bool next() override {
+      const std::optional<uint32_t> away = at(SplitStage::Away), ready = at(SplitStage::Ready);
+      const std::optional<uint32_t> starts = startable();
+      if (away && (ready || !starts)) return finishAway(*away);
+      if (ready) {
+        cycles_[*ready].send(wake_);
+        return true;
+      }
+      if (!starts) return finish();
+      cycles_[*starts].graph = impl_.newGraph(GraphSite::DecodeTarget);
+      ++groups_[*starts].cycles;
+      submit(*starts, impl_.buildSplitCycle(cycles_[*starts], *starts, groups_[*starts].items));
+      return true;
     }
 
     // The idle group with the fewest cycles whose lanes all may run another.
@@ -4345,110 +4483,175 @@ struct Runtime::Impl {
       std::optional<uint32_t> result;
       for (uint32_t index = 0; index < groups_.size(); ++index) {
         const Group &group = groups_[index];
-        if (group.stage != Stage::Idle || group.items.empty() || group.cycles == kSplitCycles ||
-            (stop_ && group.cycles))
+        if (cycles_[index].stage != SplitStage::Idle || group.cycles == kSplitCycles || (stop_ && group.cycles) ||
+            !holdsCycle(group.items))
           continue;
-        const bool held = std::ranges::all_of(group.items, [](const ModelBatchItem &item) {
-          return item.logicalPosition + ExecutionLimits::targetVerifyRows <=
-                 uint64_t{item.pageTable.size()} * kv::kPageTokens;
-        });
-        if (held && (!result || group.cycles < groups_[*result].cycles)) result = index;
+        if (!result || group.cycles < groups_[*result].cycles) result = index;
       }
       return result;
     }
 
-    void submit(uint32_t index, const metal::Command &command) {
-      command_ = impl_.backend.submitCommandAsync(command, wake_);
-      running_ = index;
-    }
-
-    void start(uint32_t index) {
+    // A cycle's sample is the head's own time: the stage's passes beside the
+    // other group's.
+    void commit(uint32_t index) override {
       Group &group = groups_[index];
-      impl_.useDecodeGroup(index);
-      group.seconds = group.gpuSeconds = 0.0;
-      group.reads = impl_.decodeReads(group.items);
-      group.cycle = impl_.planCycle(group.items, DraftLayers::Run, std::numeric_limits<double>::infinity());
-      const DecodeCycle &cycle = group.cycle;
-      const auto lanes = static_cast<uint32_t>(group.items.size());
-      const std::span<Request *const> entries(cycle.requests.data(), lanes);
-      group.graph = impl_.newGraph(GraphSite::DecodeTarget);
-      CommandGraph &graph = group.graph;
-      impl_.encodeDraftBatchGraph(graph, entries, {cycle.positions.data(), lanes}, {cycle.depths.data(), lanes},
-                                  cycle.proposals, cycle.step, cycle.floor, DraftLayers::Run);
-      impl_.targetModel->startVerifyReads();
-      impl_.encodeBatchVerifyInput(graph, cycle.step, impl_.anchorPositions(entries, group.items));
-      impl_.encodeBatchEmbedding(graph, DecodeTensor::InputTokens,
-                                 impl_.decodeArena->lanesRows(TargetTensor::Hidden0, lanes), lanes, cycle.step.rows);
-      Qwen4ExpTarget *split = impl_.splitHead();
-      split->deferDecodeHop(&group.hop);
-      try {
-        impl_.encodeTargetDecodeForward(graph, entries, group.items, cycle.step, *group.reads);
-      } catch (...) {
-        split->deferDecodeHop(nullptr);
-        throw;
-      }
-      split->deferDecodeHop(nullptr);
-      impl_.encodeVerifyCommit(graph, entries, group.items, {cycle.maximumRetained.data(), lanes}, cycle.step);
-      impl_.recordGraph(GraphSite::DecodeTarget, graph);
-      group.stage = Stage::Layers;
-      ++group.cycles;
-      submit(index, graph.before(group.hop.cut));
+      if (impl_.commitSplitCycle(cycles_[index], index, group.items, group.places, results_, output_,
+                                 cycles_[index].seconds))
+        stop_ = true;
+    }
+    void letGo() override {
+      for (Group &group : groups_) group.items.clear();
     }
 
-    // Commits a group's cycle, here and on the stage, and takes its results
-    // into the lanes'. A lane that ended ends the ticket.
-    void commit(uint32_t index) {
-      Group &group = groups_[index];
-      impl_.useDecodeGroup(index);
-      CommandTiming timing;
-      timing.wallSeconds = group.seconds;
-      timing.gpuSeconds = group.gpuSeconds;
-      // The cycle's sample is the head's own time: the stage's passes beside
-      // the other group's.
-      const auto planned = AwakeClock::now() -
-                           std::chrono::duration_cast<AwakeClock::duration>(std::chrono::duration<double>(group.seconds));
-      std::vector<ModelStepResult> results =
-          impl_.finalizeDecode(group.cycle.lanes, group.items, timing, *group.reads, group.cycle.step,
-                               impl_.costLine || impl_.stepCosts ? std::optional(planned) : std::nullopt, false);
-      for (size_t lane = 0; lane < results.size(); ++lane) {
-        ModelStepResult &from = results[lane], &to = results_[group.places[lane]];
-        const Request &entry = *group.cycle.lanes[lane].request;
-        if (!from.outputTokens.empty()) output_.push_back({from.requestId, from.outputTokens});
-        to.outputTokens.insert(to.outputTokens.end(), from.outputTokens.begin(), from.outputTokens.end());
-        to.draftedTokens += from.draftedTokens;
-        to.acceptedDraftTokens += from.acceptedDraftTokens;
-        ++to.cycles;
-        to.finished = from.finished;
-        to.outputTokensWithoutKv = from.outputTokensWithoutKv;
-        to.failure = std::move(from.failure);
-        to.unreadableKvBlocks = std::move(from.unreadableKvBlocks);
-        std::ranges::move(from.capturedStates, std::back_inserter(to.capturedStates));
-        ModelBatchItem &item = group.items[lane];
-        item.logicalPosition += group.cycle.lanes[lane].retained;
-        // The one state its lane captures is of the first page it reached.
-        item.stateCaptures.clear();
-        if (to.finished || to.outputTokensWithoutKv || !to.failure.empty() || !to.unreadableKvBlocks.empty() ||
-            entry.generatedTokens >= entry.maxNewTokens)
-          stop_ = true;
-      }
-      group.reads.reset();
-      group.stage = Stage::Idle;
-    }
-
-    Impl &impl_;
     std::array<Group, 2> groups_;
-    WorkCount count_;
-    CommandWork work_;
-    std::function<void()> wake_;
-    std::vector<ModelStepResult> results_;
-    std::vector<ModelOutput> output_;
-    std::optional<uint32_t> running_;
-    CommandTicket command_;
-    CommandTiming timing_;
-    AwakeClock::time_point started_ = AwakeClock::now();
-    // Whether no group starts another cycle, each having run one.
-    bool stop_ = false;
-    bool done_ = false;
+  };
+
+  // A split head's decode of one lane whose output repeats earlier text:
+  // while the stage runs a cycle, the head runs its layers of the next one,
+  // guessing that the target keeps every row of the first and goes on as the
+  // earlier text does (LookupIndex). A guess is made only where every row of
+  // the first is one chain of that text: the rows then lie at the positions
+  // they keep, so the guess writes K/V past them alone. It reads the cell
+  // the first cycle wrote and writes the lane's other one, which the first
+  // has read, so a wrong guess is dropped and the lane goes on from the
+  // first's own commit. Sent only after that commit, it leaves the stage
+  // nothing to undo.
+  class AheadDecodeTicket final : public SplitTicket {
+  public:
+    AheadDecodeTicket(Impl &impl, std::span<const ModelBatchItem> items, WorkCount count,
+                      std::function<void()> completion)
+        : SplitTicket(impl, items, std::move(count), std::move(completion)), items_(items.begin(), items.end()),
+          entry_(impl.request(items.front().requestId)) {
+      advance();
+    }
+
+    // Whether a lane's text repeats far enough to guess past a cycle.
+    static bool repeats(const Request &entry) {
+      return entry.lookup.match().length >= kRepeated && entry.lookup.proposals(kDecodeRows + 1).size() > kDecodeRows;
+    }
+
+  private:
+    static constexpr uint32_t kRepeated = 8;
+
+    bool next() override {
+      if (const std::optional<uint32_t> away = at(SplitStage::Away)) {
+        const uint32_t other = *away ^ 1;
+        if (cycles_[other].stage == SplitStage::Idle && !std::exchange(guessed_, true) && guess(*away, other))
+          return true;
+        return finishAway(*away);
+      }
+      if (const std::optional<uint32_t> ready = at(SplitStage::Ready)) {
+        guessed_ = false;
+        cycles_[*ready].send(wake_);
+        return true;
+      }
+      if (cyclesRun_ && (stop_ || cyclesRun_ >= kSplitCycles || !repeats(entry_) || !holdsCycle(items_)))
+        return finish();
+      ++cyclesRun_;
+      begun_ = AwakeClock::now();
+      cycles_[0].graph = impl_.newGraph(GraphSite::DecodeTarget);
+      submit(0, impl_.buildSplitCycle(cycles_[0], 0, items_));
+      return true;
+    }
+
+    // Starts in arena `to` the cycle after the one in arena `from`, which is
+    // at the stage, as if that one had kept all its rows.
+    bool guess(uint32_t from, uint32_t to) {
+      if (stop_ || cyclesRun_ >= kSplitCycles) return false;
+      const ops::SamplingPolicy policy = samplingPolicy(entry_);
+      if (policy.thinkingCutoff || samplingPenalties(entry_).active()) return false;
+      impl_.useDecodeGroup(from);
+      const uint32_t rows = impl_.laneRows(0).rows;
+      const std::span<const uint32_t> text = entry_.lookup.proposals(rows + kDecodeRows - 1);
+      if (text.size() <= rows || entry_.maxNewTokens - entry_.generatedTokens <= rows + 1 ||
+          std::ranges::any_of(text.first(rows), [&](uint32_t token) { return isStopToken(impl_.geometry, token); }))
+        return false;
+      const auto *tokens = contents<uint32_t>(impl_.decodeArena->all(DecodeTensor::InputTokens), "verify rows");
+      const auto *tree = contents<ops::TreeRow>(impl_.decodeArena->all(DecodeTensor::TreeRows), "verify tree");
+      for (uint32_t row = 1; row < rows; ++row)
+        if (tree[row].parent != row - 1 || tokens[row] != text[row - 1]) return false;
+      std::vector<ModelBatchItem> items = items_;
+      items.front().logicalPosition += rows;
+      items.front().stateCaptures.clear();
+      if (!holdsCycle(items)) return false;
+
+      // The first cycle's commit of its auxiliary state, for all its rows;
+      // its own commit writes it again.
+      SplitCycle &cycle = cycles_[to];
+      const uint32_t kept = (1U << rows) - 1, lane = entry_.stateLane;
+      cycle.graph = impl_.newGraph(GraphSite::DecodeTarget);
+      *contents<uint32_t>(impl_.decodeArena->get(0, DecodeTensor::RetainedRows), "retained rows") = kept;
+      impl_.encodeTargetStateCommit(cycle.graph, std::span<Request *const>(cycles_[from].plan.requests.data(), 1),
+                                    cycles_[from].plan.step);
+
+      // The lane as that commit would leave it, while the guess is built.
+      const QwenLaneMetadata before = impl_.states.metadata(lane);
+      const std::optional<uint32_t> anchor = entry_.pendingToken;
+      const size_t read = entry_.tokens.size();
+      std::vector<uint32_t> chain = entry_.lookupChain;
+      const uint32_t length = entry_.lookupLength;
+      const uint64_t position = items.front().logicalPosition;
+      entry_.tokens.push_back(*anchor);
+      entry_.tokens.insert(entry_.tokens.end(), text.begin(), text.begin() + rows - 1);
+      entry_.pendingToken = text[rows - 1];
+      entry_.generatedTokens += rows;
+      impl_.states.swapDecodeParity(lane, kept);
+      impl_.states.updateLengths(lane, advanceDraftContext(before.lengths, position, position - rows, position, false,
+                                                           impl_.capturesInDecode()));
+      expected_.assign(text.begin(), text.begin() + rows);
+      const metal::Command command = impl_.buildSplitCycle(cycle, to, items, text.subspan(rows));
+      impl_.states.updateLengths(lane, before.lengths);
+      impl_.states.swapDecodeParity(lane, before.pendingPath ? before.pendingPath : 1);
+      if (!before.pendingPath) impl_.states.clearPendingPath(lane);
+      entry_.generatedTokens -= rows;
+      entry_.pendingToken = anchor;
+      entry_.tokens.resize(read);
+      entry_.lookupChain = std::move(chain);
+      entry_.lookupLength = length;
+      submit(to, command);
+      return true;
+    }
+
+    // Commits the cycle and keeps the guess after it only where the lane
+    // went on as it said. A cycle with a guess before or after it teaches no
+    // cost: part of it ran beside another.
+    void commit(uint32_t index) override {
+      SplitCycle &after = cycles_[index ^ 1];
+      const bool guessed = after.stage == SplitStage::Ready;
+      const bool alone = !guessed && !std::exchange(wasGuess_, false);
+      const size_t before = results_.front().outputTokens.size();
+      static constexpr std::array<size_t, 1> kPlace{0};
+      if (impl_.commitSplitCycle(cycles_[index], index, items_, kPlace, results_, output_,
+                                 alone ? std::optional(std::chrono::duration<double>(AwakeClock::now() - begun_).count())
+                                       : std::nullopt))
+        stop_ = ended_ = true;
+      if (!guessed) return;
+      const std::vector<uint32_t> &out = results_.front().outputTokens;
+      const bool kept = !ended_ && entry_.pendingToken == expected_.back() && out.size() - before == expected_.size() &&
+                        std::equal(out.begin() + static_cast<std::ptrdiff_t>(before) + 1, out.end(), expected_.begin());
+      if (kept) {
+        ++cyclesRun_;
+        wasGuess_ = true;
+        entry_.lookupChain.clear();
+      } else {
+        after.stage = SplitStage::Idle;
+        after.reads.reset();
+      }
+    }
+    void letGo() override { items_.clear(); }
+
+    std::vector<ModelBatchItem> items_;
+    Request &entry_;
+    // What the guess expects the cycle before it to select: its rows' tokens
+    // past its anchor, then the next anchor.
+    std::vector<uint32_t> expected_;
+    AwakeClock::time_point begun_{};
+    uint32_t cyclesRun_ = 0;
+    // Whether the cycle at the stage had its guess tried, and whether the
+    // next to commit was one.
+    bool guessed_ = false;
+    bool wasGuess_ = false;
+    bool ended_ = false;
   };
 
   // ---- a stage's passes (a split's Mac holding layers [lo, hi)) ----
@@ -5212,10 +5415,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->dropDraftAhead();
     return impl_->submitInitialSelection(items, std::move(completion));
   }
-  if (impl_->overlapsStage(items) && std::isinf(plan.cycleBoundMilliseconds)) {
+  if (std::isinf(plan.cycleBoundMilliseconds) && impl_->overlapsStage(items) &&
+      (items.size() > 1 || Impl::AheadDecodeTicket::repeats(impl_->request(items.front().requestId)))) {
     impl_->dropDraftAhead();
-    return std::make_unique<Impl::SplitDecodeTicket>(
-        *impl_, items, WorkCount({}, impl_->model.expertStore(), impl_->decodeReads(items)), std::move(completion));
+    WorkCount count({}, impl_->model.expertStore(), impl_->decodeReads(items));
+    if (items.size() == 1)
+      return std::make_unique<Impl::AheadDecodeTicket>(*impl_, items, std::move(count), std::move(completion));
+    return std::make_unique<Impl::SplitDecodeTicket>(*impl_, items, std::move(count), std::move(completion));
   }
   // A cycle that continues the last one's tail finds its draft layers run
   // (encodeDraftAhead); any other waits for that tail before it writes what
