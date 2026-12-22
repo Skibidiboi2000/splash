@@ -1,8 +1,9 @@
 // oQh (FITQ trellis) projections through ops::Linear on the GGUF matrix tile: the input rotation
 // (gguf_rotate_bits_b*), the trellis decode of each 64-input unit in the tile's registers, or in threadgroup memory
-// where its strips stage their weights (Apple9), the K partitions and row groups of the GGUF plans, and the output
-// transform of each 128-column block in the last arrival, against a double CPU reference of FITQ 1.0 sections 6 and 7,
-// a stage at a time: the rotated rows the kernel stored against the reference's rotation, within their bf16
+// where its strips stage their weights (Apple9, the last 8 rows in a fragment of their own and one or two on column
+// sums), the K partitions and row groups of the GGUF plans, and the output transform of each 128-column block in the
+// last arrival, against a double CPU reference of FITQ 1.0 sections 6 and 7, a stage at a time: the rotated rows the
+// kernel stored against the reference's rotation, within their bf16
 // rounding, then the outputs against the reference's of those stored rows, within the rounding of their fp32
 // accumulation. The reference decodes with OqhFixture.hpp's, apart from the kernels' trellis_bytes.
 #include "LinearNumerics.hpp"
@@ -256,6 +257,7 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
       constexpr uint32_t kMostRows = 320, kMostN = 1024, kMostK = 4096, kMostSplits = 8;
       Buffers b{sharedBuffer(backend, kMostRows * kMostK * 2), sharedBuffer(backend, kMostRows * kMostN * 4 + 256),
@@ -269,8 +271,10 @@ int main(int argc, char **argv) {
       double worst = 0;
       const auto run = [&](const std::vector<const Matrix *> &parts, uint32_t rows, const ops::LinearConfig *forced,
                            ops::FloatOutput destination, bool residual, const std::string &label) {
-        worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
-        ++cases;
+        if (test::unlessUnvalidatable(label, [&] {
+              worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
+            }))
+          ++cases;
       };
       const uint32_t codes[] = {TrellisT2, TrellisT2p5, TrellisT3, TrellisT3p5, TrellisT4, TrellisT5, TrellisT6};
       const struct { uint32_t k, n; } shapes[] = {{512, 256}, {2048, 384}, {4096, 256}};
@@ -279,7 +283,8 @@ int main(int argc, char **argv) {
           const Matrix m(backend, code, shape.k, shape.n, 0x1234567u + code * 31 + shape.k);
           const std::string name =
               "T" + std::to_string(code) + " " + std::to_string(shape.n) + "x" + std::to_string(shape.k);
-          for (const uint32_t rows : {1u, 2u, 3u, 16u, 17u, 33u, 64u}) {
+          // The rows of every kernel on either tile (ops::trellisKernelRows), most of them not filling it.
+          for (const uint32_t rows : {1u, 2u, 3u, 9u, 17u, 25u, 33u, 41u, 49u, 64u}) {
             run({&m}, rows, nullptr, ops::FloatOutput::Float32, false, name + " R" + std::to_string(rows));
             run({&m}, rows, nullptr, ops::FloatOutput::BFloat16, rows % 2 == 1,
                 name + " bf16 R" + std::to_string(rows));
@@ -297,7 +302,7 @@ int main(int argc, char **argv) {
           for (uint32_t splits = 1; splits <= kMostSplits; splits *= 2) {
             if (shape.k / 64 < splits * trellis_tile_parts(false)) continue;
             const ops::LinearConfig config{.tile = ops::LinearTile::GgufMatrix, .splits = splits};
-            for (const uint32_t rows : {5u, 48u})
+            for (const uint32_t rows : {2u, 5u, 48u})
               run({&m}, rows, &config, ops::FloatOutput::Float32, false,
                   name + " S" + std::to_string(splits) + " R" + std::to_string(rows));
           }
@@ -340,8 +345,8 @@ int main(int argc, char **argv) {
         require(refused, "an oQh plan of the matrix tile past a decode tile's rows, or of a split prefill tile");
       }
       std::cout << "trellis-linear: " << cases
-                << " projections on the matrix and prefill tiles PASS, the largest error " << std::setprecision(2)
-                << worst << " of its fp32 accumulation bound\n";
+                << " projections on the matrix and prefill tiles " << splash::test::passed() << ", the largest error "
+                << std::setprecision(2) << worst << " of its fp32 accumulation bound\n";
     } catch (const std::exception &e) {
       std::cerr << "trellis-linear: FAIL: " << e.what() << '\n';
       return 1;

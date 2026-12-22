@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 
 #include "GgufFormatReference.hpp"
+#include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "TestGguf.hpp"
 #include "model/GgufFile.hpp"
@@ -106,10 +107,12 @@ inline void check(bool ok, const std::string &what) {
   failures += !ok;
 }
 
-// Runs one group of checks; an exception fails the group, not the rest.
+// Runs one group of checks; an exception fails the group, not the rest, and
+// a group whose pipeline shader validation cannot compile is skipped
+// (splash::test::unlessUnvalidatable).
 template <class F> void guarded(const std::string &what, F run) {
   try {
-    run();
+    splash::test::unlessUnvalidatable(what, run);
   } catch (const std::exception &error) {
     check(false, what + ": " + error.what());
   }
@@ -584,7 +587,7 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
   key("attention.value_length", g.attentionHeadDimension);
   if (hybrid) key("rope.dimension_count", 2 * g.rotaryPairs);
   keys.push_back(test_gguf::float32Key(arch + ".rope.freq_base", g.rotaryTheta));
-  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon", 1e-6F));
+  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon", float(g.rmsEpsilon)));
   if (hybrid) {
     key("full_attention_interval", g.fullAttentionPeriod);
     key("ssm.conv_kernel", model::kGdnConvolutionTaps);

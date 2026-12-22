@@ -37,6 +37,17 @@ public:
   TargetImages(const TargetImages &) = delete;
   TargetImages &operator=(const TargetImages &) = delete;
 
+  // Asks each image opened after it to hold its Q4_K metadata as one F32
+  // scale and min term a block (WeightFile::uniformQ4K) where every
+  // block_q4_K of the image repeats one 6-bit scale and one 6-bit min over
+  // its eight sub-blocks; an image with a block that does not stays Q4_K as
+  // written (loadImage). Only a family whose checkpoint stores one scale and
+  // zero point a block asks: Muse Glimmer's packed INT4, and the Q4_K GGUF
+  // its converter writes of it block for block (GgufPreparation.cpp
+  // fractionalBlock). Another family's Q4_K gives each sub-block its own
+  // scale and min, which the test would only refuse.
+  void tryUniformQ4K() noexcept { uniformQ4K_ = true; }
+
   // The images begin with the layers this Mac holds, `heldLayers_` of them
   // from trunk layer `layerBase_` (a Mac that runs alone holds them all:
   // GgufTargetPlan::layerLo/layerHi), then the head's, the embedding's and
@@ -118,7 +129,7 @@ protected:
 
 private:
   [[nodiscard]] WeightFile open(size_t index) {
-    return loadImage(backend_, weightImages_, "target/", {images_, &(*images_)[index]}, checkUnchanged_);
+    return loadImage(backend_, weightImages_, "target/", {images_, &(*images_)[index]}, checkUnchanged_, uniformQ4K_);
   }
 
   metal::MetalBackend &backend_;
@@ -127,6 +138,7 @@ private:
   std::function<void()> checkUnchanged_;
   // The trunk's first MoE layer, and the layers this Mac holds: its first,
   // `layerBase_`, and how many, `heldLayers_`.
+  bool uniformQ4K_ = false;
   uint32_t firstMoeLayer_ = 0;
   uint32_t layerBase_ = 0, heldLayers_ = 0;
   SparseRowStoreOptions table_;
