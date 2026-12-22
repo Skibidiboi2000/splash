@@ -1,11 +1,14 @@
 #pragma once
 
+#include "metal/abi/VerifyTree.h"
 #include "model/ModelFactory.hpp"
+#include "model/SplitWire.hpp"
 #include "model/VerifyBudget.hpp"
 
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace splash::model {
@@ -73,12 +76,17 @@ public:
   [[nodiscard]] uint32_t prefillTailAlignment() const noexcept override;
   void end(uint64_t requestId) override;
 
-  // A stage's pass (a split's lo > 0): one command over this Mac's layers for
-  // the head's sequence `seq`, at `pos` with `rows` rows, whose state the
-  // target's stage hooks copy in and out. `is_prefill` says whether it is a
-  // prompt chunk (the rows' history is written) or a decode step, whose
-  // layout (its lane cap, tree rows and lane rows) the wire carried.
-  void runStagePass(int seq, int pos, uint32_t rows, bool is_prefill, uint32_t lane_cap = 0);
+  // A stage's prompt chunk (a split's lo > 0): one command over this Mac's
+  // layers for the head's sequence `seq`, at `pos` with `rows` rows, whose
+  // state the target's stage hooks copy in and out.
+  void runStagePass(int seq, int pos, uint32_t rows);
+  // A stage's decode step over the lanes the wire carried (the tree rows and
+  // each lane's sequence, position and rows), `rows` rows in all, each lane
+  // of at most `lane_cap`; then the head's commit of the lanes' accepted
+  // paths.
+  void runStageDecode(std::span<const split::StageLane> lanes, std::span<const SplashTreeRow> tree, uint32_t rows,
+                      uint32_t lane_cap);
+  void commitStage(std::span<const uint32_t> retainedRows);
   // The head's handshake and messages on `fd` (a stage's serveStage), and the
   // rows one carries: the row size comes from the target.
   int serveStage(int fd) override;
@@ -116,6 +124,10 @@ private:
   [[nodiscard]] std::unique_ptr<ModelBatchTicket>
   decodeAsync(const BatchPlan &plan, std::span<const ModelBatchItem> items,
               std::function<void()> completion);
+
+  // The head's sequence as a request of this stage, its rows from position 0
+  // to `end`: one the stage has not seen yet is begun.
+  void beginStageRequest(uint64_t requestId, size_t end);
 
   friend class RuntimeInstrumentation;
   struct Impl;

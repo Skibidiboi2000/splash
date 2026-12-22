@@ -197,6 +197,9 @@ struct RuntimeGeometry final {
           .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
           .lanesPastChunk = 1,
           .lanes = geometry.target.lanes,
+          .prefillLanes = geometry.target.heldLo() || geometry.target.heldHi() != geometry.target.layers
+                              ? 1u
+                              : std::numeric_limits<uint32_t>::max(),
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts,
           .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};

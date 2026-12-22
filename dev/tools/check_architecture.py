@@ -441,8 +441,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # passed with its plan (RuntimeResources::create). 36,876 adds 98 for the
 # merged split's stage control channel and the protocol 2 capture spans.
 # 36,884 adds 8 for a split's pass, stage compute and in-flight counters
-# (EngineSnapshot, reported under metrics).
-ENGINE_LINE_BUDGET = 36_884
+# (EngineSnapshot, reported under metrics). 36,885 adds 1 net for a split head's
+# cache, which restores no prefix, against the split's single lane lifted.
+ENGINE_LINE_BUDGET = 36_885
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -844,10 +844,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   std::array<std::array<uint64_t, 2>, 2> arenaBytes{}, spillArenaBytes{};
   // The arenas' lanes, the start's (the default's where a start compares what
   // its lanes cost, below), and the target's geometry that plans them.
-  // A split serves one request at a time: its passes are one lane's (a
-  // decode step's rows over the ring, its commit the first lane's), so its
-  // arenas plan one lane.
-  uint32_t lanes = config.splitLo || config.splitHi || !config.splitPeer.empty() ? 1u : config.lanes;
+  uint32_t lanes = config.lanes;
   model::QwenTargetGeometry plannedTarget;
   // The room for active KV, which only a target whose KV may spill plans
   // with: until the tier's files open, what the volume they will take
@@ -1448,6 +1445,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // stage's [splitHi, every layer). The stage answers with its record.
     std::shared_ptr<model::SocketRemote> split_remote;
     if (!config.splitPeer.empty()) {
+      cache->disableReuse();
       const size_t colon = config.splitPeer.rfind(':');
       split_remote = std::make_shared<model::SocketRemote>();
       const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),

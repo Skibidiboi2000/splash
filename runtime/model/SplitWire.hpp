@@ -18,9 +18,12 @@
 namespace splash::model::split {
 
 inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
-// Version 2 sends capture layer ids and row spans separately; version 1
-// carried at most two capture ids in header words and one row run per layer.
-inline constexpr uint16_t kWireProto = 2;
+// Version 3 sends a decode step's lanes (each its sequence, position and
+// rows) and the accepted paths of all of them in one commit; version 2 sent
+// one lane's layout and a commit a lane. Version 2 sent capture layer ids and
+// row spans separately; version 1 carried at most two capture ids in header
+// words and one row run per layer.
+inline constexpr uint16_t kWireProto = 3;
 
 // A pass's op is its kind; the rest are the head's control messages.
 enum Op : uint16_t {
@@ -38,8 +41,9 @@ enum Op : uint16_t {
   kFlush = 17,
   kRope = 18,
   kPing = 19,
-  // The head's acceptance of a decode step: the rows its path retained (a
-  // mask, header a), which the stage's commit writes.
+  // The head's acceptance of a decode step: the rows each of its lanes'
+  // paths retained (a mask a lane, `rows` of them in the payload), which the
+  // stage's commit writes.
   kCommit = 20,
 };
 inline constexpr uint16_t kFail = 1; // a header's flag: the stage could not do it
@@ -68,6 +72,17 @@ struct CaptureSpan {
   uint32_t rows = 0;
 };
 static_assert(sizeof(CaptureSpan) == 12, "a capture span is three words");
+
+// A decode step's lane on the wire: the stage's sequence of its request, the
+// position of its first row, and its rows' place among the step's packed rows
+// (SplashLaneRows). A pass's header `b` counts them.
+struct StageLane {
+  uint32_t seq = 0;
+  uint32_t pos = 0;
+  uint32_t first = 0;
+  uint32_t rows = 0;
+};
+static_assert(sizeof(StageLane) == 16, "a stage lane is four words");
 
 // Exactly n bytes, or fewer at the end.
 inline bool readExact(int fd, void *data, size_t n) {

@@ -295,6 +295,10 @@ struct QwenTargetImageRows final {
 // (ops::LayoutRows), and only a prompt's helpers read them.
 struct QwenTargetPrefillSequence final {
   uint32_t lane = 0;
+  // The sequence of its request on the Macs of a layer split that run the
+  // layers after the head's: the request's state lane, as the stages key
+  // their KV and state by it.
+  uint32_t stage = 0;
   uint32_t rowBegin = 0;
   uint32_t rows = 0;
   std::span<const uint32_t> tokens;

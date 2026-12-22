@@ -545,6 +545,8 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
   // The rows' first logical position: the chunk's committed tokens (a
   // sequence's rowBegin is its offset in the chunk, not its position).
   const int pos = step.chunks.empty() ? 0 : static_cast<int>(step.chunks.front().committed_tokens);
+  // A prompt chunk is one request's: its stage sequence.
+  const int seq = !step.decode && !step.sequences.empty() ? static_cast<int>(step.sequences.front().stage) : 0;
   const int n_pend = step.decode ? static_cast<int>(step.decode->step.rows) : 0;
   // A decode step's layout: its lane cap and the rows' tree and lane layout,
   // which the draft's selector wrote on the device, for the stage's kernels.
@@ -552,7 +554,16 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
   const metal::MetalBuffer tree = step.decode ? step.decode->tree : metal::MetalBuffer{};
   const metal::MetalBuffer laneRows = step.decode ? step.buffers.laneRows : metal::MetalBuffer{};
   const size_t tree_bytes = step.decode ? size_t(rows) * sizeof(SplashTreeRow) : 0;
-  const size_t layout_bytes = tree_bytes + (step.decode ? sizeof(SplashLaneRows) : 0);
+  // A decode step's lanes: each its stage sequence and first row's position,
+  // and its rows' place among the step's, which the draft's selector wrote on
+  // the device (the lane rows, in lane order).
+  const int lanes = step.decode ? static_cast<int>(step.decode->step.lanes) : 0;
+  std::vector<uint32_t> lane_seqs, lane_positions;
+  for (int lane = 0; lane < lanes; ++lane) {
+    lane_seqs.push_back(step.sequences[size_t(lane)].stage);
+    lane_positions.push_back(static_cast<uint32_t>(step.chunks[size_t(lane)].committed_tokens));
+  }
+  const size_t layout_bytes = tree_bytes + size_t(lanes) * sizeof(split::StageLane);
   step.graph.signal(event, value);
   // The host step runs while the GPU is held at the wait: its work waits for
   // the GPU's own signal (the event's notify), then does the hop, and the
@@ -594,9 +605,9 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
   const size_t capture_row = size_t(geometry_.hiddenSize) * sizeof(uint16_t);
   const size_t captures_row_width = size_t(geometry_.capturedHiddenSize()) * sizeof(uint16_t);
   void *captures = captured.contents();
-  step.graph.host([event, value, remote, kind, pos, rows, n_pend, lane_cap, tree, laneRows, tree_bytes,
-                   layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots, capture_spans, captures,
-                   capture_row, captures_row_width] {
+  step.graph.host([event, value, remote, kind, seq, pos, rows, n_pend, lane_cap, lanes, lane_seqs, lane_positions,
+                   tree, laneRows, tree_bytes, layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots,
+                   capture_spans, captures, capture_row, captures_row_width] {
     std::mutex mutex;
     std::condition_variable reached;
     bool signaled = false;
@@ -611,8 +622,14 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
     }
     std::vector<uint8_t> layout(layout_bytes);
     if (tree_bytes) std::memcpy(layout.data(), tree.contents(), tree_bytes);
-    if (layout_bytes > tree_bytes) std::memcpy(layout.data() + tree_bytes, laneRows.contents(), sizeof(SplashLaneRows));
-    if (!remote->pass(kind, 0, pos, rows, n_pend, lane_cap, layout.data(), layout.size(), x, y, inj, xb, yb, ib,
+    for (int lane = 0; lane < lanes; ++lane) {
+      SplashLaneRows span{};
+      std::memcpy(&span, static_cast<const uint8_t *>(laneRows.contents()) + size_t(lane) * sizeof span, sizeof span);
+      const split::StageLane entry{lane_seqs[size_t(lane)], lane_positions[size_t(lane)], span.first, span.rows};
+      std::memcpy(layout.data() + tree_bytes + size_t(lane) * sizeof entry, &entry, sizeof entry);
+    }
+    if (!remote->pass(kind, seq, pos, rows, n_pend, lane_cap, lanes, layout.data(), layout.size(), x, y, inj, xb, yb,
+                      ib,
                       capture_layers, capture_slots, capture_spans, captures, capture_row, captures_row_width))
       std::fprintf(stderr, "HOP-FAIL %s\n", remote->lost().c_str());
   });

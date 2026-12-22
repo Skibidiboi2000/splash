@@ -162,8 +162,9 @@ bool SocketRemote::exchange(const split::Header &sent, const void *payload, void
   return !(answer.flags & split::kFail);
 }
 
-bool SocketRemote::passLocked(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
-                              size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+bool SocketRemote::passLocked(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, int lanes,
+                              const void *layout, size_t layout_bytes, void *x, void *y, void *inj, size_t xb,
+                              size_t yb, size_t ib,
                               std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
                               std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
                               size_t captures_row_width) {
@@ -175,7 +176,7 @@ bool SocketRemote::passLocked(split::Op kind, int seq, int pos, int rows, int n_
   h.rows = rows;
   h.n_pend = n_pend;
   h.a = lane_cap;
-  h.b = 0;
+  h.b = lanes;
   h.id = next_id_++;
   // The rows as they are, in one payload: x, then y, then inj, a decode step's
   // layout (its tree rows and lane rows), then the capture layers' trunk ids
@@ -314,7 +315,7 @@ void SocketRemote::asyncLoop() {
   }
 }
 
-uint32_t SocketRemote::postPass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap,
+uint32_t SocketRemote::postPass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, int lanes,
                                 const void *layout, size_t layout_bytes, const void *x, const void *y,
                                 const void *inj, size_t xb, size_t yb, size_t ib,
                                 std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
@@ -333,7 +334,7 @@ uint32_t SocketRemote::postPass(split::Op kind, int seq, int pos, int rows, int 
   job->request.rows = rows;
   job->request.n_pend = n_pend;
   job->request.a = lane_cap;
-  job->request.b = 0;
+  job->request.b = lanes;
   job->request.pad[0] = uint32_t(capture_layers.size());
   job->request.pad[1] = uint32_t(capture_spans.size());
 
@@ -422,8 +423,9 @@ bool SocketRemote::waitPass(uint32_t id, void *x, void *y, void *inj, size_t, si
   return true;
 }
 
-bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, const void *layout,
-                        size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
+bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, int lanes,
+                        const void *layout, size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb,
+                        size_t ib,
                         std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
                         std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
                         size_t captures_row_width) {
@@ -432,7 +434,7 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
   lock.unlock();
   // Keep the original synchronous path exactly as it was; async jobs never
   // share the socket with it.
-  return passLocked(kind, seq, pos, rows, n_pend, lane_cap, layout, layout_bytes, x, y, inj, xb, yb, ib,
+  return passLocked(kind, seq, pos, rows, n_pend, lane_cap, lanes, layout, layout_bytes, x, y, inj, xb, yb, ib,
                     capture_layers, capture_slots, capture_spans, captures, capture_row, captures_row_width);
 }
 
@@ -472,6 +474,32 @@ int SocketRemote::control(split::Op op, int seq, int pos, int n_pend, int a, int
     return answer.a;
   default:
     return 0;
+  }
+}
+
+void SocketRemote::commit(std::span<const uint32_t> retainedRows) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  split::Header h;
+  h.op = split::kCommit;
+  h.seq = -1;
+  h.rows = int(retainedRows.size());
+  h.id = next_id_++;
+  if (!lost_.empty() || fd_ < 0) return;
+  if (!split::writeMessage(fd_, h, retainedRows.data(), retainedRows.size() * sizeof(uint32_t))) {
+    lost_ = "the stage stopped answering (the connection failed)";
+    return;
+  }
+  split::Header answer;
+  if (!split::readHeader(fd_, &answer)) {
+    lost_ = "the stage stopped answering (the connection ended)";
+    return;
+  }
+  if (answer.flags & split::kFail) {
+    // The ring answers in order: a failed message's payload is read and
+    // dropped, or the next message would read it as its header.
+    std::vector<uint8_t> drop(size_t(answer.bytes));
+    if (!drop.empty() && !split::readExact(fd_, drop.data(), drop.size()))
+      lost_ = "the stage stopped answering (the connection ended)";
   }
 }
 

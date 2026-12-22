@@ -682,7 +682,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   };
   std::vector<Lane> members{leader};
   for (auto view = ready.begin() + 1; view != ready.end(); ++view) {
-    if (view->request->spec.priority != tier || lanes.size() == config_.limits.lanes)
+    if (view->request->spec.priority != tier || lanes.size() >= std::min(config_.limits.lanes, config_.limits.prefillLanes))
       break;
     // A lane that runs in passes joins only a command that does.
     if (groups(*view) && !group)

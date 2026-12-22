@@ -1765,6 +1765,13 @@ def _native_command(
     # head's is from layer 0 to its first stage's first layer, which the
     # stage answered (args.split_hi).
     split_lo = args.split_lo if args.stage else 0
+    if (args.stage or args.split) and getattr(args, "ple_memory", None) == "off":
+        # The PLE table, 14 GB of Qwen4-35B-A3B's Q5_K_M, held whole takes the
+        # memory the split's routed experts need: they then stream from the SSD.
+        print_status(
+            "Split · --ple-memory off keeps the PLE table in memory, which can leave "
+            "this Mac's routed experts streaming from the SSD; auto streams the table instead"
+        )
     command = [
         args.binary,
         "stage-native" if args.stage else "serve-native",

@@ -118,7 +118,7 @@ int main() {
     // A pass of 2 rows: x 8 bytes, y 4 and inj 2 a row.
     std::vector<uint8_t> x(16, 1), y(8, 2), inj(4, 3);
     const bool ran = remote.pass(splash::model::split::kStep, /*seq=*/1, /*pos=*/0, /*rows=*/2,
-                                 /*n_pend=*/0, /*lane_cap=*/2, /*layout=*/nullptr, /*layout_bytes=*/0,
+                                 /*n_pend=*/0, /*lane_cap=*/2, /*lanes=*/1, /*layout=*/nullptr, /*layout_bytes=*/0,
                                  x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(),
                                  /*capture_layers=*/{}, /*capture_slots=*/{}, /*capture_spans=*/{},
                                  /*captures=*/nullptr, /*capture_row=*/0, /*captures_row_width=*/0);
@@ -143,7 +143,7 @@ int main() {
     std::vector<uint8_t> x1(4, 0), y1(4, 0), inj1(4, 0);
     std::vector<uint8_t> x2(4, 0), y2(4, 0), inj2(4, 0);
     const auto post = [&](std::vector<uint8_t> &x, std::vector<uint8_t> &y, std::vector<uint8_t> &inj) {
-      return remote.postPass(splash::model::split::kStep, 1, 0, 2, 0, 2, nullptr, 0,
+      return remote.postPass(splash::model::split::kStep, 1, 0, 2, 0, 2, 1, nullptr, 0,
                              x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(),
                              {}, {}, {}, 0, 0);
     };
@@ -167,7 +167,7 @@ int main() {
   reverse.join();
   ::close(fds[1]);
 
-  expect(splash::model::split::kWireProto == 2, "the C++ split wire is protocol 2");
+  expect(splash::model::split::kWireProto == 3, "the C++ split wire is protocol 3");
   if (failures == 0) std::printf("split-remote: PASS\n");
   return failures == 0 ? 0 : 1;
 }
