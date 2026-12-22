@@ -549,9 +549,6 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
 // host step waits for that on the CPU, sends the rows' state to the stages
 // and writes theirs back into the same buffers.
 void Qwen4ExpTarget::addHop(PrefillStep &step) const {
-  if (!hopEvent_) hopEvent_ = backend_.newSharedEvent();
-  const uint64_t value = ++hopValue_;
-  const metal::SharedEvent event = hopEvent_;
   const std::shared_ptr<Remote> remote = remote_;
   void *x = step.scratch.streams.contents();
   void *y = step.scratch.branch.contents();
@@ -583,12 +580,6 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
     lane_positions.push_back(static_cast<uint32_t>(step.chunks[size_t(lane)].committed_tokens));
   }
   const size_t layout_bytes = tree_bytes + size_t(lanes) * sizeof(split::StageLane);
-  step.graph.signal(event, value);
-  // The host step runs while the GPU is held at the wait: its work waits for
-  // the GPU's own signal (the event's notify), then does the hop, and the
-  // dispatches after it (the reply's) wait for the work to return. This
-  // milestone serves one request at a time on a split, so the head's sequence
-  // is the first lane's (0), at its position.
   // The draft's captures of the stages' layers: their slots' rows, the head's
   // own capture buffer's, which the hop fills back. A Qwen4 draft reads the
   // mix the layer after an id reads (draftReadsNextMix), so id `d` is
@@ -628,21 +619,9 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
   // nothing: the stage's answer is empty, so the head need not wait for it.
   const bool quiet =
       !step.decode && capture_spans.empty() && std::ranges::none_of(step.sequences, &QwenTargetPrefillSequence::readsFinal);
-  step.graph.host([event, value, remote, kind, seq, pos, rows, n_pend, lane_cap, lanes, lane_seqs, lane_positions,
-                   tree, laneRows, tree_bytes, layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots,
-                   capture_spans, captures, capture_row, captures_row_width, quiet] {
-    std::mutex mutex;
-    std::condition_variable reached;
-    bool signaled = false;
-    event.notify(value, [&mutex, &reached, &signaled] {
-      std::lock_guard<std::mutex> lock(mutex);
-      signaled = true;
-      reached.notify_all();
-    });
-    {
-      std::unique_lock<std::mutex> lock(mutex);
-      reached.wait(lock, [&signaled] { return signaled; });
-    }
+  const auto exchange = [remote, kind, seq, pos, rows, n_pend, lane_cap, lanes, lane_seqs, lane_positions, tree,
+                         laneRows, tree_bytes, layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots,
+                         capture_spans, captures, capture_row, captures_row_width, quiet] {
     if (quiet) {
       if (!remote->postChunk(seq, pos, rows, x, y, inj, xb, yb, ib))
         std::fprintf(stderr, "HOP-FAIL %s\n", remote->lost().c_str());
@@ -660,6 +639,32 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
                       ib,
                       capture_layers, capture_slots, capture_spans, captures, capture_row, captures_row_width))
       std::fprintf(stderr, "HOP-FAIL %s\n", remote->lost().c_str());
+  };
+  if (step.decode && decodeHop_) {
+    *decodeHop_ = {step.graph.cut(), exchange};
+    return;
+  }
+  // The host step runs while the GPU is held at the wait: its work waits for
+  // the GPU's own signal (the event's notify), then does the hop, and the
+  // dispatches after it (the reply's) wait for the work to return.
+  if (!hopEvent_) hopEvent_ = backend_.newSharedEvent();
+  const uint64_t value = ++hopValue_;
+  const metal::SharedEvent event = hopEvent_;
+  step.graph.signal(event, value);
+  step.graph.host([event, value, exchange] {
+    std::mutex mutex;
+    std::condition_variable reached;
+    bool signaled = false;
+    event.notify(value, [&mutex, &reached, &signaled] {
+      std::lock_guard<std::mutex> lock(mutex);
+      signaled = true;
+      reached.notify_all();
+    });
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      reached.wait(lock, [&signaled] { return signaled; });
+    }
+    exchange();
   });
 }
 

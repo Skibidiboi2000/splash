@@ -123,7 +123,9 @@ public:
   // there: at construction, and again once their memory came back
   // (QwenTarget::scratchBuffers, writeScratchConstants).
   [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const;
-  void writeConstants() const;
+  void writeConstants();
+  // The group of lanes whose scratch the decode steps prepared and built from here on use.
+  void useDecodeGroup(uint32_t group) { decode_ = decodes_.at(group); }
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Qwen4Scratch prefillScratch(uint32_t index) const;
@@ -215,6 +217,8 @@ private:
   // decodePriorOffset_.
   metal::MetalBuffer prefill_;
   metal::MetalBuffer decode_;
+  // The decode scratch of each group of lanes (QwenTargetGeometry::decodeGroups), of which decode_ is the one in use.
+  std::vector<metal::MetalBuffer> decodes_;
   std::vector<Placed> prefillTensors_;
   std::vector<Placed> decodeTensors_;
   uint64_t prefillBlocksOffset_ = 0;

@@ -446,6 +446,7 @@ public:
         throw std::invalid_argument("page_table_too_short");
       }
       Request &state = requests.at(item.requestId);
+      decodePages.push_back(static_cast<uint32_t>(item.pageTable.size()));
       const uint32_t limit = outputLimits.at(item.requestId);
       if (plan.decodeStage == DecodeStage::ApplyInitialMask) {
         // Selects the first token under its mask and drafts nothing.
@@ -574,6 +575,10 @@ public:
         }
       }
       ticket = std::make_unique<MaskOverlapTicket>(overlap, std::move(results));
+    } else if (plan.kind == WorkKind::Decode && outputControl) {
+      // A ticket of several cycles, which the test feeds its output and ends.
+      ++outputTickets;
+      ticket = std::make_unique<OutputTicket>(decode(plan, items), outputControl);
     } else if (plan.kind == WorkKind::Decode && holdDecodeUntil) {
       heldCompletion = std::move(completion);
       ticket = std::make_unique<HeldTicket>(decode(plan, items), holdDecodeUntil,
@@ -613,6 +618,7 @@ public:
             .streamsWeights = streamedExperts};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
+  uint32_t decodeCycles() const noexcept override { return cyclesPerTicket; }
   bool lendPrefill = false;
   struct Borrowed final : StateReservation {};
   uint64_t borrower = 0;
@@ -1019,6 +1025,12 @@ public:
   // 42, which the first decode step's tokens start with.
   bool firstTokens = false;
   std::shared_ptr<std::atomic<bool>> holdDecodeUntil;
+  // With it, each decode is a ticket of several cycles the test drives
+  // (OutputTicket), and how many cycles such a ticket runs.
+  std::shared_ptr<OutputControl> outputControl;
+  uint32_t cyclesPerTicket = 1;
+  // The tickets of several cycles the model made.
+  uint32_t outputTickets = 0;
   std::shared_ptr<std::atomic<bool>> holdPrefillUntil;
   // Set, each prefill command is two: the first runs until the flag is
   // true, and the engine's advance() then runs the second (StagedTicket).
@@ -1057,6 +1069,8 @@ public:
   uint32_t splitRows = 0;
   // The tokens a decode step emits.
   uint32_t decodeTokens = 1;
+  // The page table entries of each decode item, in order of submission.
+  std::vector<uint32_t> decodePages;
   // The masks the model took.
   uint32_t providedMasks = 0;
   // Requests whose floor of the hot block cache is refused, and those whose

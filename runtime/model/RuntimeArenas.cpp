@@ -442,7 +442,8 @@ uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, uint32_t pages) {
 
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                            const ops::ExecutionPlans &operators) {
-  return checkedAdd(decodeArenaBytes(geometry, operators),
+  return checkedAdd(checkedMultiply(decodeArenaBytes(geometry, operators), geometry.target.decodeGroups(),
+                                    "decode arenas"),
                     geometry.targetScratch(operators).decode,
                     "decode scratch");
 }

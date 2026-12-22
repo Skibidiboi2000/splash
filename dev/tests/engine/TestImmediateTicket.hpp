@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -88,6 +89,45 @@ private:
   std::vector<ModelStepResult> results_;
   std::shared_ptr<std::atomic<bool>> ready_;
   double wallMilliseconds_ = 0.0;
+};
+
+// The state of an OutputTicket: the outputs it has not handed out yet,
+// whether it may end, and how often the engine asked it to end.
+struct OutputControl final {
+  std::vector<ModelOutput> queued;
+  // The tokens a request's final result commits, when a test sets them.
+  std::unordered_map<uint64_t, std::vector<uint32_t>> committed;
+  bool ready = false;
+  uint32_t finishSoonCalls = 0;
+};
+
+// A command of several decode cycles: it hands the test's outputs to the
+// engine as it runs (takeOutput) and completes when the test says so.
+class OutputTicket final : public ModelBatchTicket {
+public:
+  OutputTicket(std::vector<ModelStepResult> results, std::shared_ptr<OutputControl> control)
+      : results_(std::move(results)), control_(std::move(control)) {}
+
+  [[nodiscard]] std::vector<ModelOutput> takeOutput() override {
+    std::vector<ModelOutput> output;
+    output.swap(control_->queued);
+    return output;
+  }
+  void finishSoon() noexcept override { ++control_->finishSoonCalls; }
+  [[nodiscard]] bool ready() const noexcept override { return control_->ready; }
+  [[nodiscard]] std::vector<ModelStepResult> wait() override {
+    for (ModelStepResult &result : results_) {
+      const auto found = control_->committed.find(result.requestId);
+      if (found != control_->committed.end())
+        result.outputTokens = found->second;
+    }
+    return std::move(results_);
+  }
+  [[nodiscard]] model::CommandSample sample() const noexcept override { return {.wallMilliseconds = 1.0}; }
+
+private:
+  std::vector<ModelStepResult> results_;
+  std::shared_ptr<OutputControl> control_;
 };
 
 // A command of two, as a prefill command whose images are encoded ahead of

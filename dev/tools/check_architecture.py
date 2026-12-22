@@ -237,7 +237,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # and host wait, the stage's control channel, passes and lanes (protocol 3),
 # a split's counters, and a head's cache that restores no prefix
 # (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md).
-ENGINE_LINE_BUDGET = 37_720
+# 37,766 adds 46 for tickets of several decode cycles, which a split's head
+# runs beside its stage: their output as it comes, their early end, and the
+# KV of their rows.
+ENGINE_LINE_BUDGET = 37_766
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

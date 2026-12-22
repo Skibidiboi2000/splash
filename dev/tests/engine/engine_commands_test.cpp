@@ -1764,6 +1764,87 @@ void testAGpuShareChangeEndsThePause() {
                   "the GPU share must be from 50 to 100 percent", "a GPU share outside 50 to 100 percent was taken");
 }
 
+// A ticket of several cycles hands the client its output as it goes
+// (takeOutput), in order; the final result sends only the rest, no token
+// twice and none lost, a first token the prefill sent too.
+void testEarlyOutputReachesTheClientOnce() {
+  for (const bool firstToken : {false, true}) {
+    test::EngineHarness h({.pages = 64});
+    h.model.firstTokens = firstToken;
+    auto control = std::make_shared<test::OutputControl>();
+    h.model.outputControl = control;
+    h.engine.submit(h.request(1, std::vector<uint32_t>(100, 7)));
+    h.runUntil([&] { return h.model.outputTickets == 1; }, "the decode did not start");
+    const std::vector<uint32_t> early = firstToken ? std::vector<uint32_t>{42, 43, 44}
+                                                  : std::vector<uint32_t>{43, 44};
+    control->queued.push_back({1, early});
+    h.runUntil([&] { return h.events.emitted == early.size(); },
+               "a cycle's output did not reach the client while the ticket ran");
+    control->committed[1] = firstToken ? std::vector<uint32_t>{42, 43, 44, 45}
+                                      : std::vector<uint32_t>{43, 44, 45};
+    control->ready = true;
+    h.runUntilIdle();
+    require(h.events.outputs.at(1) == control->committed.at(1),
+            "the client got a token twice or lost one");
+  }
+}
+
+// A ticket of several cycles is asked to end early when another request
+// waits, and not while its own requests are the only ones.
+void testASecondRequestAsksTheTicketToEnd() {
+  test::EngineHarness h({.pages = 64});
+  auto control = std::make_shared<test::OutputControl>();
+  h.model.outputControl = control;
+  h.engine.submit(h.request(1, std::vector<uint32_t>(100, 7)));
+  h.runUntil([&] { return h.model.outputTickets == 1; }, "the decode did not start");
+  require(control->finishSoonCalls == 0, "a ticket alone was asked to end");
+  h.engine.submit(h.request(2, std::vector<uint32_t>(50, 8)));
+  h.advanceTo(h.now() + 1);
+  static_cast<void>(h.tick());
+  require(control->finishSoonCalls == 1,
+          "a request waiting behind the ticket did not ask it to end");
+  control->ready = true;
+  h.runUntilIdle();
+}
+
+// A request cancelled while its ticket of several cycles runs gets no more
+// output, and the engine ends it when the ticket ends.
+void testACancelledRequestGetsNoMoreOutput() {
+  test::EngineHarness h({.pages = 64});
+  auto control = std::make_shared<test::OutputControl>();
+  h.model.outputControl = control;
+  h.engine.submit(h.request(1, std::vector<uint32_t>(100, 7)));
+  h.runUntil([&] { return h.model.outputTickets == 1; }, "the decode did not start");
+  control->queued.push_back({1, {100}});
+  h.runUntil([&] { return h.events.emitted == 1; }, "a cycle's output did not reach the client");
+  h.engine.cancel(1, h.now());
+  control->queued.push_back({1, {101}});
+  control->committed[1] = {100, 101};
+  control->ready = true;
+  h.runUntilIdle();
+  require(h.engine.snapshot().cancelled == 1 && h.events.outputs.at(1) == std::vector<uint32_t>{100},
+          "a cancelled request got another token, or did not end with its ticket");
+}
+
+// A ticket of n cycles gives its lane KV for n verify blocks, no more than its
+// last cycle would take near the output limit.
+void testDecodeCyclesReserveTheirRows() {
+  for (const uint32_t limit : {100u, 40u}) {
+    test::EngineHarness h({.pages = 512});
+    h.model.cyclesPerTicket = 4;
+    h.model.decodeFinishes = false;
+    EngineRequest value = h.request(1, std::vector<uint32_t>(100, 7));
+    value.maxNewTokens = limit;
+    h.engine.submit(std::move(value));
+    h.runUntil([&] { return !h.model.decodePages.empty(); }, "the decode did not run");
+    const uint64_t held = 100, rows = model::ExecutionLimits::targetVerifyRows;
+    const uint64_t end = std::max(held + rows, std::min(held + 4 * rows, held + limit + rows - 1));
+    require(h.model.decodePages.front() == (end + engine::KvCache::pageTokens - 1) / engine::KvCache::pageTokens,
+            "a lane of four cycles was given the wrong number of KV pages");
+    h.runUntilIdle();
+  }
+}
+
 } // namespace
 
 std::span<const test::TestCase> commandsTests() {
@@ -1818,6 +1899,10 @@ std::span<const test::TestCase> commandsTests() {
       {"testAnIdleEnginePaysWhatItsCommandsOwed", testAnIdleEnginePaysWhatItsCommandsOwed},
       {"testAWholeGpuShareNeverWaits", testAWholeGpuShareNeverWaits},
       {"testAGpuShareChangeEndsThePause", testAGpuShareChangeEndsThePause},
+      {"testEarlyOutputReachesTheClientOnce", testEarlyOutputReachesTheClientOnce},
+      {"testASecondRequestAsksTheTicketToEnd", testASecondRequestAsksTheTicketToEnd},
+      {"testACancelledRequestGetsNoMoreOutput", testACancelledRequestGetsNoMoreOutput},
+      {"testDecodeCyclesReserveTheirRows", testDecodeCyclesReserveTheirRows},
   };
   return kTests;
 }

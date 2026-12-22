@@ -378,6 +378,33 @@ bool Engine::tick(double now) {
       request(asked.requestId).maskRequestedMilliseconds = now;
       progressed = true;
     }
+    for (ModelOutput &output : pending_->ticket->takeOutput()) {
+      auto found = requests_.find(output.requestId);
+      if (found == requests_.end())
+        continue;
+      Request &active = found->second;
+      if (active.finalized || active.pendingEnd)
+        continue;
+      std::span<const uint32_t> unsent = output.tokens;
+      if (active.sentOutput == 0 && active.sentFirstToken) {
+        if (unsent.empty() || unsent.front() != *active.sentFirstToken)
+          throw std::logic_error(
+              "model committed another first token than the one sent");
+        unsent = unsent.subspan(1);
+      }
+      active.sentOutput += static_cast<uint32_t>(output.tokens.size());
+      if (!unsent.empty()) {
+        firstTokens(active);
+        events_.tokens(active.request.id, unsent);
+        decodeGap(active, {}, now);
+      }
+      progressed = true;
+    }
+    if (std::ranges::any_of(requests_, [this](const auto &entry) {
+          return !entry.second.finalized &&
+                 (entry.second.pendingEnd || !inFlight(entry.first));
+        }))
+      pending_->ticket->finishSoon();
     if (!pending_->ticket->ready())
       return progressed;
     Pending command = std::move(*pending_);
@@ -1974,7 +2001,14 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
 
 uint64_t Engine::workEndOf(const Request &active, const BatchItem &scheduled,
                            bool prefill) noexcept {
-  uint64_t workEnd = active.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
+  const uint64_t rows = model::ExecutionLimits::targetVerifyRows;
+  const uint64_t held = active.exactTokens.size();
+  uint64_t workEnd = held + rows;
+  if (!prefill && model_.decodeCycles() > 1) {
+    const uint64_t cycles = model_.decodeCycles();
+    workEnd = std::max(workEnd, std::min(held + cycles * rows,
+                                        active.promptTokens + active.outputLimit + rows - 1));
+  }
   if (prefill) {
     workEnd = scheduled.promptOffset + scheduled.tokenCount;
     if (active.stateBoundaryCursor < active.stateBoundaries.size())
@@ -2006,7 +2040,7 @@ uint64_t Engine::completedTokens(const Request &active) const {
 
 uint32_t Engine::generatedTokens(const Request &active) noexcept {
   return static_cast<uint32_t>(active.exactTokens.size() - active.promptTokens) +
-         (active.sentFirstToken ? 1 : 0);
+         std::max(active.sentOutput, active.sentFirstToken ? 1u : 0u);
 }
 
 void Engine::apply(const Pending &command, std::span<const ModelStepResult> results,
@@ -2116,18 +2150,27 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
                                 result.outputTokens.end());
       outputTokens += static_cast<uint32_t>(result.outputTokens.size());
       std::span<const uint32_t> unsent = result.outputTokens;
-      if (active.sentFirstToken) {
+      if (active.sentOutput != 0) {
+        if (unsent.size() < active.sentOutput)
+          throw std::logic_error(
+              "model committed fewer tokens than it sent");
+        unsent = unsent.subspan(active.sentOutput);
+        active.sentFirstToken.reset();
+      } else if (active.sentFirstToken) {
         if (unsent.front() != *active.sentFirstToken)
           throw std::logic_error(
               "model committed another first token than the one sent");
         unsent = unsent.subspan(1);
         active.sentFirstToken.reset();
       }
+      active.sentOutput = 0;
       if (!unsent.empty()) {
         firstTokens(active);
         events_.tokens(active.request.id, unsent);
         decodeGap(active, sample, now);
       }
+    } else {
+      active.sentOutput = 0;
     }
     if (result.firstToken) {
       if (active.sentFirstToken || !result.outputTokens.empty())
@@ -2143,7 +2186,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       acceptedDraftTokens += result.acceptedDraftTokens;
       active.speculation.draftedTokens += result.draftedTokens;
       active.speculation.acceptedDraftTokens += result.acceptedDraftTokens;
-      active.speculation.cycles += result.draftedTokens != 0;
+      active.speculation.cycles += result.draftedTokens ? result.cycles : 0;
       // A terminal anchor is emitted without a target KV row; it never enters
       // a cached block.
       const uint32_t storedTokens =

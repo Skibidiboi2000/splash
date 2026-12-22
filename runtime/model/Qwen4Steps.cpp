@@ -225,7 +225,10 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
     throw std::invalid_argument("invalid Qwen4 step geometry");
   const Layout bytes = layout(geometry_, pleRowBytes_, prefillChunks_, looped_);
   prefill_ = backend_.allocateBuffer(bytes.prefillBytes, metal::BufferStorage::Shared, "qwen4-prefill-scratch");
-  decode_ = backend_.allocateBuffer(bytes.decodeBytes, metal::BufferStorage::Shared, "qwen4-decode-scratch");
+  for (uint32_t group = 0; group < geometry_.decodeGroups(); ++group)
+    decodes_.push_back(
+        backend_.allocateBuffer(bytes.decodeBytes, metal::BufferStorage::Shared, "qwen4-decode-scratch"));
+  decode_ = decodes_.front();
   prefillBlocksOffset_ = bytes.prefillBlocks;
   decodeBlocksOffset_ = bytes.decodeBlocks;
   decodePriorOffset_ = bytes.decodePrior;
@@ -242,23 +245,33 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   writeConstants();
 }
 
-std::vector<metal::MetalBuffer> Qwen4Steps::buffers() const { return {prefill_, decode_}; }
+std::vector<metal::MetalBuffer> Qwen4Steps::buffers() const {
+  std::vector<metal::MetalBuffer> result{prefill_};
+  result.insert(result.end(), decodes_.begin(), decodes_.end());
+  return result;
+}
 
-void Qwen4Steps::writeConstants() const {
+void Qwen4Steps::writeConstants() {
   // The rows the MoE adds a block's output to, and the mix norms' counters.
-  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(geometry_.stepStorageRows())})
+  const auto clear = [](const Qwen4Scratch &scratch) {
     for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
       std::memset(zeros.contents(), 0, zeros.sizeBytes());
+  };
+  clear(prefillScratch(0));
+  for (uint32_t group = static_cast<uint32_t>(decodes_.size()); group-- > 0;) {
+    useDecodeGroup(group);
+    clear(verifyScratch(geometry_.stepStorageRows()));
+  }
 }
 
 QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
                                                 uint32_t prefillChunks, bool looped) {
   const Layout bytes = layout(geometry, tableRowBytes, prefillChunks, looped);
-  return {bytes.prefillBytes, bytes.decodeBytes};
+  return {bytes.prefillBytes, bytes.decodeBytes * geometry.decodeGroups()};
 }
 
 QwenTargetScratchBytes Qwen4Steps::allocatedBytes() const noexcept {
-  return {prefill_.sizeBytes(), decode_.sizeBytes()};
+  return {prefill_.sizeBytes(), decode_.sizeBytes() * decodes_.size()};
 }
 
 Qwen4Scratch Qwen4Steps::prefillScratch(uint32_t index) const {

@@ -223,6 +223,26 @@ public:
     return {dispatches_, events_};
   }
 
+  // A place between the work added so far and the work added after it, where
+  // the graph runs as two commands: before() and, once that one has
+  // completed, after(). The host may do anything in between.
+  struct Cut final {
+    size_t dispatches = 0, events = 0;
+  };
+  [[nodiscard]] Cut cut() {
+    joinHost();
+    return {dispatches_.size(), events_.size()};
+  }
+  [[nodiscard]] Command before(const Cut &cut) const {
+    return {std::span(dispatches_).first(cut.dispatches), std::span(events_).first(cut.events)};
+  }
+  // The event steps of the second command count its own dispatches: the
+  // graph gives command() no more once this ran.
+  [[nodiscard]] Command after(const Cut &cut) {
+    for (EventStep &step : std::span(events_).subspan(cut.events)) step.before -= cut.dispatches;
+    return {std::span(dispatches_).subspan(cut.dispatches), std::span(events_).subspan(cut.events)};
+  }
+
 private:
   // One chunk holds the parameter payloads of a few hundred dispatches, and
   // sixteen of the largest setBytes passes.

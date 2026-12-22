@@ -562,6 +562,8 @@ struct ModelStepResult final {
   // and emits it first. Reported so that the engine can send it to the client
   // now rather than with that cycle.
   std::optional<uint32_t> firstToken{};
+  // The decode cycles the result holds, of a ticket that ran several.
+  uint32_t cycles = 1;
 
   bool operator==(const ModelStepResult &) const = default;
 };
@@ -580,6 +582,12 @@ struct ModelMaskRequest final {
   std::vector<uint32_t> parents;
 };
 
+// Output a ticket of several decode cycles committed for a request before it ends.
+struct ModelOutput final {
+  uint64_t requestId = 0;
+  std::vector<uint32_t> tokens;
+};
+
 class ModelBatchTicket {
 public:
   virtual ~ModelBatchTicket() = default;
@@ -595,6 +603,10 @@ public:
     return false;
   }
   virtual void abandonMask(uint64_t) noexcept {}
+  // The output of the cycles that ended since the last call, for the client now; wait()'s results hold it too.
+  [[nodiscard]] virtual std::vector<ModelOutput> takeOutput() { return {}; }
+  // Asks a ticket of several cycles to end after the ones that run: other work waits.
+  virtual void finishSoon() noexcept {}
   [[nodiscard]] virtual bool ready() const noexcept = 0;
   // The results once the ticket's commands have completed. A command that
   // waits only for the one before it is submitted here if advance() has not
@@ -1123,6 +1135,8 @@ public:
   // reach (ModelBatchItem::stateCaptures), which keeps its lanes' draft
   // context windows current for those states to take.
   [[nodiscard]] virtual bool capturesInDecode() const noexcept { return false; }
+  // The most decode cycles one ticket runs, whose rows the engine gives each lane KV for.
+  [[nodiscard]] virtual uint32_t decodeCycles() const noexcept { return 1; }
   // A solitary decode can borrow otherwise unused prefill workspace for
   // a reply that could not reserve a cache slot. The latest complete page
   // stays private to the model until the next prefill, suspension or end.

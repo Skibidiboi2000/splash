@@ -582,6 +582,8 @@ private:
     // (ModelStepResult::firstToken) and until the first decode cycle commits
     // it: that cycle emits it first, and its event leaves it out.
     std::optional<uint32_t> sentFirstToken;
+    // The output tokens of the lane's running command already sent (ModelBatchTicket::takeOutput).
+    uint32_t sentOutput = 0;
     // Until its first tokens go out: what held it since the engine first saw
     // it (TtftPart, the rest left out), what holds it from `heldSince` on, as
     // the last tick left the engine (holds, holderOf), and whether they went
@@ -1267,9 +1269,10 @@ private:
   [[nodiscard]] ReclaimClass growthClass(const Request &active) const;
   // The KV a lane's command takes before it runs. A prefill command's KV
   // reaches its first state boundary first; what lies past it follows once
-  // that state has its buffers (reserveCaptures).
-  [[nodiscard]] static uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
-                                          bool prefill) noexcept;
+  // that state has its buffers (reserveCaptures). A decode command of n
+  // cycles takes n verify rows' worth.
+  [[nodiscard]] uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
+                                  bool prefill) noexcept;
   // Beside a lane of its command that ended, a lane gives that command up in
   // place of its suspension; the next tick plans again either way.
   [[nodiscard]] Prepared yieldLane(Request &lane, uint64_t workEnd,

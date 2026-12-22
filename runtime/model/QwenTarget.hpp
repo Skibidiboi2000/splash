@@ -134,6 +134,11 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // The most rows of its decode steps (ExecutionLimits::stepRows), and the
   // rows every tensor their plans store rows in holds (model::stepStorageRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  // The groups of lanes that may each have a decode step under way: a split's
+  // head runs one group's layers while the stage runs the other's.
+  [[nodiscard]] constexpr uint32_t decodeGroups() const noexcept {
+    return lanes > 1 && heldLo() == 0 && heldHi() < layers ? 2 : 1;
+  }
   // The largest rank of the LoRA adapter its weights carry, zero without one:
   // a family that applies adapters plans its fp32 low-rank scratch rows by it.
   uint32_t loraRank = 0;

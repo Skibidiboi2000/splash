@@ -13,6 +13,7 @@
 #include "model/Remote.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -98,6 +99,18 @@ public:
   }
   [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
   [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
+  // A head's hand-off in a decode graph that runs as two commands: where the
+  // graph is cut, and the exchange with the stage between the two, which
+  // blocks until the stage's rows are in the step's buffers and may run on
+  // any thread. Without a place for it (null) the hop is a host step.
+  struct DecodeHop final {
+    metal::CommandGraph::Cut cut{};
+    std::function<void()> exchange{};
+  };
+  void deferDecodeHop(DecodeHop *hop) noexcept { decodeHop_ = hop; }
+  // The group of lanes the decode steps built from here on belong to
+  // (QwenTargetGeometry::decodeGroups).
+  void useDecodeGroup(uint32_t group) { steps_.useDecodeGroup(group); }
   // The first trunk layer this Mac holds, lo (QwenTarget::heldLo).
   [[nodiscard]] uint32_t heldLo() const noexcept override { return lo_; }
   // A head's final hidden of its last pass, which its mix wrote after the hop
@@ -243,6 +256,7 @@ private:
   uint32_t lo_ = 0;
   uint32_t hi_ = 0;
   std::shared_ptr<Remote> remote_;
+  DecodeHop *decodeHop_ = nullptr;
   // A stage's capture layers of its run (setStageCaptures), ascending, with
   // each one's capture slot among the trunk's, and the decode arena's captured
   // hidden rows of a stage's decode step.
