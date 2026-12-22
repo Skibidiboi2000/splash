@@ -3571,6 +3571,16 @@ struct Runtime::Impl {
     return true;
   }
 
+  // Why a split head's stage can no longer answer, or nothing: a hop that
+  // failed (Qwen4ExpTarget::addHop) leaves its rows as they were, so a command
+  // that ran one is not a result of the model.
+  [[nodiscard]] std::string splitStageLost() const {
+    const auto *split = dynamic_cast<const Qwen4ExpTarget *>(targetModel.get());
+    if (!split || !split->splitRemote()) return {};
+    const std::string why = split->splitRemote()->lost();
+    return why.empty() ? std::string() : "the split's stage failed: " + why;
+  }
+
   // A cycle's results once its command completed, which ends the command's
   // reads of spilled K/V; `step` the rows it laid out. Where it can
   // give a sample (no constrained lane, its step chosen by the
@@ -3588,6 +3598,7 @@ struct Runtime::Impl {
       std::optional<AwakeClock::time_point> planned, bool constrained) {
     reads.end();
     std::vector<std::vector<uint64_t>> unreadable = unreadableBlocks(reads, items.size());
+    const std::string stageLost = splitStageLost();
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       DecodeLaneResult &laneResult = lanes[lane];
       auto d = [&](DecodeTensor tensor) {
@@ -3616,6 +3627,9 @@ struct Runtime::Impl {
       // proposal as an interior token, so every retained token is checked.
       laneResult.failure = invalidSelection({retainedTokens(laneResult), laneResult.retained}, laneResult.rows.first,
                                             laneResult.retainedRows);
+      // A pass the stage did not answer left its rows as the head's layers
+      // wrote them: whatever the head selected from them is not the model's.
+      if (!stageLost.empty()) laneResult.failure = stageLost;
     }
     deriveDraftAhead(lanes.first(items.size()), items);
     // A cycle whose every lane commits teaches the verify budget its lanes'
@@ -4160,6 +4174,11 @@ struct Runtime::Impl {
   void stageDecode(uint32_t rows, uint32_t lane_cap) {
     const auto lanes = static_cast<uint32_t>(stageLanes.size());
     if (!lanes || lanes > kLaneCount || !rows) throw std::invalid_argument("a split's stage decode step has no lanes");
+    // The head's rows are bounds of this stage's arenas, which its step
+    // writes: a lane verifies at most targetVerifyRows, and a step holds
+    // stepRows of its lanes'.
+    if (rows > ExecutionLimits::stepRows(lanes) || lane_cap > ExecutionLimits::targetVerifyRows)
+      throw std::invalid_argument("a split's stage decode step is larger than the stage's verify rows");
     if (stageTree.size() != rows) throw std::logic_error("a split's stage decode step has no tree layout");
     if (kvPages.layout().blockPages() != 1)
       throw std::logic_error("a split's stage holds no windowed KV layout yet");
@@ -4172,8 +4191,12 @@ struct Runtime::Impl {
       const split::StageLane &wire = stageLanes[lane];
       Request &entry = request(uint64_t{wire.seq} + 1);
       if (!entry.resident) throw std::logic_error("a split's stage pass has no lane");
-      if (wire.first > rows || wire.rows > cap || wire.first + wire.rows > rows)
+      if (uint64_t{wire.first} + wire.rows > rows || wire.rows > cap)
         throw std::invalid_argument("a split's stage decode lane lies outside its step");
+      // One lane a request: two lanes of one sequence would write each
+      // other's rows and state.
+      for (uint32_t before = 0; before < lane; ++before)
+        if (entries[before] == &entry) throw std::invalid_argument("a split's stage decode step repeats a sequence");
       // The step stores a lane's cap of rows from its position, whatever rows it verifies.
       const uint32_t end = wire.pos + cap;
       if (entry.tokens.size() < end) entry.tokens.resize(end, 0);
@@ -4576,6 +4599,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     std::array<bool, kLaneCount> finite{};
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       finite[lane] = impl->finiteRow(outputs[lane].lastRow);
+    const std::string stageLost = impl->splitStageLost();
 
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
@@ -4583,6 +4607,14 @@ Runtime::prefillAsync(const BatchPlan &plan,
       Impl::Request &entry = *entries[lane];
       const ModelBatchItem &item = items[lane];
       const uint64_t nextLength = item.logicalPosition + item.tokenCount;
+      if (!stageLost.empty()) {
+        // The chunk's state is not committed; the engine ends the request.
+        entry.resultInvalid = true;
+        results.push_back({.requestId = entry.id,
+                           .consumedPromptTokens = item.tokenCount,
+                           .failure = stageLost});
+        continue;
+      }
       if (!unreadable[lane].empty()) {
         // The chunk attended history whose K/V could not be read: nothing
         // of it is committed, and the engine ends the request, which may run

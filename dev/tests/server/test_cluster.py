@@ -178,6 +178,9 @@ class PickServerTests(unittest.TestCase):
             peer(id="proxy", routes_to="Studio"),
             peer(id="nohost", host=""),
             peer(id="noport", port=0),
+            # A stage holds a run of the layers: it streams nothing yet runs
+            # no model of its own.
+            peer(id="stage", stage_port=9330),
         ):
             self.assertEqual(
                 cluster.pick_server([bad, good], "qwen3.8-flash-next:4bit", False).id,

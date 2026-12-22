@@ -77,7 +77,9 @@ public:
     // The first MoE block among the layers held: the trunk's first MoE layer,
     // or the run's first when it begins past it.
     const uint32_t firstMoe = std::max(firstMoeLayer_, layerBase_);
-    return {gguf::streamedExperts(layers.subspan(firstMoe - layerBase_)), images_, {checkUnchanged_}};
+    // A run of dense layers alone holds no MoE layer: no experts to stream.
+    return {gguf::streamedExperts(layers.subspan(std::min<size_t>(firstMoe - layerBase_, layers.size()))), images_,
+            {checkUnchanged_}};
   }
   // The block of the ExpertStore of trunk layer `layer` (streamedExperts):
   // the held MoE layer's, the first held one block 0 (the leading dense

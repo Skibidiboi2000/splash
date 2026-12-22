@@ -306,6 +306,7 @@ def pick_server(peers, model, runs_whole_here):
             p.proto == PROTO
             and p.whole
             and not p.routes_to
+            and not p.stage_port
             and p.rtt_ms >= 0
             and p.host
             and p.port > 0

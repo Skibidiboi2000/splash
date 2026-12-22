@@ -483,7 +483,7 @@ splash stage --model owner/repo            # on the second Mac
 splash serve --model owner/repo --split 10.55.0.2:9330   # on the head
 ```
 
-A stage listens on port 9330 (`--port`, on every network unless `--host`
+A stage listens on port 9330 (`--stage-port`, on every network unless `--host`
 narrows it) and answers its head's handshake with the layers it holds. The head
 asks it first, places the layers by each Mac's memory and bandwidth, and starts
 its engine for its own share. `--layers A-B` on a stage keeps those layers

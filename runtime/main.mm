@@ -634,6 +634,9 @@ int serveStage(int argc, char **argv) {
         static_cast<void>(runtime->nativeLoop().finishInput());
     }
   }
+  // The pass loop waits on the head's next message: end the connection, or a
+  // shutdown that comes while the head is idle waits for the head to speak.
+  ::shutdown(fd, SHUT_RDWR);
   head.join();
   ::close(fd);
   return 0;

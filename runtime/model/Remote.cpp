@@ -495,11 +495,15 @@ void SocketRemote::commit(std::span<const uint32_t> retainedRows) {
     return;
   }
   if (answer.flags & split::kFail) {
-    // The ring answers in order: a failed message's payload is read and
-    // dropped, or the next message would read it as its header.
-    std::vector<uint8_t> drop(size_t(answer.bytes));
-    if (!drop.empty() && !split::readExact(fd_, drop.data(), drop.size()))
+    // The ring answers in order: a failed message's payload is read, so that
+    // the next message does not read it as its header. A stage that failed
+    // its commit holds KV and state the head's next step would build on, so
+    // the head's passes fail from here on.
+    std::vector<uint8_t> text(size_t(answer.bytes));
+    if (!text.empty() && !split::readExact(fd_, text.data(), text.size()))
       lost_ = "the stage stopped answering (the connection ended)";
+    else
+      lost_ = "the stage failed the commit: " + std::string(text.begin(), text.end());
   }
 }
 

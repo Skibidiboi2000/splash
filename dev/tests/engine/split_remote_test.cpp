@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -165,6 +166,35 @@ int main() {
   ::shutdown(fds[0], SHUT_RDWR);
   ::close(fds[0]);
   reverse.join();
+  ::close(fds[1]);
+
+  // A stage that fails a commit has KV and state the head's next step must
+  // not build on: the commit's reason is the link's, and a pass after it fails.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
+  std::thread refusing([fd = fds[1]] {
+    splash::model::split::Header h;
+    if (!splash::model::split::readHeader(fd, &h)) return;
+    std::vector<uint8_t> rows(size_t(h.bytes));
+    if (h.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
+    const std::string why = "no lane to commit";
+    h.flags = splash::model::split::kFail;
+    splash::model::split::writeMessage(fd, h, why.data(), why.size());
+  });
+  {
+    splash::model::SocketRemote remote(fds[0]);
+    const std::array<uint32_t, 2> paths{3, 1};
+    expect(remote.lost().empty(), "a link is not lost before its commit");
+    remote.commit(paths);
+    expect(remote.lost().find("no lane to commit") != std::string::npos,
+           "a commit the stage failed loses the link, with the stage's reason");
+    std::vector<uint8_t> x(4, 0), y(4, 0), inj(4, 0);
+    expect(!remote.pass(splash::model::split::kStep, 1, 0, 2, 0, 2, 1, nullptr, 0, x.data(), y.data(), inj.data(),
+                        x.size(), y.size(), inj.size(), {}, {}, {}, nullptr, 0, 0),
+           "a pass over a link whose commit failed does not run");
+  }
+  ::shutdown(fds[0], SHUT_RDWR);
+  ::close(fds[0]);
+  refusing.join();
   ::close(fds[1]);
 
   expect(splash::model::split::kWireProto == 3, "the C++ split wire is protocol 3");
