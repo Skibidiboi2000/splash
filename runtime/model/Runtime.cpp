@@ -4058,7 +4058,9 @@ struct Runtime::Impl {
                                    metal::allocationFailureName(allocated.failure) + ")");
         stagePage = 0;
       }
-      if (stagePage < extentPages) return stageExtent * extentPages + stagePage++;
+      // The pool's index runway is allocated too, but its pages hold no K/V.
+      const bool full = kvPages.form(stageExtent * extentPages) == kv::PageForm::Full;
+      if (full && stagePage < extentPages) return stageExtent * extentPages + stagePage++;
       ++stageExtent;
       stagePage = 0;
     }
