@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -43,23 +44,6 @@ void stage(int fd, std::atomic<bool> *stop) {
       h.seq = 42;
       splash::model::split::writeMessage(fd, h, nullptr, 0);
     }
-  }
-}
-
-// A stage that answers passes in reverse order, to prove replies match by id.
-void reverse_stage(int fd, std::atomic<bool> *stop) {
-  while (!*stop) {
-    splash::model::split::Header h;
-    if (!splash::model::split::readHeader(fd, &h)) return;
-    std::vector<uint8_t> rows(size_t(h.bytes));
-    if (h.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
-    if (!splash::model::split::isPass(h.op)) {
-      h.seq = 42;
-      splash::model::split::writeMessage(fd, h, nullptr, 0);
-      continue;
-    }
-    for (uint8_t &b : rows) b = uint8_t(h.id);
-    splash::model::split::writeMessage(fd, h, rows.data(), rows.size());
   }
 }
 
@@ -134,40 +118,6 @@ int main() {
   server.join();
   ::close(fds[1]);
 
-  // Two async passes whose replies arrive in reverse order still land in the
-  // buffers of the pass that asked for them.
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
-  stop = false;
-  std::thread reverse(reverse_stage, fds[1], &stop);
-  {
-    splash::model::SocketRemote remote(fds[0]);
-    std::vector<uint8_t> x1(4, 0), y1(4, 0), inj1(4, 0);
-    std::vector<uint8_t> x2(4, 0), y2(4, 0), inj2(4, 0);
-    const auto post = [&](std::vector<uint8_t> &x, std::vector<uint8_t> &y, std::vector<uint8_t> &inj) {
-      return remote.postPass(splash::model::split::kStep, 1, 0, 2, 0, 2, 1, nullptr, 0,
-                             x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(),
-                             {}, {}, {}, 0, 0);
-    };
-    const uint32_t id1 = post(x1, y1, inj1);
-    const uint32_t id2 = post(x2, y2, inj2);
-    expect(id1 != 0 && id2 != 0 && id1 != id2, "two async passes get distinct ids");
-    std::string why;
-    expect(remote.waitPass(id1, x1.data(), y1.data(), inj1.data(), x1.size(), y1.size(), inj1.size(),
-                           nullptr, 0, 0, &why),
-           "the first async pass gets its own reply");
-    expect(remote.waitPass(id2, x2.data(), y2.data(), inj2.data(), x2.size(), y2.size(), inj2.size(),
-                           nullptr, 0, 0, &why),
-           "the second async pass gets its own reply");
-    expect(x1[0] == uint8_t(id1) && x2[0] == uint8_t(id2) && x1[0] != x2[0],
-           "reverse-order replies land in their own buffers");
-    expect(remote.lost().empty(), "reverse-order replies do not lose the link");
-  }
-  stop = true;
-  ::shutdown(fds[0], SHUT_RDWR);
-  ::close(fds[0]);
-  reverse.join();
-  ::close(fds[1]);
-
   // A stage that fails a commit has KV and state the head's next step must
   // not build on: the commit's reason is the link's, and a pass after it fails.
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
@@ -197,7 +147,141 @@ int main() {
   refusing.join();
   ::close(fds[1]);
 
-  expect(splash::model::split::kWireProto == 3, "the C++ split wire is protocol 3");
+  // Quiet prompt chunks are posted without waiting: the stage reads both
+  // before it answers either, so a head that waited for the first answer would
+  // hang, the payloads being larger than the socket's buffer.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
+  {
+    std::vector<uint8_t> x(1u << 20, 1), y(64, 2), inj(32, 3);
+    bool quietFlags = true, payloadsMatch = true;
+    std::thread server([fd = fds[1], &quietFlags, &payloadsMatch, &x, &y, &inj] {
+      std::array<splash::model::split::Header, 2> quiet{};
+      std::vector<uint8_t> expected = x;
+      expected.insert(expected.end(), y.begin(), y.end());
+      expected.insert(expected.end(), inj.begin(), inj.end());
+      for (splash::model::split::Header &h : quiet) {
+        if (!splash::model::split::readHeader(fd, &h)) return;
+        quietFlags = quietFlags && h.op == splash::model::split::kPrefill &&
+                     (h.flags & splash::model::split::kQuiet) != 0;
+        std::vector<uint8_t> rows(size_t(h.bytes));
+        if (h.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
+        payloadsMatch = payloadsMatch && rows == expected;
+      }
+      for (splash::model::split::Header &h : quiet) {
+        h.flags = 0;
+        h.bytes = 0;
+        if (!splash::model::split::writeMessage(fd, h, nullptr, 0)) return;
+      }
+      splash::model::split::Header h;
+      if (!splash::model::split::readHeader(fd, &h)) return;
+      std::vector<uint8_t> rows(size_t(h.bytes));
+      if (h.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
+      rows.assign(rows.size(), 7);
+      splash::model::split::writeMessage(fd, h, rows.data(), rows.size());
+    });
+    splash::model::SocketRemote remote(fds[0]);
+    expect(remote.postChunk(3, 5, 1, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size()),
+           "the first quiet chunk is posted");
+    expect(remote.postChunk(3, 6, 1, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size()),
+           "the second quiet chunk is posted");
+    std::vector<uint8_t> px(16, 0), py(8, 0), pinj(4, 0);
+    expect(remote.pass(splash::model::split::kStep, 1, 0, 2, 0, 2, 1, nullptr, 0, px.data(), py.data(), pinj.data(),
+                       px.size(), py.size(), pinj.size(), {}, {}, {}, nullptr, 0, 0),
+           "a pass after quiet chunks runs");
+    expect(px[0] == 7 && py[0] == 7 && pinj[0] == 7, "the pass's own rows come back");
+    expect(remote.lost().empty(), "quiet chunks do not lose the link");
+    server.join();
+    expect(quietFlags, "each quiet chunk is a prompt chunk flagged quiet");
+    expect(payloadsMatch, "each quiet chunk carries the caller's rows");
+  }
+  ::shutdown(fds[0], SHUT_RDWR);
+  ::close(fds[0]);
+  ::close(fds[1]);
+
+  // The head runs at most one chunk ahead: a third quiet chunk waits for the
+  // first answer.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
+  {
+    std::atomic<bool> thirdStarted{false}, thirdPosted{false}, thirdEarly{false};
+    std::thread server([fd = fds[1], &thirdStarted, &thirdPosted, &thirdEarly] {
+      splash::model::split::Header first, second;
+      std::vector<uint8_t> rows;
+      if (!splash::model::split::readHeader(fd, &first)) return;
+      rows.resize(size_t(first.bytes));
+      if (first.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
+      if (!splash::model::split::readHeader(fd, &second)) return;
+      rows.resize(size_t(second.bytes));
+      if (second.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
+      while (!thirdStarted) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      thirdEarly = thirdPosted.load();
+      first.flags = 0;
+      first.bytes = 0;
+      if (!splash::model::split::writeMessage(fd, first, nullptr, 0)) return;
+      splash::model::split::Header third;
+      if (!splash::model::split::readHeader(fd, &third)) return;
+      rows.resize(size_t(third.bytes));
+      if (third.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
+      for (splash::model::split::Header *h : {&second, &third}) {
+        h->flags = 0;
+        h->bytes = 0;
+        if (!splash::model::split::writeMessage(fd, *h, nullptr, 0)) return;
+      }
+      splash::model::split::Header h;
+      if (!splash::model::split::readHeader(fd, &h)) return;
+      h.seq = 42;
+      splash::model::split::writeMessage(fd, h, nullptr, 0);
+    });
+    splash::model::SocketRemote remote(fds[0]);
+    std::vector<uint8_t> x(16, 1), y(8, 2), inj(4, 3);
+    const auto post = [&] {
+      return remote.postChunk(1, 0, 2, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size());
+    };
+    expect(post(), "the first quiet chunk of a bounded pair is posted");
+    expect(post(), "the second quiet chunk of a bounded pair is posted");
+    std::thread third([&] {
+      thirdStarted = true;
+      thirdPosted = post();
+    });
+    third.join();
+    expect(thirdPosted, "the third quiet chunk is posted once an answer is read");
+    expect(remote.newSeq(8) == 42, "a control message after quiet chunks is answered");
+    server.join();
+    expect(!thirdEarly, "the third quiet chunk waits for the first answer");
+  }
+  ::shutdown(fds[0], SHUT_RDWR);
+  ::close(fds[0]);
+  ::close(fds[1]);
+
+  // A quiet chunk the stage fails is found by the next pass.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
+  std::thread failing([fd = fds[1]] {
+    splash::model::split::Header h;
+    if (!splash::model::split::readHeader(fd, &h)) return;
+    std::vector<uint8_t> rows(size_t(h.bytes));
+    if (h.bytes && !splash::model::split::readExact(fd, rows.data(), rows.size())) return;
+    const std::string why = "no pages left";
+    h.flags = splash::model::split::kFail;
+    splash::model::split::writeMessage(fd, h, why.data(), why.size());
+  });
+  {
+    splash::model::SocketRemote remote(fds[0]);
+    std::vector<uint8_t> x(16, 1), y(8, 2), inj(4, 3);
+    expect(remote.postChunk(1, 0, 2, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size()),
+           "a quiet chunk is posted before its failure");
+    std::vector<uint8_t> px(16, 0), py(8, 0), pinj(4, 0);
+    expect(!remote.pass(splash::model::split::kStep, 1, 0, 2, 0, 2, 1, nullptr, 0, px.data(), py.data(),
+                        pinj.data(), px.size(), py.size(), pinj.size(), {}, {}, {}, nullptr, 0, 0),
+           "a pass after a failed quiet chunk does not run");
+    expect(remote.lost().find("no pages left") != std::string::npos,
+           "a quiet chunk's failure loses the link, with the stage's reason");
+  }
+  ::shutdown(fds[0], SHUT_RDWR);
+  ::close(fds[0]);
+  failing.join();
+  ::close(fds[1]);
+
+  expect(splash::model::split::kWireProto == 4, "the C++ split wire is protocol 4");
   if (failures == 0) std::printf("split-remote: PASS\n");
   return failures == 0 ? 0 : 1;
 }

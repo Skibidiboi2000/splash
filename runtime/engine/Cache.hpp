@@ -425,6 +425,7 @@ public:
   [[nodiscard]] bool persistent() const noexcept { return persistent_; }
   // A split head restores no prefix: its stages keep the last request's KV and state a sequence.
   void disableReuse() noexcept { reuse_ = false; }
+  [[nodiscard]] bool reuses() const noexcept { return reuse_; }
   // A file that stopped taking writes closes the KV tier; existing copies
   // stay readable.
   [[nodiscard]] bool kvTierWritable() const noexcept { return tier_ && tier_->writable(); }

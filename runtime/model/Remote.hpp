@@ -2,18 +2,12 @@
 
 #include "model/SplitWire.hpp"
 
-#include <atomic>
-#include <condition_variable>
 #include <deque>
-#include <map>
-#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
-#include <vector>
 
 namespace splash::model {
 
@@ -47,19 +41,11 @@ public:
                     std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
                     std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
                     size_t captures_row_width) = 0;
-  // Queue a pass without waiting for its reply. `x`, `y`, `inj` and `captures`
-  // are copied at post time; the reply is copied back by waitPass. The id is
-  // nonzero when queued. Replies may complete in any order.
-  [[nodiscard]] virtual uint32_t postPass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap,
-                                          int lanes, const void *layout, size_t layout_bytes, const void *x,
-                                          const void *y, const void *inj, size_t xb, size_t yb, size_t ib,
-                                          std::span<const uint32_t> capture_layers,
-                                          std::span<const uint32_t> capture_slots,
-                                          std::span<const split::CaptureSpan> capture_spans, size_t capture_row,
-                                          size_t captures_row_width) = 0;
-  [[nodiscard]] virtual bool waitPass(uint32_t id, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib,
-                                      void *captures, size_t capture_row, size_t captures_row_width,
-                                      std::string *why) = 0;
+  // Sends a prompt chunk whose rows the head does not read back, and returns
+  // once they are written: the stage runs it while the head runs its next
+  // chunk. Its failure is found by a later message (lost()).
+  virtual bool postChunk(int seq, int pos, int rows, const void *x, const void *y, const void *inj, size_t xb,
+                         size_t yb, size_t ib) = 0;
   // A decode step's accepted paths: the rows each of its lanes retained (a
   // mask a lane, in the step's lane order, metal/abi/VerifyTree.h), which the
   // stages' commit writes.
@@ -100,13 +86,8 @@ public:
             std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
             std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
             size_t captures_row_width) override;
-  uint32_t postPass(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, int lanes,
-                    const void *layout, size_t layout_bytes, const void *x, const void *y, const void *inj,
-                    size_t xb, size_t yb, size_t ib, std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
-                    std::span<const split::CaptureSpan> capture_spans, size_t capture_row,
-                    size_t captures_row_width) override;
-  bool waitPass(uint32_t id, void *x, void *y, void *inj, size_t xb, size_t yb, size_t ib, void *captures,
-                size_t capture_row, size_t captures_row_width, std::string *why) override;
+  bool postChunk(int seq, int pos, int rows, const void *x, const void *y, const void *inj, size_t xb, size_t yb,
+                 size_t ib) override;
   void commit(std::span<const uint32_t> retainedRows) override;
   int newSeq(int limit) override { return control(split::kNewSeq, -1, 0, 0, limit, 0); }
   int grow(int seq, int need) override { return control(split::kGrow, seq, 0, 0, need, 0); }
@@ -120,42 +101,19 @@ public:
   std::string lost() const override;
 
 private:
-  struct AsyncJob {
-    uint32_t id = 0;
-    split::Header request{};
-    std::vector<uint8_t> requestPayload;
-    size_t xb = 0, yb = 0, ib = 0;
-    std::vector<uint32_t> captureLayers;
-    std::vector<uint32_t> captureSlots;
-    std::vector<split::CaptureSpan> captureSpans;
-    size_t captureRow = 0;
-    size_t capturesRowWidth = 0;
-    std::vector<uint8_t> response;
-    split::Header reply{};
-    bool done = false;
-    bool ok = false;
-    std::string why;
-  };
-
   int control(split::Op op, int seq, int pos, int n_pend, int a, int b);
-  bool passLocked(split::Op kind, int seq, int pos, int rows, int n_pend, int lane_cap, int lanes,
-                  const void *layout, size_t layout_bytes, void *x, void *y, void *inj, size_t xb, size_t yb,
-                  size_t ib,
-                  std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
-                  std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
-                  size_t captures_row_width);
+  // Both assume mutex_ is held.
+  // Reads the oldest quiet chunk's answer, if any is owed.
+  bool readOwed();
+  // Reads every owed answer, in order.
+  bool settle();
   bool exchange(const split::Header &sent, const void *payload, void *back, size_t bytes);
-  void asyncLoop();
 
   int fd_ = -1;
   mutable std::mutex mutex_;
   uint32_t next_id_ = 1;
   std::string lost_;
-  std::condition_variable asyncCv_;
-  std::map<uint32_t, std::shared_ptr<AsyncJob>> asyncJobs_;
-  std::deque<std::shared_ptr<AsyncJob>> asyncQueue_;
-  std::thread asyncThread_;
-  bool asyncStop_ = false;
+  std::deque<uint32_t> owed_; // the quiet chunks whose answers are not read yet, oldest first
 };
 
 } // namespace splash::model

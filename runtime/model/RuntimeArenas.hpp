@@ -141,7 +141,10 @@ struct RuntimeGeometry final {
     // (MoE::addRouted), so a start that streams them takes no int8 passes:
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
-    if (parts.experts || parts.kv) {
+    if (result.target.heldLo() || result.target.heldHi() != result.target.layers) {
+      // A split's command holds one chunk: a head sends a chunk's rows once
+      // its layers ran them all, so a group's would reach the stage together.
+    } else if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;

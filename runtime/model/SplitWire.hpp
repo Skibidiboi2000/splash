@@ -18,12 +18,12 @@
 namespace splash::model::split {
 
 inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
-// Version 3 sends a decode step's lanes (each its sequence, position and
-// rows) and the accepted paths of all of them in one commit; version 2 sent
-// one lane's layout and a commit a lane. Version 2 sent capture layer ids and
-// row spans separately; version 1 carried at most two capture ids in header
-// words and one row run per layer.
-inline constexpr uint16_t kWireProto = 3;
+// Version 4 adds quiet prompt chunks. Version 3 sends a decode step's lanes
+// (each its sequence, position and rows) and the accepted paths of all of
+// them in one commit; version 2 sent one lane's layout and a commit a lane.
+// Version 2 sent capture layer ids and row spans separately; version 1
+// carried at most two capture ids in header words and one row run per layer.
+inline constexpr uint16_t kWireProto = 4;
 
 // A pass's op is its kind; the rest are the head's control messages.
 enum Op : uint16_t {
@@ -46,7 +46,8 @@ enum Op : uint16_t {
   // stage's commit writes.
   kCommit = 20,
 };
-inline constexpr uint16_t kFail = 1; // a header's flag: the stage could not do it
+inline constexpr uint16_t kFail = 1;  // a header's flag: the stage could not do it
+inline constexpr uint16_t kQuiet = 2; // a prompt chunk's flag: the head reads none of its rows back, and the answer is empty
 
 // magic, op, flags, id, seq, pos, rows, n_pend, a, b, reserved, bytes, pad[4]
 struct Header {

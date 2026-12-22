@@ -1453,9 +1453,8 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
 
 bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
                               bool disposable, bool completeAfter) {
-  // A state past the replay boundary would lie inside the generation prompt,
-  // which a later request may not share.
-  if (tokens <= after || tokens > replayStateBoundary(active))
+  // A state inside the generation prompt may not be shared; without reuse none is, and a split's head waits for each.
+  if (!cache_.reuses() || tokens <= after || tokens > replayStateBoundary(active))
     return false;
   const auto remaining = active.stateBoundaries.begin() + active.stateBoundaryCursor;
   const auto found = std::lower_bound(

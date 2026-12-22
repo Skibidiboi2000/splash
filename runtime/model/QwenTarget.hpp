@@ -317,6 +317,9 @@ struct QwenTargetPrefillSequence final {
   uint32_t stage = 0;
   uint32_t rowBegin = 0;
   uint32_t rows = 0;
+  // Whether the rows' final hidden is read once they are computed: they reach
+  // the end of the prompt. A split's stage sends no rows back otherwise.
+  bool readsFinal = true;
   std::span<const uint32_t> tokens;
   QwenTargetRequest request;
   kv::ChunkedPrefillParams chunk;

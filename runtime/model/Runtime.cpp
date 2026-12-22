@@ -2627,6 +2627,7 @@ struct Runtime::Impl {
         destination.stage = sequence.entry->stateLane;
         destination.rowBegin = sequence.rowBegin;
         destination.rows = part.tokenCount;
+        destination.readsFinal = part.logicalPosition + part.tokenCount >= sequence.entry->promptTokens;
         destination.tokens = part.inputTokens;
         destination.request = targetRequest(*sequence.entry);
         destination.chunk = sequence.chunk;
@@ -5354,6 +5355,14 @@ int Runtime::serveStage(int fd) {
         const std::string why = error.what();
         h.flags = split::kFail;
         if (!split::writeMessage(fd, h, why.data(), why.size())) break;
+        continue;
+      }
+      // A quiet prompt chunk's answer is an empty acknowledgement: the head
+      // reads none of its rows back.
+      if (h.flags & split::kQuiet) {
+        h.flags = 0;
+        h.bytes = 0;
+        if (!split::writeMessage(fd, h, nullptr, 0)) break;
         continue;
       }
       // Back: a prefill's x alone (its last block's injection applied), a
