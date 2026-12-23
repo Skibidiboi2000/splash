@@ -48,6 +48,10 @@ public:
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+  // A split's wire carries the fp32 stream alone.
+  [[nodiscard]] SplitRowBytes splitRowBytes() const noexcept override {
+    return {.stream = size_t(geometry_.hiddenSize) * sizeof(float)};
+  }
 
 private:
   // The shared prefill's layer loop runs the family's
@@ -74,6 +78,8 @@ private:
   // No layer holds a MoE block; the draft reads its layers' output rows.
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t) const { return nullptr; }
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
+  // The step's rows as a split's wire carries them (splitRowBytes).
+  [[nodiscard]] static SplitBuffers splitBuffers(const PrefillStep &step) { return {.stream = step.buffers.hidden[0]}; }
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 

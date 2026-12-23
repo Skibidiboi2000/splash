@@ -26,8 +26,11 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
         const uint32_t hidden = layout.hiddenSize;
         MuseGlimmerWeights result;
         result.layout = layout;
-        result.layers.reserve(layout.layers);
-        for (uint32_t index = 0; index < layout.layers; ++index) {
+        // A Mac of a split loads the layers it holds, whose images the loader
+        // begins with, and the head's images where it runs the head.
+        const uint32_t held = layout.heldLayers();
+        result.layers.reserve(held);
+        for (uint32_t index = 0; index < held; ++index) {
           WeightFile file = loader.layer(index);
           MuseGlimmerLayerWeights &layer = result.layers.emplace_back();
           layer.inputNorm = format.norm(file, hidden, "input-norm");
@@ -48,7 +51,8 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
           file.finish();
           result.files.push_back(file.record());
         }
-        readQwenTargetHead(result, layout, loader, format, [&](WeightFile &file) {
+        if (!layout.heldLo())
+          readQwenTargetHead(result, layout, loader, format, [&](WeightFile &file) {
           result.tokenNorm = format.norm(file, hidden, "token-norm");
         });
         return result;

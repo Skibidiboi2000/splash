@@ -1257,8 +1257,8 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
     for (uint32_t row = least; row <= most; row += AneFfn::kProgramStep) rows.push_back(row);
     return rows;
   };
-  auto full = every(least, mma ? 1792u : 2048u);
-  if (mma) full.push_back(2048); // The compiler's 15-function cap leaves out 1920.
+  auto full = every(least, mma ? 1024u : 2048u);
+  if (mma) full.insert(full.end(), {1280, 1536, 1792, 2048}); // An M1 Pro's compiler refuses 15 functions.
   const auto one = AneFfn::programRows({kAneUnits, 0}, mma);
   const auto two = AneFfn::programRows({0, kAneUnits}, mma);
   const auto both = AneFfn::programRows({4, kAneUnits}, mma);

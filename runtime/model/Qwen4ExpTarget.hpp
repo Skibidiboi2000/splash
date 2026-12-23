@@ -67,98 +67,13 @@ public:
   // order.
   [[nodiscard]] std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const override;
 
-  // ---- a model split across Macs by layers ----
-  // This Mac holds trunk layers [lo, hi); the head (lo 0) keeps the
-  // embedding, the PLE block, the final mix and the head, and sends the rows'
-  // state to the other Macs at the end of its layers, where they run theirs
-  // and send it back (remote, null on a stage and on a Mac that runs alone).
-  void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
-  // The stages a head sends its rows to: none on a stage or a Mac alone.
-  [[nodiscard]] const std::shared_ptr<Remote> &splitRemote() const noexcept { return remote_; }
-  // A stage's draft captures of the layers it runs, which its head's draft
-  // reads: the rows after them go back to the head after the pass's state,
-  // one slot's rows per capture layer, in capture slot order.
-  void setStageCaptures(std::span<const uint32_t> layers, std::span<const uint32_t> slots) {
-    stageCaptureLayers_.assign(layers.begin(), layers.end());
-    stageCaptureSlots_.assign(slots.begin(), slots.end());
+  // What a split's wire carries of a row: the residual streams, the block
+  // output (bf16) and the injection weights.
+  [[nodiscard]] SplitRowBytes splitRowBytes() const noexcept override {
+    return {size_t(geometry_.streamWidth()) * sizeof(float), size_t(geometry_.hiddenSize) * sizeof(uint16_t),
+            size_t(geometry_.hyperConnections) * sizeof(float)};
   }
-  // The spans of a stage's pass whose rows are captured and sent back.
-  void setStageCaptureSpans(std::span<const split::CaptureSpan> spans) {
-    stageCaptureSpans_.assign(spans.begin(), spans.end());
-  }
-  // The trunk's layer ids the draft reads, its capture slots' (the draft
-  // layout's, DFlashDraftLayout::targetLayers), which the hop sends the
-  // stages past this Mac's run.
-  void setStageCaptureIds(std::span<const uint32_t> ids) { stageCaptureIds_.assign(ids.begin(), ids.end()); }
-  // The trunk layers whose mixes this Mac captures for the draft: a
-  // draftReadsNextMix family's draft reads the mix of the layer after an id,
-  // so id `d` is captured by layer `d + 1` (the head's layer 19's mix by
-  // layer 20, on a stage); any other family's by the id's own layer.
-  [[nodiscard]] uint32_t captureLayer(uint32_t id) const noexcept {
-    return geometry_.draftReadsNextMix ? id + 1 : id;
-  }
-  [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
-  [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
-  // A head's hand-off in a decode graph that runs as two commands: where the
-  // graph is cut, and the exchange with the stage between the two, which
-  // blocks until the stage's rows are in the step's buffers and may run on
-  // any thread. Without a place for it (null) the hop is a host step.
-  struct DecodeHop final {
-    metal::CommandGraph::Cut cut{};
-    std::function<void()> exchange{};
-  };
-  void deferDecodeHop(DecodeHop *hop) noexcept { decodeHop_ = hop; }
-  // The group of lanes the decode steps built from here on belong to
-  // (QwenTargetGeometry::decodeGroups).
-  void useDecodeGroup(uint32_t group) { steps_.useDecodeGroup(group); }
-  // The first trunk layer this Mac holds, lo (QwenTarget::heldLo).
-  [[nodiscard]] uint32_t heldLo() const noexcept override { return lo_; }
-  // A head's final hidden of its last pass, which its mix wrote after the hop
-  // (addPrefillExperts): rows of the hidden size.
-  [[nodiscard]] metal::MetalBuffer splitFinalHidden() const;
-  // The rows the head sent, x, y and inj of `rows` rows, into the step's
-  // scratch (`scratch`: the prefill chunk's or the verify step's) before the
-  // layers run, and the state after them out (a prefill's x alone, its last
-  // block's injection applied) once the command has run them.
-  void stageRowsIn(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rows, const void *x,
-                   const void *y, const void *inj);
-  void stageRowsOut(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rows, bool prefill, void *x,
-                    void *y, void *inj);
-  // A stage's next pass: where its rows come from and where they go, the
-  // wire's buffers (set by the stage's runtime before it encodes the pass).
-  struct StageRows {
-    const void *x = nullptr;
-    const void *y = nullptr;
-    const void *inj = nullptr;
-  };
-  struct StageResult {
-    void *x = nullptr;
-    void *y = nullptr;
-    void *inj = nullptr;
-    // The rows of the draft's captures of this run's layers (a row of every
-    // capture's hidden values), one capture layer a slot, in order.
-    void *captures = nullptr;
-  };
-  // A stage's decode step captures into the decode arena's rows, which it
-  // holds for its pass's end (setStageRows' out.captures reads them).
-  void setStageDecodeCaptured(metal::MetalBuffer rows) { stageDecodeCaptured_ = std::move(rows); }
-  void setStageRows(StageRows in, StageResult out) {
-    stageIn_ = in;
-    stageOut_ = out;
-  }
-  // The bytes of one row the split's wire carries: the residual streams, the
-  // block output and the injection weights.
-  [[nodiscard]] size_t splitRowBytes() const noexcept {
-    return splitStreamBytes() + splitHiddenBytes() + splitInjectionBytes();
-  }
-  [[nodiscard]] size_t splitStreamBytes() const noexcept {
-    return size_t(geometry_.streamWidth()) * sizeof(float);
-  }
-  // The block output (Qwen4Scratch::branch) is bf16 rows of the hidden size.
-  [[nodiscard]] size_t splitHiddenBytes() const noexcept { return size_t(geometry_.hiddenSize) * sizeof(uint16_t); }
-  [[nodiscard]] size_t splitInjectionBytes() const noexcept {
-    return size_t(geometry_.hyperConnections) * sizeof(float);
-  }
+  void useDecodeGroup(uint32_t group) override { steps_.useDecodeGroup(group); }
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
@@ -194,8 +109,10 @@ private:
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
-  // A head's hand-off after its last layer (addPrefillExperts).
-  void addHop(PrefillStep &step) const;
+  // The step's rows as a split's wire carries them (splitRowBytes).
+  [[nodiscard]] static SplitBuffers splitBuffers(const PrefillStep &step) {
+    return {step.scratch.streams, step.scratch.branch, step.scratch.weights};
+  }
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
   // A step's mix of the streams through `hyper` into `output` and, when it
@@ -252,31 +169,6 @@ private:
   std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
-  // The split (setSplit): the layers held here, and the other Macs of a head.
-  uint32_t lo_ = 0;
-  uint32_t hi_ = 0;
-  std::shared_ptr<Remote> remote_;
-  DecodeHop *decodeHop_ = nullptr;
-  // A stage's capture layers of its run (setStageCaptures), ascending, with
-  // each one's capture slot among the trunk's, and the decode arena's captured
-  // hidden rows of a stage's decode step.
-  std::vector<uint32_t> stageCaptureLayers_;
-  std::vector<uint32_t> stageCaptureSlots_;
-  std::vector<uint32_t> stageCaptureIds_;
-  // The rows a stage's pass captures and sends back: its chunks' rows at
-  // their source rows, each landing at the head's destination row.
-  std::vector<split::CaptureSpan> stageCaptureSpans_;
-  metal::MetalBuffer stageDecodeCaptured_;
-  // The hop's event, which the GPU signals and the host step waits for, and
-  // its last value (mutable: the hop runs inside a const layer step).
-  mutable metal::SharedEvent hopEvent_{};
-  mutable uint64_t hopValue_ = 0;
-  // A head's final hidden of its last pass (splitFinalHidden), written by its
-  // final mix after the hop.
-  mutable metal::MetalBuffer splitFinalHidden_{};
-  // A stage's rows of the next pass (setStageRows).
-  StageRows stageIn_{};
-  StageResult stageOut_{};
 };
 
 } // namespace splash::model

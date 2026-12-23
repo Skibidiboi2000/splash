@@ -60,6 +60,8 @@ struct AneFfnModel final {
   // one a layer of the target.
   uint32_t units = 0, layers = 0;
   bool simdgroupMma = false;
+  // Whether a command may run two steps at once: not on a Mac of a layer split.
+  bool pipelines = true;
   // The split's Metal memory with the ANE taking at most `aneUnits` of them
   // in either kind of command.
   std::function<uint64_t(uint32_t aneUnits)> plannedBytes;

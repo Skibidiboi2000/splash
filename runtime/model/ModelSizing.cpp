@@ -38,10 +38,20 @@ uint64_t loadedBytes(std::span<const gguf::Image> images) {
 // the routed experts' slot table with them. Its images begin with
 // `layerImages` layer images, the first MoE layer's `firstMoeLayer`; a Mac
 // that holds trunk layers [layerLo, layerHi) of them sizes those alone.
-template <class Layout, class Plan>
-StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams,
+template <class Layout, class PlanAll>
+StreamableWeights targetWeights(const Layout &layout, const PlanAll &planAll, gguf::PlanOptions streams,
                                 uint32_t layerImages, uint32_t firstMoeLayer, uint32_t layerLo = 0,
                                 uint32_t layerHi = 0) {
+  // The planners give every layer's image; a dense layer another Mac holds
+  // loads nothing here. A MoE target's stay counted: their experts, sized for
+  // the run alone, would load whole and leave the step the cost line prices.
+  const auto plan = [&](gguf::PlanOptions options) {
+    std::vector<gguf::Image> images = planAll(options);
+    const uint32_t hi = layerHi ? layerHi : layerImages;
+    for (uint32_t index = 0; layout.ffnKind == QwenFfnKind::Dense && index < layerImages; ++index)
+      if (index < layerLo || index >= hi) images[index] = gguf::Image{};
+    return images;
+  };
   streams.streamExperts = streams.streamExperts && layout.ffnKind == QwenFfnKind::SparseMoe;
   StreamableWeights result;
   std::vector<gguf::Image> streamed;

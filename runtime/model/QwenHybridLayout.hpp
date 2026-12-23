@@ -267,6 +267,13 @@ struct QwenTargetDimensions {
     for (uint32_t layer = 0; layer < heldLo(); ++layer) count += isFullAttentionLayer(layer) ? 1 : 0;
     return count;
   }
+  // The sliding layers this Mac holds, a bit per attention layer from its
+  // first.
+  [[nodiscard]] constexpr uint64_t heldSlidingLayers() const noexcept {
+    if (!slidingLayers) return 0;
+    const uint32_t before = attentionLayersBeforeHeld(), count = heldAttentionLayers();
+    return slidingLayers >> before & (count < 64 ? (uint64_t{1} << count) - 1 : ~uint64_t{0});
+  }
   [[nodiscard]] constexpr uint32_t gdnLayersBeforeHeld() const noexcept { return heldLo() - attentionLayersBeforeHeld(); }
   [[nodiscard]] constexpr uint32_t heldAttention(uint32_t trunkAttention) const noexcept {
     return trunkAttention - attentionLayersBeforeHeld();
@@ -439,7 +446,7 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .indexDimension = indexerHeadDimension,
             .valuesTokenMajor = kv::valuesTokenMajorFor(reads),
             .windowTokens = slidingWindow ? slidingWindow - 1 : 0,
-            .windowedLayers = slidingLayers,
+            .windowedLayers = heldSlidingLayers(),
             .reads = reads};
   }
   // The GDN layers' state and, after it in a cell, a PLE convolution's

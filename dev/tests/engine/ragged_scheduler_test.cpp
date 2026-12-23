@@ -1641,6 +1641,37 @@ void testALoneDenseCommandRunsWhole() {
   require(plan.items[0].tokenCount == kChunk && plan.passes == 1, "a lone dense command did not run whole");
 }
 
+// A split head's prompt: alone, its odd rows go first and its last command holds
+// lastRows, more than a chunk, in one pass; beside a decoder, whose commands may
+// run in passes, no command is larger than a chunk.
+void testASplitHeadsLastCommandHoldsWhatItsDraftReads() {
+  constexpr uint32_t kLast = kChunk + 128;
+  model::CommandLimits split = limits(kLast, 20);
+  split.prefillLanes = 1;
+  split.wholeAlone = true;
+  split.lastRows = kLast;
+  for (const test::TimingProfile *profile : {&test::kDense27B, &test::kM6FlashNextQ2})
+    for (const uint32_t prompt : {2049u, 2175u, 2176u, 2177u, 4097u, 4321u, 10'000u, 16'384u, 30'229u})
+      for (const bool contended : {false, true}) {
+        Sim sim(*profile, split, kDecodeShare);
+        sim.lane(1, 0, prompt);
+        if (contended) sim.decoder(2);
+        for (uint32_t left = prompt; left;) {
+          const BatchPlan plan = sim.plan();
+          if (plan.kind != WorkKind::Prefill) {
+            completeDecode(sim);
+            continue;
+          }
+          const uint32_t last = plan.items.front().tokenCount;
+          require(last <= (contended ? kChunk : kLast), "a split head's command is past its limit");
+          require(last <= kChunk || plan.passes == 1, "a command past a chunk runs in passes");
+          require(contended || left <= kLast || left - last >= kLast - 8, "a split head's last command is short");
+          left -= last;
+          for (sim.run(plan); sim.passes;) sim.run(sim.passes->plan);
+        }
+      }
+}
+
 // A lone streamed request: a long prompt takes a group of the model's command
 // rows, and a turn runs in passes each within G once a command was measured.
 void testALoneStreamedRequestRunsPassesWithinG() {
@@ -3531,6 +3562,7 @@ constexpr test::TestCase kTests[] = {
     {"testACommandHoldsOneLanePastAChunk", testACommandHoldsOneLanePastAChunk},
     {"testALoneDenseCommandRunsWhole", testALoneDenseCommandRunsWhole},
     {"testALoneStreamedRequestRunsPassesWithinG", testALoneStreamedRequestRunsPassesWithinG},
+    {"testASplitHeadsLastCommandHoldsWhatItsDraftReads", testASplitHeadsLastCommandHoldsWhatItsDraftReads},
     {"testThePairBoundIsPerLayerAndOnlyRowsMeetIt", testThePairBoundIsPerLayerAndOnlyRowsMeetIt},
     {"testEveryContendedUnitWithinItsBound", testEveryContendedUnitWithinItsBound},
     {"testAContendedSpillLaneKeepsItsGroupRows", testAContendedSpillLaneKeepsItsGroupRows},

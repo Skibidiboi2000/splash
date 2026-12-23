@@ -376,16 +376,17 @@ int main() {
     });
     auto remote = std::make_shared<splash::model::SocketRemote>(fds[0]);
     const std::vector<uint32_t> first{5, 6, 7}, second{5, 6, 9, 10};
-    remote->table(2, first, true);
-    remote->table(2, first, true);
+    remote->table(2, 0, first, true);
+    remote->table(2, 0, first, true);
     const std::array<uint32_t, 2> cleared{9, 10};
     remote->cleared(cleared);
     const std::array<splash::kv::PageCopy, 1> copies{{{3, 4}}};
     remote->copied(copies);
-    remote->table(2, second, true);
-    remote->table(1, first, false);
+    remote->table(2, 0, second, true);
+    remote->table(1, 0, first, false);
+    remote->table(1, 2, second, true);
     remote->released(64, 32);
-    remote->table(1, first, false);
+    remote->table(1, 0, first, false);
     uint32_t id = 0;
     {
       const splash::model::StageState state(remote);
@@ -400,17 +401,19 @@ int main() {
       return at < seen.size() && seen[at].header.op == op && (seq < 0 || seen[at].header.seq == seq) &&
              seen[at].header.pos == pos && seen[at].header.a == a && seen[at].words == words;
     };
-    expect(seen.size() == 11, "an unchanged page list is not sent again");
+    expect(seen.size() == 12, "an unchanged page list is not sent again");
     expect(is(0, split::kPages, 2, 0, 1, {5, 6, 7}), "a sequence's first page list goes whole");
     expect(is(1, split::kCleared, -1, 0, 0, {9, 10}) && is(2, split::kCopied, -1, 0, 0, {3, 4}),
            "what the engine left goes out first, in order");
     expect(is(3, split::kPages, 2, 2, 1, {9, 10}), "a changed page list goes from its first change");
     expect(is(4, split::kPages, 1, 0, 0, {5, 6, 7}), "each sequence has its own page list");
-    expect(is(5, split::kReleased, -1, 64, 32, {}), "released pages are named by their run");
-    expect(is(6, split::kPages, 1, 0, 0, {5, 6, 7}), "after a release the same page list goes again, whole");
-    expect(is(7, split::kSave, 2, 96, int(id), {}) && is(8, split::kRestore, 2, 96, int(id), {}),
+    expect(is(5, split::kPages, 1, 0, 1, {5, 6, 9, 10}) && seen[5].header.b == 2 && seen[4].header.b == 0,
+           "a sequence's window pages are lists of their own");
+    expect(is(6, split::kReleased, -1, 64, 32, {}), "released pages are named by their run");
+    expect(is(7, split::kPages, 1, 0, 0, {5, 6, 7}), "after a release the same page list goes again, whole");
+    expect(is(8, split::kSave, 2, 96, int(id), {}) && is(9, split::kRestore, 2, 96, int(id), {}),
            "a state is saved and restored by its id and position");
-    expect(is(9, split::kDropState, -1, 0, int(id), {}), "a state goes with the head's");
+    expect(is(10, split::kDropState, -1, 0, int(id), {}), "a state goes with the head's");
   }
   ::shutdown(fds[0], SHUT_RDWR);
   ::close(fds[0]);
@@ -425,6 +428,12 @@ int main() {
     expect(!pages.missing(table, 71).empty(), "a row past them is not");
     expect(!pages.missing(std::vector<uint32_t>{1, 3}, 64).empty(), "a page of another block is not the block's");
     expect(!pages.missing(std::vector<uint32_t>{3}, 64).empty(), "a page list that ends short holds no more");
+    pages.wrote(std::vector<uint32_t>{3, 1, 7}, 64, 70, 1);
+    expect(pages.missing(std::vector<uint32_t>{splash::kv::kAbsentPage, splash::kv::kAbsentPage, 7}, 70, 64, 1).empty(),
+           "a window's pages are held from its first row");
+    expect(!pages.missing(std::vector<uint32_t>{3, 1, 7}, 70).empty(), "a window page is not its block's base page");
+    expect(!pages.missing(std::vector<uint32_t>{splash::kv::kAbsentPage, 1, 5}, 70).empty(),
+           "a page the head let go of is missing");
     pages.copied({5, 6});
     expect(pages.missing(std::vector<uint32_t>{3, 1, 6}, 70).empty(), "a copied page holds what its source held");
     pages.cleared(1);
@@ -443,7 +452,7 @@ int main() {
     expect(refused, "a page past the stage's pool is refused");
   }
 
-  expect(splash::model::split::kWireProto == 6, "the C++ split wire is protocol 6");
+  expect(splash::model::split::kWireProto == 7, "the C++ split wire is protocol 7");
   if (failures == 0) std::printf("split-remote: PASS\n");
   return failures == 0 ? 0 : 1;
 }

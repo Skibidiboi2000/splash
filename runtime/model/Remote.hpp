@@ -62,9 +62,11 @@ public:
   virtual void dropKv(int seq) = 0;
   virtual void reset(int seq) = 0;
   // The physical pages of a sequence's K/V, which the stages keep under the
-  // same ids: before each of its passes. `checked` has them verify that they
-  // hold what a pass reads.
-  virtual void table(int seq, std::span<const uint32_t> pages, bool checked) = 0;
+  // same ids: before each of its passes, list 0 its blocks' base pages and
+  // list `unit` the unit-th page of each block's window unit (kv::Layout::
+  // windowUnitPages), kv::kAbsentPage where the window passed it. `checked`
+  // has them verify that they hold what a pass reads.
+  virtual void table(int seq, uint32_t unit, std::span<const uint32_t> pages, bool checked) = 0;
   // The stages' part of a state the head caches (StageState): saved as the
   // sequence reaches `tokens`, in the pass or commit sent next or, where the
   // sequence stands there, at once. restore() is false where a stage does not
@@ -125,7 +127,7 @@ public:
   int grow(int seq, int need) override { return control(split::kGrow, seq, 0, 0, need, 0); }
   void dropKv(int seq) override { control(split::kDropKv, seq, -1, 0, 0, 0); }
   void reset(int seq) override { control(split::kReset, seq, -1, 0, 0, 0); }
-  void table(int seq, std::span<const uint32_t> pages, bool checked) override;
+  void table(int seq, uint32_t unit, std::span<const uint32_t> pages, bool checked) override;
   uint32_t newState() override { return nextState_++; }
   void save(int seq, uint32_t state, uint32_t tokens) override;
   bool restore(int seq, uint32_t state, uint32_t tokens) override {
@@ -146,7 +148,7 @@ private:
   void post(split::Op op, uint32_t pos, uint32_t a, std::span<const std::byte> payload);
   // The rest assume mutex_ is held. Writes the notes left, then one of its own.
   bool sendPosted();
-  bool note(split::Op op, int seq, uint32_t pos, uint32_t a, std::span<const std::byte> payload);
+  bool note(split::Op op, int seq, uint32_t pos, uint32_t a, uint32_t b, std::span<const std::byte> payload);
   // Reads the oldest quiet chunk's answer, if any is owed.
   bool readOwed();
   // Reads every owed answer, in order.
@@ -168,12 +170,12 @@ private:
   uint32_t next_id_ = 1;
   std::string lost_;
   std::vector<Captures> kept_; // the quiet chunks' the stage keeps for the prompt's next pass, in order
-  // The page list each sequence's stage holds, and whether it is checked.
+  // A page list of a sequence as its stage holds it, and whether it is checked.
   struct Table final {
     std::vector<uint32_t> pages;
     bool checked = false;
   };
-  std::vector<Table> tables_;
+  std::vector<std::vector<Table>> tables_; // by sequence, then list
   std::atomic<uint32_t> nextState_{1};
   std::mutex postedMutex_;
   std::vector<uint8_t> posted_;

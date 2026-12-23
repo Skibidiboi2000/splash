@@ -48,15 +48,19 @@ inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // arrive while it runs wait for the whole command: four chunks read a layer
 // once per 8192 rows and keep both bounded.
 inline constexpr uint32_t kPrefillGroupChunks = 4;
-// The least rows of a chunk of a split head's command, for a prompt that reads
-// `prompt` tokens (Runtime::Impl::preparePrefill). A prompt takes both Macs
-// its rows and its largest chunk's again, the time until the stage starts, so
-// a short one takes small chunks; but a row costs more in them (2.5 ms in 532
-// rows, 2.3 in 1068 and 2.2 in 2128, two M1 Pros), which a long one pays on
-// every row (40K tokens in chunks of 1024 took 9% longer).
-[[nodiscard]] constexpr uint32_t splitStepRows(uint64_t prompt) noexcept {
+// The least rows of a chunk of a split head's command of `rows`, with `after`
+// rows of the prompt left past it (Runtime::Impl::preparePrefill). A prompt
+// takes both Macs its rows and its largest late chunk's again, the time the
+// stage runs behind, so its last command takes small chunks and the one before
+// it, or any of a short prompt, middling ones; but a chunk costs a fixed part
+// (two M1 Pros: a MoE target's rows 2.5 ms each in 532 rows, 2.3 in 1068 and
+// 2.2 in 2128; a dense one's, on the Neural Engine, 0.35 s a chunk and 3.6 ms
+// a row), which a long prompt pays on every row.
+[[nodiscard]] constexpr uint32_t splitStepRows(bool dense, uint64_t prompt, uint64_t after) noexcept {
   constexpr uint32_t chunk = ExecutionLimits::prefillTokenBudget;
-  return prompt <= 2 * chunk ? 256 : prompt <= 4 * chunk ? 1024 : chunk;
+  // A short tail may follow in a command of its own (Scheduler::trimmedTail).
+  if (after < 128) return dense ? 320 : 256;
+  return prompt <= (dense ? 8 : 4) * chunk || after <= chunk + chunk / 4 ? chunk / 2 : chunk;
 }
 inline constexpr uint32_t kTileRows = kv::kPageTokens;
 inline constexpr uint32_t kDraftCacheStride = ExecutionLimits::draftContextTokens;
@@ -155,11 +159,15 @@ struct RuntimeGeometry final {
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
     if (result.target.heldLo() || result.target.heldHi() != result.target.layers) {
-      // A split's command holds kPrefillRows rows: a stage's one chunk, a
-      // head's one or its quarters (Runtime::Impl::preparePrefill).
+      // A split's chunk holds kPrefillRows rows, a stage's command one, a
+      // head's one or up to four smaller (Runtime::Impl::preparePrefill),
+      // which together hold what a draft reads of a prompt: its window before
+      // the prompt's last state, and the rows after that.
+      // A dense target's are whole functions of its Neural Engine split but
+      // the first, which takes the rows over.
       if (!result.target.heldLo()) {
         result.prefillChunks = 4;
-        result.prefillChunkRows = kPrefillRows / 4;
+        result.prefillChunkRows = kPrefillRows / 4 + (result.target.ffnKind == QwenFfnKind::Dense ? 4 : 1) * kTileRows;
       }
     } else if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
@@ -221,6 +229,7 @@ struct RuntimeGeometry final {
                               ? 1u
                               : std::numeric_limits<uint32_t>::max(),
           .wholeAlone = geometry.headsSplit(),
+          .lastRows = geometry.headsSplit() ? kPrefillRows + 4 * kTileRows : 0u,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts,
           .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};

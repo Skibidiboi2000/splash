@@ -89,7 +89,7 @@ void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn) {
 
 QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry,
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
-    : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
+    : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators), hi_(geometry.layers) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
 }
 
@@ -187,6 +187,13 @@ ops::AneFfn *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks,
                                  ops::AneFfn *aneFfn) const {
   uint32_t rows = 0;
   for (const QwenTargetPrefillChunk &chunk : chunks) rows += chunk.rows;
+  // A Mac of a split runs its chunks one after another, each a step of its own
+  // (prefillStep).
+  if (aneFfn && geometry_.splitRun()) {
+    if (layers.first != heldLo() || layers.end != geometry_.heldHi())
+      throw std::invalid_argument("a prefill the Neural Engine splits runs every layer its Mac holds");
+    return aneFfn;
+  }
   if (!aneFfn || !aneFfn->splits(rows)) return nullptr;
   const uint32_t first = aneFfn->firstStepRows(rows);
   if (layers.first || layers.end != geometry_.layers || chunks.front().rows != first ||
@@ -236,7 +243,9 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
   // GDN and attention layers it holds before them.
   for (uint32_t layer = 0; layer < heldLo(); ++layer)
     ++(geometry_.isFullAttentionLayer(layer) ? step.attentionLayer : step.gdnLayer);
-  step.aneFfn = aneFfn;
+  // Each chunk of a split's command is a step of its own, which the Neural
+  // Engine takes or not.
+  step.aneFfn = aneFfn && geometry_.splitRun() && !aneFfn->splits(chunk.rows) ? nullptr : aneFfn;
   return step;
 }
 
@@ -479,7 +488,7 @@ void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops
       ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows,
                                  b.linearScratch, denseFfnInput(step, ffn));
   if (step.splitsFfn()) {
-    step.aneFfn->add(step.graph, index, buffers, std::move(residual), std::move(output), rows);
+    step.aneFfn->add(step.graph, index - heldLo(), buffers, std::move(residual), std::move(output), rows);
     return;
   }
   linear.addSwiGlu(step.graph, ffn, buffers, std::move(residual), std::move(output), rows, step.rows, normalized);
@@ -498,7 +507,7 @@ std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillSte
   // (addPrefillLayers); read rows alone run on the GPU.
   if (step.aneFfn) step.aneFfn->join(step.graph);
   if (step.splitsFfn()) {
-    step.aneFfn->add(step.graph, index, buffers, stream, stream, rows, &postNorm);
+    step.aneFfn->add(step.graph, index - heldLo(), buffers, stream, stream, rows, &postNorm);
     return std::nullopt;
   }
   linear.addGateUp(step.graph, ffn, buffers, rows, step.rows, normalized);

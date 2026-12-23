@@ -18,7 +18,8 @@
 namespace splash::model::split {
 
 inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
-// Version 6 gives the stage the head's page ids and has it save and restore a
+// Version 7 names a page list of a sequence, whose blocks hold window pages
+// beside their base page. Version 6 gives the stage the head's page ids and has it save and restore a
 // state beside each of the head's, so that a prompt resumes on both Macs.
 // Version 5 lets a quiet chunk carry captures, which its stage keeps for the
 // next prompt chunk's answer. Version 4 adds quiet prompt chunks. Version 3 sends a decode step's lanes
@@ -26,7 +27,7 @@ inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
 // them in one commit; version 2 sent one lane's layout and a commit a lane.
 // Version 2 sent capture layer ids and row spans separately; version 1
 // carried at most two capture ids in header words and one row run per layer.
-inline constexpr uint16_t kWireProto = 6;
+inline constexpr uint16_t kWireProto = 7;
 
 // A pass's op is its kind; the rest are the head's control messages.
 enum Op : uint16_t {
@@ -51,8 +52,8 @@ enum Op : uint16_t {
   // stage's commit writes.
   kCommit = 20,
   // Notes, which no answer follows (a failed one fails the next message that
-  // has one). A sequence's page list from entry `pos` on, its end where the
-  // payload ends; `a` is 1 where the stage checks that it holds what a pass
+  // has one). A sequence's page list `b` (0 its base pages, then its window
+  // units') from entry `pos` on, its end where the payload ends; `a` is 1 where the stage checks that it holds what a pass
   // reads (not a warmup's, whose pages nothing wrote).
   kPages = 21,
   kCopied = 22,   // pages the head copied: pairs of ids, from and to

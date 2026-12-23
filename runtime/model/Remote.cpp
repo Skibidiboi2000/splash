@@ -412,13 +412,15 @@ bool SocketRemote::sendPosted() {
   return false;
 }
 
-bool SocketRemote::note(split::Op op, int seq, uint32_t pos, uint32_t a, std::span<const std::byte> payload) {
+bool SocketRemote::note(split::Op op, int seq, uint32_t pos, uint32_t a, uint32_t b,
+                        std::span<const std::byte> payload) {
   if (!sendPosted()) return false;
   split::Header h;
   h.op = op;
   h.seq = seq;
   h.pos = int(pos);
   h.a = int(a);
+  h.b = int(b);
   if (split::writeMessage(fd_, h, payload.data(), payload.size())) return true;
   lost_ = "the stage stopped answering (the connection failed)";
   return false;
@@ -435,23 +437,25 @@ void SocketRemote::released(uint32_t first, uint32_t pages) {
   forgetTables_ = true;
 }
 
-void SocketRemote::table(int seq, std::span<const uint32_t> pages, bool checked) {
+void SocketRemote::table(int seq, uint32_t unit, std::span<const uint32_t> pages, bool checked) {
   std::lock_guard<std::mutex> lock(mutex_);
   // First what the engine left: a page released since may be in the list again.
   if (seq < 0 || !sendPosted()) return;
   if (tables_.size() <= size_t(seq)) tables_.resize(size_t(seq) + 1);
-  Table &sent = tables_[size_t(seq)];
+  std::vector<Table> &lists = tables_[size_t(seq)];
+  if (lists.size() <= unit) lists.resize(size_t{unit} + 1);
+  Table &sent = lists[unit];
   const size_t shared = std::min(sent.pages.size(), pages.size());
   const auto same = size_t(std::mismatch(pages.begin(), pages.begin() + std::ptrdiff_t(shared), sent.pages.begin()).first -
                            pages.begin());
   if (same == pages.size() && same == sent.pages.size() && checked == sent.checked) return;
-  if (!note(split::kPages, seq, uint32_t(same), checked, std::as_bytes(pages.subspan(same)))) return;
+  if (!note(split::kPages, seq, uint32_t(same), checked, unit, std::as_bytes(pages.subspan(same)))) return;
   sent = {{pages.begin(), pages.end()}, checked};
 }
 
 void SocketRemote::save(int seq, uint32_t state, uint32_t tokens) {
   std::lock_guard<std::mutex> lock(mutex_);
-  static_cast<void>(note(split::kSave, seq, tokens, state, {}));
+  static_cast<void>(note(split::kSave, seq, tokens, state, 0, {}));
 }
 
 void SocketRemote::commit(std::span<const uint32_t> retainedRows) {

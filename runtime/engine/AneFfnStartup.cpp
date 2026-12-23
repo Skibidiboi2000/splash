@@ -206,7 +206,7 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
       setting.given ? std::optional(ane_ffn::nearestUnits(setting.given->share, model.units)) : std::nullopt;
   // Two steps where a command of them queues no more evaluations than the
   // Neural Engine holds in flight.
-  const bool twoSteps = ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two);
+  const bool twoSteps = model.pipelines && ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two);
   const bool mma = model.simdgroupMma;
   const uint32_t givenRows = setting.given
                                  ? setting.given->minimumRows.value_or(mma ? 256 : ops::AneFfn::kMinimumRows)
@@ -427,7 +427,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     const ane_ffn::Model pipelined = ane_ffn::twoSteps(fitted, timings);
     const double pipelinedAlone = timings.gpuAlone + timings.mixer;
     const auto twoStepTime = [&](uint32_t share) { return pipelined(static_cast<double>(share) / model.units); };
-    std::optional<uint32_t> two = ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two)
+    std::optional<uint32_t> two = model.pipelines && ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two)
                                       ? choice(pipelined, pipelinedAlone) : std::nullopt;
     if (!first && !two)
       return noGain("no Neural Engine split beats its " + fixed(timings.gpuAlone) + layer + " by enough");

@@ -546,6 +546,13 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
 std::array<std::vector<uint32_t>, 2> AneFfn::programRows(Shares shares, bool mma) {
   const uint32_t least = minimumFunctionRows(mma);
   const uint32_t lastSingle = (twoStepRows(mma) + kProgramStep - 2) / kProgramStep * kProgramStep;
+  // An M1 Pro's compiler refuses one step alone in 15 functions of Muse
+  // Glimmer's channels, and takes 12: every second one past half the most rows.
+  if (mma && shares.oneStep && !shares.twoSteps) {
+    std::vector<uint32_t> rows = functionRows(least, kMaximumRows);
+    std::erase_if(rows, [](uint32_t count) { return count > kMaximumRows / 2 && count % (2 * kProgramStep); });
+    return {std::move(rows), {}};
+  }
   return {shares.oneStep ? functionRows(least, shares.twoSteps ? lastSingle : kMaximumRows)
                          : std::vector<uint32_t>{},
           shares.twoSteps ? functionRows(least, kMaximumRows / 2) : std::vector<uint32_t>{}};
@@ -763,7 +770,7 @@ bool AneFfn::begin(Steps steps) {
     warnStopped();
   }
   jobs_.clear();
-  layersAdded_ = 0;
+  layersAdded_ = layersBefore_ = 0;
   pending_.reset();
   return !handoff_.retired();
 }
@@ -794,6 +801,11 @@ void AneFfn::encode(metal::CommandGraph &graph, uint32_t layer, const PrefillFfn
   if (rows < minimumFunctionRows(linear_.calibration().simdgroupMma) || rows > kMaximumRows)
     throw std::invalid_argument("ANE FFN split does not take a step of these rows");
   if (pending_) throw std::logic_error("ANE FFN split adds a step before it joined the one before");
+  // A step that runs its layers after another ran all of its own.
+  if (!layer && layersAdded_ > 1) {
+    layersBefore_ += layersAdded_;
+    layersAdded_ = 0;
+  }
   const bool next = layer == layersAdded_, again = layersAdded_ && layer + 1 == layersAdded_;
   if ((!next && !again) || layer >= planes_.size())
     throw std::logic_error("ANE FFN split adds layer " + std::to_string(layer) + " after " +
@@ -809,7 +821,8 @@ void AneFfn::encode(metal::CommandGraph &graph, uint32_t layer, const PrefillFfn
   if (ane && found == current.evaluations.end())
     throw std::invalid_argument("ANE FFN has no function of the step's rows");
   const auto index = static_cast<uint32_t>(found - current.evaluations.begin());
-  // Each command stages layer 0's weights, then each layer the next one's.
+  // Each run of the layers stages layer 0's weights, then each layer the next
+  // one's: no evaluation reads either set as a run begins.
   if (!layersAdded_) addWeights(graph, 0, 0);
   graph.add("ane_ffn_rotate", {ffn.normalized, memory_.signs, memory_.rotated, memory_.tokenScale.buffer},
             AneFfnRotateParams{shape_.hidden}, {rows, 1, 1}, {rotateThreads(shape_.hidden), 1, 1});
@@ -851,7 +864,7 @@ metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::Com
                            " evaluations, more than the Neural Engine holds in flight");
   const std::vector<Job> jobs = std::exchange(jobs_, {});
   unfinished_ = !jobs.empty();
-  committedLayers_ = jobs.empty() ? 0 : layersAdded_;
+  committedLayers_ = jobs.empty() ? 0 : layersBefore_ + layersAdded_;
   committedEvaluations_ = static_cast<uint32_t>(jobs.size());
   committedRows_ = 0;
   for (const Job &job : jobs) committedRows_ += share().evaluations[job.evaluation].rows;

@@ -1772,6 +1772,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
   model.simdgroupMma = operators.calibration().simdgroupMma;
+  model.pipelines =
+      model.layers == std::visit([](const auto &layout) { return layout.layers; }, loaded.descriptor.target);
   // How its FFNs end, as its layout says (QwenTargetDimensions::ffnEndsOnResidual).
   const ops::AneFfn::End end =
       std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
@@ -1820,7 +1822,7 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     });
     return prepared;
   };
-  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
+  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + (model.pipelines ? "" : " one step") + " device " +
                           backend.capabilities().deviceName + " macos " +
                           [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
                           std::string(buildId) + " most ";

@@ -255,8 +255,13 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     ActualMemoryReporter memoryReporter, const std::function<uint32_t(double)> &setUp, bool stage, bool split) {
   RuntimeBootstrapReport report = reportForPlan(memoryPlan);
   // A stage of a split runs no warmup of its own: its passes are its head's
-  // rows, which no warmup request has. Its first pass creates its kernels.
+  // rows, which no warmup request has. Its first pass creates its kernels. Its
+  // Neural Engine split takes the GPU time of a pass of the most rows.
   if (stage) {
+    if (setUp) {
+      const model::WarmupStepResult most = modelRuntime.warmupPrefill(model::ExecutionLimits::prefillTokenBudget);
+      if (const uint32_t rows = setUp(1000.0 * most.wallSeconds)) static_cast<void>(modelRuntime.warmupPrefill(rows));
+    }
     report.stage = RuntimeBootstrapStage::Ready;
     report.message = "a stage of a split warms up on its head's passes";
     return report;

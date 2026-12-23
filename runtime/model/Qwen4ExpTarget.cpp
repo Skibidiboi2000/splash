@@ -14,8 +14,6 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
-#include <condition_variable>
-#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -103,8 +101,7 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
                                metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                uint32_t prefillChunks)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
-      steps_(weights, geometry_, backend, prefillChunks), hi_(geometry.layers) {
-  setSplit(0, geometry.layers, nullptr);
+      steps_(weights, geometry_, backend, prefillChunks) {
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   const LayerLoop loop = weights.layout.loop();
@@ -142,48 +139,6 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
 }
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
-
-metal::MetalBuffer Qwen4ExpTarget::splitFinalHidden() const { return splitFinalHidden_; }
-
-void Qwen4ExpTarget::stageRowsIn(metal::CommandGraph &graph, const Qwen4Scratch &h, uint32_t rows, const void *x,
-                                 const void *y, const void *inj) {
-  // The step's scratch: the streams the layers read (fp32), the block output
-  // (bf16) and the injection weights (fp32).
-  const size_t xb = size_t(rows) * geometry_.streamWidth() * sizeof(float);
-  const size_t yb = size_t(rows) * geometry_.hiddenSize * sizeof(uint16_t);
-  const size_t ib = size_t(rows) * geometry_.hyperConnections * sizeof(float);
-  graph.host([streams = h.streams, branch = h.branch, weights = h.weights, x, y, inj, xb, yb, ib] {
-    std::memcpy(streams.contents(), x, xb);
-    std::memcpy(branch.contents(), y, yb);
-    std::memcpy(weights.contents(), inj, ib);
-  });
-}
-
-void Qwen4ExpTarget::stageRowsOut(metal::CommandGraph &graph, const Qwen4Scratch &h, uint32_t rows, bool prefill,
-                                  void *x, void *y, void *inj) {
-  const size_t xb = size_t(rows) * geometry_.streamWidth() * sizeof(float);
-  const size_t yb = size_t(rows) * geometry_.hiddenSize * sizeof(uint16_t);
-  const size_t ib = size_t(rows) * geometry_.hyperConnections * sizeof(float);
-  graph.host([streams = h.streams, branch = h.branch, weights = h.weights, x, y, inj, xb, yb, ib, prefill] {
-    std::memcpy(x, streams.contents(), xb);
-    if (prefill) return;  // a prefill's way back carries the streams alone
-    std::memcpy(y, branch.contents(), yb);
-    std::memcpy(inj, weights.contents(), ib);
-  });
-}
-
-void Qwen4ExpTarget::setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote) {
-  const uint32_t layers = geometry_.layers;
-  if (lo > hi || hi > layers)
-    throw std::invalid_argument("a split's layers are a run of the model's");
-  if (lo != 0 && remote)
-    throw std::invalid_argument("a stage (layers after the head's) sends nothing on");
-  if (lo == 0 && hi < layers && !remote)
-    throw std::invalid_argument("a head with layers left over needs the Macs that run them");
-  lo_ = lo;
-  hi_ = hi;
-  remote_ = std::move(remote);
-}
 
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::scratchBuffers() const { return steps_.buffers(); }
 
@@ -233,12 +188,6 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       step.ffn.laneRows = step.buffers.laneRows;
     }
   }
-  // A split head's chunks run one after another, each handed to the stage at
-  // the head's last layer.
-  for (PrefillStep &step : steps) {
-    step.stepMajor = remote_ && steps.size() > 1 && !step.decode;
-    step.last = &step == &steps.back();
-  }
   // In the pass that runs the PLE layer: a command's one chunk stages its
   // rows here, so that the work added before the PLE layer's gather runs
   // beside its stage (Qwen4Steps::addPrefillStage), and reads the next
@@ -253,52 +202,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     else
       steps.back().readAhead = steps_.readAhead(chunks);
   }
-  // A stage: the head's rows in before its layers, and the state after them out.
-  const bool stage = lo_ > 0;
-  if (stage) {
-    const QwenTargetPrefillChunk &chunk = chunks.front();
-    const uint32_t rows = chunk.rows;
-    const Qwen4Scratch &h = steps.front().scratch;
-    stageRowsIn(graph, h, rows, stageIn_.x, stageIn_.y, stageIn_.inj);
-    const std::vector<metal::MetalBuffer> outputs = addPrefillLayers(std::span(steps), *this, layers);
-    stageRowsOut(graph, h, rows, !chunk.decode, stageOut_.x, stageOut_.y, stageOut_.inj);
-    // The draft's captures of this run's layers, which its head's draft reads:
-    // each capture layer's rows of every span after the state, in capture
-    // slot order (the head's wire carries the spans).
-    if (!stageCaptureLayers_.empty() && !stageCaptureSpans_.empty()) {
-      metal::MetalBuffer captured = steps.front().buffers.captured;
-      if (chunk.decode) {
-        // A decode step's captures are the rows of its one lane, in the
-        // decode arena's captured hidden rows.
-        captured = stageDecodeCaptured_;
-      }
-      // The captured rows are a row of every capture's hidden values: slot s
-      // of row r at r * capturedHiddenSize + s * hiddenSize.
-      const uint32_t width = geometry_.hiddenSize, rowWidth = geometry_.capturedHiddenSize();
-      // The slots of the layers this Mac runs: its geometry numbers a capture
-      // slot for every layer of the trunk, those before its run too.
-      const std::vector<uint32_t> slots = stageCaptureSlots_;
-      const std::vector<split::CaptureSpan> spans = stageCaptureSpans_;
-      // Nothing to copy where the pass holds no captured rows (its chunk captures
-      // none: the arena's view is empty).
-      if (!captured.contents() || !stageOut_.captures) return outputs;
-      graph.host([captured, out = stageOut_.captures, width, rowWidth, slots, spans] {
-        const auto *source = static_cast<const uint8_t *>(captured.contents());
-        auto *destination = static_cast<uint8_t *>(out);
-        uint32_t outRow = 0;
-        for (size_t at = 0; at < slots.size(); ++at)
-          for (const split::CaptureSpan &span : spans)
-            for (uint32_t row = 0; row < span.rows; ++row) {
-              std::memcpy(destination + uint64_t(outRow++) * width * sizeof(uint16_t),
-                          source + (uint64_t(span.dest + row) * rowWidth + uint64_t(slots[at]) * width) *
-                                       sizeof(uint16_t),
-                          uint64_t(width) * sizeof(uint16_t));
-            }
-      });
-    }
-    return outputs;
-  }
-  return addPrefillLayers(std::span(steps), *this, layers);
+  return addSplitLayers(std::span(steps), *this, layers);
 }
 
 ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
@@ -529,7 +433,7 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   // command's work is done; the hop runs on the CPU while the GPU waits,
   // never inside a GPU wait a slow network could time out.
   if (remote_ && index + 1 == hi_) {
-    addHop(step);
+    addHop(step, splitBuffers(step));
     // The final mix of the rows the hop brought back, into the streams, of
     // which the hidden rows are the head's final hidden (addPrefillEnd's
     // mix, which the runtime skips for a split).
@@ -548,146 +452,6 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   forEachPrefillCapture(step, index, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t rows) {
     addStreamCapture(step.graph, geometry_, slot, rowsOf<float>(h.streams, source, rows, geometry_.streamWidth()),
                      step.buffers.captured, destination, rows);
-  });
-}
-
-// The head's hop: the command signals an event once its work is done, the
-// host step waits for that on the CPU, sends the rows' state to the stages
-// and writes theirs back into the same buffers.
-void Qwen4ExpTarget::addHop(PrefillStep &step) const {
-  const std::shared_ptr<Remote> remote = remote_;
-  void *x = step.scratch.streams.contents();
-  void *y = step.scratch.branch.contents();
-  void *inj = step.scratch.weights.contents();
-  const int rows = static_cast<int>(step.rows);
-  const size_t xb = step.rows * geometry_.streamWidth() * sizeof(float);
-  const size_t yb = step.rows * geometry_.hiddenSize * sizeof(uint16_t);
-  const size_t ib = step.rows * geometry_.hyperConnections * sizeof(float);
-  const split::Op kind = step.decode ? split::kStep : split::kPrefill;
-  // The rows' first logical position: the chunk's committed tokens (a
-  // sequence's rowBegin is its offset in the chunk, not its position).
-  const int pos = step.chunks.empty() ? 0 : static_cast<int>(step.chunks.front().committed_tokens);
-  // A prompt chunk is one request's: its stage sequence.
-  const int seq = !step.decode && !step.sequences.empty() ? static_cast<int>(step.sequences.front().stage) : 0;
-  const int n_pend = step.decode ? static_cast<int>(step.decode->step.rows) : 0;
-  // A decode step's layout: its lane cap and the rows' tree and lane layout,
-  // which the draft's selector wrote on the device, for the stage's kernels.
-  const int lane_cap = step.decode ? static_cast<int>(step.decode->step.laneCap) : 0;
-  const metal::MetalBuffer tree = step.decode ? step.decode->tree : metal::MetalBuffer{};
-  const metal::MetalBuffer laneRows = step.decode ? step.buffers.laneRows : metal::MetalBuffer{};
-  const size_t tree_bytes = step.decode ? size_t(rows) * sizeof(SplashTreeRow) : 0;
-  // A decode step's lanes: each its stage sequence and first row's position,
-  // and its rows' place among the step's, which the draft's selector wrote on
-  // the device (the lane rows, in lane order).
-  const int lanes = step.decode ? static_cast<int>(step.decode->step.lanes) : 0;
-  std::vector<uint32_t> lane_seqs, lane_positions;
-  for (int lane = 0; lane < lanes; ++lane) {
-    lane_seqs.push_back(step.sequences[size_t(lane)].stage);
-    lane_positions.push_back(static_cast<uint32_t>(step.chunks[size_t(lane)].committed_tokens));
-  }
-  const size_t layout_bytes = tree_bytes + size_t(lanes) * sizeof(split::StageLane);
-  // The draft's captures of the stages' layers: their slots' rows, the head's
-  // own capture buffer's, which the hop fills back. A Qwen4 draft reads the
-  // mix the layer after an id reads (draftReadsNextMix), so id `d` is
-  // captured by layer `d + 1`: an id whose capturing layer runs on a stage
-  // (`captureLayer(d) >= hi_`) is captured there and comes back in the hop's
-  // reply.
-  std::vector<uint32_t> capture_layers, capture_slots;
-  for (size_t slot = 0; slot < stageCaptureIds_.size(); ++slot) {
-    const uint32_t id = stageCaptureIds_[slot];
-    const uint32_t layer = captureLayer(id);
-    if (layer >= hi_ && layer < geometry_.layers) {
-      capture_layers.push_back(id);
-      capture_slots.push_back(uint32_t(slot));
-    }
-  }
-  // The spans of the head's captured rows the stages fill: a decode step's
-  // rows from row 0, a prompt chunk's from its sequences' captures (each its
-  // chunk row and the destination row of the head's captured rows).
-  std::vector<split::CaptureSpan> capture_spans;
-  if (!capture_layers.empty()) {
-    if (step.decode) {
-      capture_spans.push_back({0, 0, uint32_t(rows)});
-    } else {
-      for (const QwenTargetPrefillSequence &sequence : step.sequences)
-        for (uint32_t c = 0; c < sequence.captureCount; ++c) {
-          const QwenTargetPrefillCapture &capture = sequence.captures[c];
-          if (capture.rows) capture_spans.push_back({capture.sourceStart, capture.destinationStart, capture.rows});
-        }
-    }
-  }
-  const metal::MetalBuffer captured = step.decode ? step.decode->capturedTargetHidden
-                                                  : step.buffers.captured;
-  const size_t capture_row = size_t(geometry_.hiddenSize) * sizeof(uint16_t);
-  const size_t captures_row_width = size_t(geometry_.capturedHiddenSize()) * sizeof(uint16_t);
-  void *captures = captured.contents();
-  // A prompt chunk whose final hidden nobody reads: the stage's answer is
-  // empty, so the head need not wait for it. The captures of a chunk before
-  // its command's last come with that one's, before the draft reads any.
-  const bool quiet =
-      !step.decode && (capture_spans.empty() || !step.last) && std::ranges::none_of(step.sequences, &QwenTargetPrefillSequence::readsFinal);
-  // Each sequence's pages as the pass reads them, and the states it reaches.
-  struct Sequence final {
-    int seq;
-    bool checked;
-    std::vector<uint32_t> pages;
-    std::vector<QwenTargetStageSave> saves;
-  };
-  auto held = std::make_shared<std::vector<Sequence>>();
-  for (const QwenTargetPrefillSequence &sequence : step.sequences)
-    held->push_back({int(sequence.stage), sequence.stageChecked,
-                     {sequence.stagePages.begin(), sequence.stagePages.end()}, sequence.stageSaves});
-  const auto exchange = [remote, held, kind, seq, pos, rows, n_pend, lane_cap, lanes, lane_seqs, lane_positions, tree,
-                         laneRows, tree_bytes, layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots,
-                         capture_spans, captures, capture_row, captures_row_width, quiet] {
-    for (const Sequence &sequence : *held) {
-      remote->table(sequence.seq, sequence.pages, sequence.checked);
-      for (const QwenTargetStageSave &save : sequence.saves) remote->save(sequence.seq, save.state, save.tokens);
-    }
-    if (quiet) {
-      if (!remote->postChunk(seq, pos, rows, x, y, inj, xb, yb, ib, capture_layers, capture_slots, capture_spans,
-                             captures, capture_row, captures_row_width))
-        std::fprintf(stderr, "HOP-FAIL %s\n", remote->lost().c_str());
-      return;
-    }
-    std::vector<uint8_t> layout(layout_bytes);
-    if (tree_bytes) std::memcpy(layout.data(), tree.contents(), tree_bytes);
-    for (int lane = 0; lane < lanes; ++lane) {
-      SplashLaneRows span{};
-      std::memcpy(&span, static_cast<const uint8_t *>(laneRows.contents()) + size_t(lane) * sizeof span, sizeof span);
-      const split::StageLane entry{lane_seqs[size_t(lane)], lane_positions[size_t(lane)], span.first, span.rows};
-      std::memcpy(layout.data() + tree_bytes + size_t(lane) * sizeof entry, &entry, sizeof entry);
-    }
-    if (!remote->pass(kind, seq, pos, rows, n_pend, lane_cap, lanes, layout.data(), layout.size(), x, y, inj, xb, yb,
-                      ib,
-                      capture_layers, capture_slots, capture_spans, captures, capture_row, captures_row_width))
-      std::fprintf(stderr, "HOP-FAIL %s\n", remote->lost().c_str());
-  };
-  if (step.decode && decodeHop_) {
-    *decodeHop_ = {step.graph.cut(), exchange};
-    return;
-  }
-  // The host step runs while the GPU is held at the wait: its work waits for
-  // the GPU's own signal (the event's notify), then does the hop, and the
-  // dispatches after it (the reply's) wait for the work to return.
-  if (!hopEvent_) hopEvent_ = backend_.newSharedEvent();
-  const uint64_t value = ++hopValue_;
-  const metal::SharedEvent event = hopEvent_;
-  step.graph.signal(event, value);
-  step.graph.host([event, value, exchange] {
-    std::mutex mutex;
-    std::condition_variable reached;
-    bool signaled = false;
-    event.notify(value, [&mutex, &reached, &signaled] {
-      std::lock_guard<std::mutex> lock(mutex);
-      signaled = true;
-      reached.notify_all();
-    });
-    {
-      std::unique_lock<std::mutex> lock(mutex);
-      reached.wait(lock, [&signaled] { return signaled; });
-    }
-    exchange();
   });
 }
 

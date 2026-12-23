@@ -240,7 +240,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 37,766 adds 46 for tickets of several decode cycles, which a split's head
 # runs beside its stage: their output as it comes, their early end, and the
 # KV of their rows.
-ENGINE_LINE_BUDGET = 37_766
+# 37,782 adds 16 for a split head's prompts, whose last command holds all its
+# draft reads, and for the Neural Engine on the Macs of a dense split.
+ENGINE_LINE_BUDGET = 37_782
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

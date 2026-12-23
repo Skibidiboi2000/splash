@@ -166,7 +166,7 @@ public:
                                              End end = End::Residual);
   // The rows of the functions of a split of `shares`, ascending, by kind of
   // command: of one share, one step's every kProgramStep rows from
-  // kMinimumRows to kMaximumRows (13), 1.7.0's; of both, one step's to
+  // kMinimumRows to kMaximumRows (13), 1.7.0's (12 on Apple7/8, from fewer rows); of both, one step's to
   // kTwoStepRows (5), whose last holds the chunks below it, and the halves'
   // from kMinimumRows to half the most rows (5). The rows a split takes only
   // choose among them (setRows), so every split of the same shares runs the
@@ -248,7 +248,9 @@ public:
   // postNorm(FFN) on the fp32 residual stream, in place (output is residual,
   // Normalization::addRmsResidual), whose norm join() runs too. Each step
   // adds its layers in order from layer 0, the steps of a layer one after the
-  // other, and join() comes between adds: the first step's join once the
+  // other or, of one step's share, each step all of its layers before the next
+  // (a layer split's head, whose stage starts on the first), and join() comes
+  // between adds: the first step's join once the
   // second step's mixer is encoded, the second's once the first step's next
   // mixer is.
   void add(metal::CommandGraph &graph, uint32_t layer, const PrefillFfnBuffers &ffn, metal::MetalBuffer residual,
@@ -434,10 +436,10 @@ private:
   // The kind of the command being encoded.
   Steps steps_ = Steps::One;
   // The jobs of the command being encoded, which commit() starts; the
-  // layers it has added, and the join of the step added last until join()
-  // encodes it.
+  // layers its current run of them has added and those of the runs before, and
+  // the join of the step added last until join() encodes it.
   std::vector<Job> jobs_;
-  uint32_t layersAdded_ = 0;
+  uint32_t layersAdded_ = 0, layersBefore_ = 0;
   std::optional<Join> pending_;
   // The layers and evaluations of the command committed last, and its
   // evaluations' function rows over a layer.

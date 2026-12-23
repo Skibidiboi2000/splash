@@ -544,6 +544,13 @@ uint32_t Scheduler::groupRows(const Lane &lane) const {
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
+  // The odd rows of a prompt go first where its last command holds a fixed
+  // count, more than a chunk: alone, as beside a decoder it may run in passes.
+  if (const uint32_t last = limits_.lastRows, left = lane.remaining();
+      last && left > kChunk && !contended(lane.request->spec.priority)) {
+    const uint32_t before = left > last ? tilesUp(left - last) : 0;
+    return std::min(before ? (before - 1) % kChunk + 1 : left, lane.shape.rowCap);
+  }
   return tilesDown(std::min({uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows,
                              lane.shape.rowCap}),
                    lane.remaining());
@@ -704,7 +711,7 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
   const double fitting = measured_->rows * config_.isolatedBoundMilliseconds * config_.isolatedBuffers /
                          measured_->milliseconds * deeper;
   if (fitting >= kChunk)
-    return kChunk;
+    return std::max(kChunk, limits_.lastRows);
   // With tail alignment the bound keeps the most whole multiples of it that
   // fit, rather than halving: on an M1 Max a whole-command bound of 2 s at
   // 10K of context halved to 256-row commands where 384 rows fit.
@@ -719,6 +726,7 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
 uint32_t Scheduler::trimmedTail(const Lane &leader, uint32_t rows) const {
   const uint32_t align = config_.tailAlignment, least = limits_.minimumUnitRows;
   const uint32_t tail = align ? rows % align : 0;
+  if (limits_.lastRows && rows > kChunk) return rows;
   if (rows != leader.remaining() || rows <= 2 * align || !tail || tail > kPrefillTailRows)
     return align && rows == leader.remaining() && !(least > 1 && rows >= least) ? rows - shortTailRows(rows) : rows;
   // Apple7/8 run a chunk's projections in 128-row tiles and the Neural
