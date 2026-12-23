@@ -6104,6 +6104,7 @@ int Runtime::serveStage(int fd) {
       for (const split::CaptureSpan &span : captureSpans) spanRows += span.rows;
       impl_->stageCaptureLayers = captureLayers;
       impl_->stageCaptureSlots = captureSlots;
+      impl_->stageCaptureSpans = captureSpans;
       target->setStageCaptures(impl_->stageCaptureLayers, impl_->stageCaptureSlots);
       target->setStageCaptureSpans(captureSpans);
       x.assign(rows.begin(), rows.begin() + long(xb));
