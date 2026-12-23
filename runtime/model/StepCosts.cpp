@@ -7,6 +7,7 @@
 #include <functional>
 #include <iomanip>
 #include <iterator>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -442,6 +443,14 @@ CostLine::CostLine(uint32_t lanes, std::span<const uint32_t> classes)
     : classes_(classes.begin(), classes.end()), tables_{std::vector<Cost>(lanes), std::vector<Cost>(lanes)},
       cycles_{std::vector<uint64_t>(lanes), std::vector<uint64_t>(lanes)} {
   requireClasses(lanes, classes);
+}
+
+bool CostLine::widePays(std::span<const float> chances) {
+  constexpr size_t wide = StepCosts::kWideCap - 1, block = kBlockRows - 1;
+  if (chances.size() < wide)
+    return false;
+  const float narrow = std::accumulate(chances.begin(), chances.begin() + block, 1.0F);
+  return std::accumulate(chances.begin() + block, chances.begin() + wide, narrow) > kWideCost * narrow;
 }
 
 double CostLine::seed(uint32_t lanes, uint32_t rows) {

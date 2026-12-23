@@ -675,6 +675,8 @@ struct Runtime::Impl {
   // The trunk layer this Mac's run starts at (RuntimeContext::splitLo): 0 for
   // a Mac that runs alone or a head.
   uint32_t splitLo = 0;
+  // Whether this Mac heads a split, whose Macs hold every expert they run.
+  bool headsSplit = false;
   // A stage's sequences (Runtime::runStagePass): each its own KV pages, from
   // the stage's pool alone.
   struct StageSeq final {
@@ -907,6 +909,7 @@ struct Runtime::Impl {
       // run them (their slots' captures come back to it).
       if (value.splitRemote) qwen4->setStageCaptureIds(geometry.draft.targetLayerIds());
       splitLo = value.splitLo;
+      headsSplit = value.splitRemote != nullptr;
       if (value.splitLo || hi < geometry.target.layers) limits.layers = hi - value.splitLo;
     } else if (value.splitLo || value.splitHi || value.splitRemote) {
       throw std::invalid_argument("only the Qwen4 target splits across Macs");
@@ -3285,6 +3288,9 @@ struct Runtime::Impl {
       chances[lane] = curves[lane];
     if (!costLine)
       return stepCosts->choose(std::span(chances).first(lanes), contexts, cycleBoundMilliseconds);
+    if (headsSplit && lanes == 1 && !constrained && mostStepRows >= StepCosts::kWideCap &&
+        CostLine::widePays(chances[0]))
+      return {.step = StepCosts::forced(1, StepCosts::kWideCap, StepCosts::kWideCap)};
     StepCosts::Choice choice = costLine->choose(std::span(chances).first(lanes), holds, constrained);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (blockPlans)
@@ -3813,7 +3819,8 @@ struct Runtime::Impl {
     const auto sampled = [&] {
       return std::chrono::duration<double, std::milli>(AwakeClock::now() - *planned - learned).count();
     };
-    if (costLine && planned && commits) {
+    // A split's wide step (chooseStep) is off the line, which prices a block a lane.
+    if (costLine && planned && commits && laid <= step.lanes * CostLine::kBlockRows) {
       const double sample = sampled();
       costLine->observe(step.lanes, constrained, laid, retained, sample);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION

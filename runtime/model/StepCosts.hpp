@@ -379,6 +379,14 @@ public:
   // Every kExploreCycles-th cycle of a lane count verifies every row, which
   // keeps the rows of the cost fit spread.
   static constexpr uint32_t kExploreCycles = 32;
+  // What a one-lane cycle of kWideCap rows costs over one of kBlockRows on a
+  // split, rounded up: 69 ms against 44 (Q6_K_XL over two M1 Pros).
+  static constexpr float kWideCost = 1.6F;
+
+  // Whether a lane of these chances, best first, expects tokens enough of a
+  // kWideCap step to pay for it over a draft's block: a copied text's do, a
+  // draft's do not.
+  [[nodiscard]] static bool widePays(std::span<const float> chances);
 
   // The lines of a runtime of `lanes` lanes, each lane count's over
   // `classes`, the fewest rows of each class of a decode step's kernels

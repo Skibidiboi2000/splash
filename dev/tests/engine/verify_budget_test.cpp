@@ -1550,6 +1550,17 @@ void costLinePastEightLanes() {
   require(line.line(64, false).has_value(), "a cycle of 64 lanes was no sample");
 }
 
+// A split's lane takes a wide step where a copied text fills it, not where a
+// draft's chances fall off, nor where fewer rows are left.
+void wideStepPays() {
+  std::vector<float> copied(15, 0.98F), falling;
+  for (float chance = 0.8F; falling.size() < 15; chance *= 0.8F) falling.push_back(chance);
+  require(CostLine::widePays(copied), "a copied text's wide step does not pay");
+  require(!CostLine::widePays(falling), "a draft of falling chances pays for a wide step");
+  copied.pop_back();
+  require(!CostLine::widePays(copied) && !CostLine::widePays({}), "a lane short of a wide step's rows takes one");
+}
+
 } // namespace
 
 int main() {
@@ -1576,6 +1587,7 @@ int main() {
     pricesBetweenMeasuredWidths();
     stepResiduals();
     costLinePastEightLanes();
+    wideStepPays();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';
     return 1;
