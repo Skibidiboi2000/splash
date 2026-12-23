@@ -194,7 +194,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
     for (uint32_t index = 0; index < result.size(); ++index)
       if (result[index] && prefillGroupTensor(static_cast<PrefillTensor>(index)))
         result[index] = alignUp(each[index]) * geometry.prefillChunks;
-    result[static_cast<uint32_t>(PrefillTensor::GroupCell)] = groupCellBytes(geometry.target.stateLayout);
+    result[static_cast<uint32_t>(PrefillTensor::GroupCell)] = groupCellBytes(geometry.target.stateLayout, geometry.headsSplit());
   }
   return result;
 }

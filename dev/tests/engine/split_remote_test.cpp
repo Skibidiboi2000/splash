@@ -180,9 +180,11 @@ int main() {
       splash::model::split::writeMessage(fd, h, rows.data(), rows.size());
     });
     splash::model::SocketRemote remote(fds[0]);
-    expect(remote.postChunk(3, 5, 1, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size()),
+    expect(remote.postChunk(3, 5, 1, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(), {},
+                                {}, {}, nullptr, 0, 0),
            "the first quiet chunk is posted");
-    expect(remote.postChunk(3, 6, 1, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size()),
+    expect(remote.postChunk(3, 6, 1, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(), {},
+                                {}, {}, nullptr, 0, 0),
            "the second quiet chunk is posted");
     std::vector<uint8_t> px(16, 0), py(8, 0), pinj(4, 0);
     expect(remote.pass(splash::model::split::kStep, 1, 0, 2, 0, 2, 1, nullptr, 0, px.data(), py.data(), pinj.data(),
@@ -235,7 +237,8 @@ int main() {
     splash::model::SocketRemote remote(fds[0]);
     std::vector<uint8_t> x(16, 1), y(8, 2), inj(4, 3);
     const auto post = [&] {
-      return remote.postChunk(1, 0, 2, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size());
+      return remote.postChunk(1, 0, 2, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(), {},
+                                {}, {}, nullptr, 0, 0);
     };
     expect(post(), "the first quiet chunk of a bounded pair is posted");
     expect(post(), "the second quiet chunk of a bounded pair is posted");
@@ -267,7 +270,8 @@ int main() {
   {
     splash::model::SocketRemote remote(fds[0]);
     std::vector<uint8_t> x(16, 1), y(8, 2), inj(4, 3);
-    expect(remote.postChunk(1, 0, 2, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size()),
+    expect(remote.postChunk(1, 0, 2, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(), {},
+                                {}, {}, nullptr, 0, 0),
            "a quiet chunk is posted before its failure");
     std::vector<uint8_t> px(16, 0), py(8, 0), pinj(4, 0);
     expect(!remote.pass(splash::model::split::kStep, 1, 0, 2, 0, 2, 1, nullptr, 0, px.data(), py.data(),
@@ -281,7 +285,68 @@ int main() {
   failing.join();
   ::close(fds[1]);
 
-  expect(splash::model::split::kWireProto == 4, "the C++ split wire is protocol 4");
+  // Quiet chunks' captures come with the prompt's next pass, before its own,
+  // each into its chunk's rows and slot.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
+  {
+    namespace split = splash::model::split;
+    constexpr size_t kRow = 4, kSlots = 3, kRows = 6;
+    const std::vector<uint32_t> layers{20, 30}, slots{2, 0};
+    // A chunk's spans, one of them of two rows, as a head's capture plan has.
+    const std::vector<std::vector<split::CaptureSpan>> spans{{{5, 1, 2}}, {{0, 3, 1}, {7, 0, 1}}, {{2, 4, 1}}};
+    bool asked = true;
+    std::thread server([fd = fds[1], &asked, &spans, &layers] {
+      std::vector<uint8_t> kept;
+      uint8_t next = 1;
+      for (size_t chunk = 0; chunk < spans.size(); ++chunk) {
+        split::Header h;
+        if (!split::readHeader(fd, &h)) return;
+        std::vector<uint8_t> rows(size_t(h.bytes));
+        if (!split::readExact(fd, rows.data(), rows.size())) return;
+        const size_t tail = layers.size() * sizeof(uint32_t) + spans[chunk].size() * sizeof(split::CaptureSpan);
+        asked = asked && h.pad[0] == layers.size() && h.pad[1] == spans[chunk].size() && rows.size() == 28 + tail &&
+                !std::memcmp(rows.data() + 28, layers.data(), layers.size() * sizeof(uint32_t)) &&
+                !std::memcmp(rows.data() + 28 + layers.size() * sizeof(uint32_t), spans[chunk].data(),
+                             spans[chunk].size() * sizeof(split::CaptureSpan));
+        for (size_t layer = 0; layer < layers.size(); ++layer)
+          for (const split::CaptureSpan &span : spans[chunk])
+            for (uint32_t row = 0; row < span.rows; ++row, ++next) kept.insert(kept.end(), kRow, next);
+        const bool quiet = h.flags & split::kQuiet;
+        asked = asked && quiet == (chunk + 1 < spans.size());
+        h.flags = 0;
+        std::vector<uint8_t> back(quiet ? 0 : 16, 99);
+        if (!quiet) back.insert(back.end(), kept.begin(), kept.end());
+        h.bytes = back.size();
+        if (!split::writeMessage(fd, h, back.data(), back.size())) return;
+      }
+    });
+    splash::model::SocketRemote remote(fds[0]);
+    std::vector<uint8_t> x(16, 1), y(8, 2), inj(4, 3);
+    std::vector<std::vector<uint8_t>> captured(spans.size(), std::vector<uint8_t>(kRows * kSlots * kRow, 0));
+    for (size_t chunk = 0; chunk + 1 < spans.size(); ++chunk)
+      expect(remote.postChunk(1, int(chunk), 1, x.data(), y.data(), inj.data(), x.size(), y.size(), inj.size(), layers,
+                              slots, spans[chunk], captured[chunk].data(), kRow, kSlots * kRow),
+             "a quiet chunk with captures is posted");
+    expect(remote.pass(split::kPrefill, 1, 2, 1, 0, 0, 0, nullptr, 0, x.data(), y.data(), inj.data(), x.size(),
+                       y.size(), inj.size(), layers, slots, spans.back(), captured.back().data(), kRow, kSlots * kRow),
+           "the prompt's last chunk brings every chunk's captures");
+    server.join();
+    expect(asked, "each chunk names its capture layers and spans");
+    expect(x == std::vector<uint8_t>(16, 99), "the last chunk's rows come back");
+    uint8_t next = 1;
+    std::vector<std::vector<uint8_t>> wanted(spans.size(), std::vector<uint8_t>(kRows * kSlots * kRow, 0));
+    for (size_t chunk = 0; chunk < spans.size(); ++chunk)
+      for (const uint32_t slot : slots)
+        for (const split::CaptureSpan &span : spans[chunk])
+          for (uint32_t row = 0; row < span.rows; ++row, ++next)
+            std::fill_n(wanted[chunk].begin() + long(((span.dest + row) * kSlots + slot) * kRow), kRow, next);
+    expect(captured == wanted, "each capture lands in its chunk's row and slot, and nothing else is written");
+  }
+  ::shutdown(fds[0], SHUT_RDWR);
+  ::close(fds[0]);
+  ::close(fds[1]);
+
+  expect(splash::model::split::kWireProto == 5, "the C++ split wire is protocol 5");
   if (failures == 0) std::printf("split-remote: PASS\n");
   return failures == 0 ? 0 : 1;
 }

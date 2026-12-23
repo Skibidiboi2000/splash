@@ -751,6 +751,9 @@ protected:
     std::vector<uint32_t> readRows{};
     // A decode step's own buffers; none for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
+    // Whether the command's steps each run through the range's layers before
+    // the next begins (a split head's), and whether this is the last.
+    bool stepMajor = false, last = true;
     [[nodiscard]] uint32_t outputRows() const noexcept {
       return readRows.empty() ? rows : static_cast<uint32_t>(readRows.size());
     }
@@ -816,7 +819,18 @@ protected:
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
-    for (uint32_t index = range.first; index < range.end; ++index) {
+    const bool stepMajor = steps.front().stepMajor;
+    for (size_t at = 0; stepMajor && at < steps.size(); ++at)
+      for (uint32_t index = range.first; index < range.end; ++index) {
+        Step &step = steps[at];
+        layers.addPrefillLayer(step, index);
+        if (const ops::BlockMoeWeights *ffn = layers.moe(index); ffn && ffn->stream)
+          ffn->stream->addLoad(step.graph, std::span(parts).subspan(at, 1), ffn->streamBlock,
+                               [&] { ops::MoE::addResident(step.graph, step.ffn, *ffn, *step.moe); });
+        layers.addPrefillExperts(step, index);
+        if (operators_.calibration().simdgroupMma && (index + 1 < range.end || !step.last)) step.graph.split();
+      }
+    for (uint32_t index = range.first; !stepMajor && index < range.end; ++index) {
       const uint32_t attentionLayer = steps.front().attentionLayer;
       // The attention layers before this layer, by the trunk's numbering (a
       // stage's spilled history is its own layers' KV pool).

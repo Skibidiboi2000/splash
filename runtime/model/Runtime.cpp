@@ -2046,6 +2046,7 @@ struct Runtime::Impl {
     std::vector<PrefillSequence> sequences;
     uint32_t rows = 0;
     uint32_t capturedRows = 0;
+    uint32_t slot = 0; // the arena's chunk whose views hold its rows (PrefillArena::get)
   };
 
   // Rows [begin, begin + rows) of a prefill's output rows (addPrefill), rows
@@ -2171,8 +2172,11 @@ struct Runtime::Impl {
   // the command is `atEnd`. Each chunk's rows go into its slot of the arena:
   // their tokens and RoPE positions, and the draft positions of the rows the
   // DFlash2 draft captures.
+  // With `steps`, a split head's command runs as up to prefillChunks chunks,
+  // one after another through the head's layers, so that the stage runs each
+  // while the head runs the next.
   std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries,
-                                           bool begins) {
+                                           bool begins, bool steps) {
     std::vector<PrefillChunk> chunks(1);
     // A chunk holds kPrefillRows rows, and ends after the whole attention
     // tiles of a lane's rows that run past it (model::chunkPartRows, as
@@ -2182,7 +2186,16 @@ struct Runtime::Impl {
     // split's share of the FFN follows the command's rows too.
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    const uint32_t firstRows = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
+    uint32_t chunkRows = kPrefillRows;
+    if (steps)
+      if (const uint32_t count =
+              std::min(rows / splitStepRows(prefillLane(items.front()).promptTokens), geometry.prefillChunks);
+          count > 1)
+        chunkRows = (rows + count * SPLASH_ATTENTION_TILE_ROWS - 1) / (count * SPLASH_ATTENTION_TILE_ROWS) *
+                    SPLASH_ATTENTION_TILE_ROWS;
+    // The arena's chunks one of a split head's takes.
+    const uint32_t slots = steps ? (chunkRows + geometry.prefillChunkRows - 1) / geometry.prefillChunkRows : 1;
+    const uint32_t firstRows = aneFfn ? aneFfn->firstStepRows(rows) : chunkRows;
     // The rows the last chunk has left.
     uint32_t room = firstRows;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -2195,8 +2208,11 @@ struct Runtime::Impl {
       size_t nextCapture = 0;
       for (uint32_t offset = 0; offset < item.tokenCount;) {
         if (!room) {
-          chunks.emplace_back();
-          room = kPrefillRows;
+          const uint32_t slot = chunks.back().slot + slots;
+          if (chunks.back().rows > slots * geometry.prefillChunkRows)
+            throw std::logic_error("a prompt chunk's rows run into the next chunk's");
+          chunks.emplace_back().slot = slot;
+          room = chunkRows;
         }
         const uint32_t left = item.tokenCount - offset;
         const uint32_t partRows = aneFfn ? std::min(room, left) : chunkPartRows(room, left);
@@ -2241,13 +2257,13 @@ struct Runtime::Impl {
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       PrefillChunk &chunk = chunks[c];
       // Each sequence's rows of the chunk, which its attention layers read.
-      auto *layout = contents<SplashLaneRows>(prefillArena->get(PrefillTensor::LaneLayout, c), "prompt lane rows");
+      auto *layout = contents<SplashLaneRows>(prefillArena->get(PrefillTensor::LaneLayout, chunk.slot), "prompt lane rows");
       for (size_t s = 0; s < chunk.sequences.size(); ++s)
         layout[s] = {chunk.sequences[s].rowBegin, chunk.sequences[s].part.tokenCount};
       for (PrefillSequence &sequence : chunk.sequences)
-        writePromptRows(*sequence.entry, sequence.part, sequence.rowBegin, c);
+        writePromptRows(*sequence.entry, sequence.part, sequence.rowBegin, chunk.slot);
       auto *draftPositions =
-          contents<uint32_t>(prefillArena->get(PrefillTensor::DraftPositions, c), "draft RoPE positions");
+          contents<uint32_t>(prefillArena->get(PrefillTensor::DraftPositions, chunk.slot), "draft RoPE positions");
       for (const PrefillSequence &sequence : chunk.sequences)
         for (const DispatchDraftCaptureSpan &capture : sequence.captures)
           for (uint32_t row = capture.absoluteBegin; row < capture.absoluteEnd; ++row)
@@ -2456,7 +2472,7 @@ struct Runtime::Impl {
           if (capture.absoluteEnd > replacedCaptureRows)
             throw std::invalid_argument("the replaced captured rows end before a prompt's");
           ops::RowCopy::add(graph, *replacedCaptures, {capture.absoluteBegin, width, 0},
-                            prefillArena->get(PrefillTensor::Captured, index),
+                            prefillArena->get(PrefillTensor::Captured, chunk.slot),
                             {sequence.captureBegin + capture.compactDestinationRow, width, 0},
                             capture.absoluteEnd - capture.absoluteBegin, width);
         }
@@ -2488,7 +2504,7 @@ struct Runtime::Impl {
           }
         }
     }
-    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows, spans,
+    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, chunk.slot), chunk.capturedRows, spans,
                                  windowCaptures);
   }
 
@@ -2562,7 +2578,8 @@ struct Runtime::Impl {
     // own mix after it); a stage past it never does.
     const bool begins = !layers.first;
     const bool ends = layers.end == geometry.target.heldHi() && geometry.target.heldLo() == 0;
-    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
+    const std::vector<PrefillChunk> chunks =
+        preparePrefill(items, entries, begins, headsSplit && begins && ends && !reads.active());
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
@@ -2619,9 +2636,9 @@ struct Runtime::Impl {
     modelChunks.reserve(chunks.size());
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       const PrefillChunk &chunk = chunks[c];
-      const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, c); };
+      const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, chunk.slot); };
       QwenTargetPrefillChunk &model = modelChunks.emplace_back();
-      model.buffers = prefillBuffers(*prefillArena, c);
+      model.buffers = prefillBuffers(*prefillArena, chunk.slot);
       model.rows = chunk.rows;
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
@@ -5814,6 +5831,8 @@ int Runtime::serveStage(int fd) {
   const size_t row = target->splitRowBytes();
   const size_t capture_row = size_t(impl_->geometry.target.hiddenSize) * sizeof(uint16_t);
   std::vector<uint8_t> x, y, inj, back;
+  // The quiet chunks' captures, for the answer to the prompt's next chunk that is not quiet.
+  std::vector<uint8_t> kept;
   for (;;) {
     if (!split::readHeader(fd, &h)) break;
     std::vector<uint8_t> rows(size_t(h.bytes));
@@ -5886,9 +5905,9 @@ int Runtime::serveStage(int fd) {
         if (!split::writeMessage(fd, h, why.data(), why.size())) break;
         continue;
       }
-      // A quiet prompt chunk's answer is an empty acknowledgement: the head
-      // reads none of its rows back.
+      // A quiet prompt chunk's answer is an empty acknowledgement.
       if (h.flags & split::kQuiet) {
+        kept.insert(kept.end(), impl_->stageCapturesOut.begin(), impl_->stageCapturesOut.end());
         h.flags = 0;
         h.bytes = 0;
         if (!split::writeMessage(fd, h, nullptr, 0)) break;
@@ -5901,6 +5920,9 @@ int Runtime::serveStage(int fd) {
       if (!is_prefill) {
         back.insert(back.end(), y.begin(), y.end());
         back.insert(back.end(), inj.begin(), inj.end());
+      } else {
+        back.insert(back.end(), kept.begin(), kept.end());
+        kept.clear();
       }
       back.insert(back.end(), impl_->stageCapturesOut.begin(), impl_->stageCapturesOut.end());
       h.bytes = back.size();

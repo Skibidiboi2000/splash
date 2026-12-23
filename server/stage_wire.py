@@ -15,11 +15,12 @@ from typing import NamedTuple
 # The header's magic, "KPIP" read as a little-endian uint32.
 MAGIC = 0x5049504B
 # The version of the split's wire: bumped when a message's meaning changes.
-# Version 4 adds quiet prompt chunks, whose answers are empty; version 3 sends
+# Version 5 lets a quiet chunk carry captures, kept for the next prompt
+# chunk's answer; version 4 adds quiet prompt chunks, whose answers are empty; version 3 sends
 # a decode step's lanes; version 2 sends capture layer ids and row spans
 # separately; version 1 carried at most two capture ids in header words and one
 # row run per layer.
-WIRE_PROTO = 4
+WIRE_PROTO = 5
 
 # magic, op, flags, id, seq, pos, rows, n_pend, a, b, reserved, bytes, pad[4]
 HEADER = struct.Struct("<IHH I iiii ii I Q 4I")

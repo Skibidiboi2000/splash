@@ -176,9 +176,15 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
   // The rows as they are, in one payload: x, then y, then inj, a decode step's
   // layout (its tree rows and lane rows), then the capture layers' trunk ids
   // and the spans of their rows the stage captures and sends back.
-  uint32_t capture_rows = 0;
-  for (const split::CaptureSpan &span : capture_spans) capture_rows += span.rows;
-  const size_t capture_bytes = capture_layers.size() * size_t(capture_rows) * capture_row;
+  const Captures own{{capture_slots.begin(), capture_slots.end()}, {capture_spans.begin(), capture_spans.end()},
+                     static_cast<uint8_t *>(captures), capture_row, captures_row_width};
+  size_t capture_bytes = own.bytes();
+  if (kind == split::kPrefill)
+    for (const Captures &quiet : kept_) capture_bytes += quiet.bytes();
+  else if (!kept_.empty()) {
+    lost_ = "the stage still keeps a prompt's captures";
+    return false;
+  }
   const size_t ids_bytes = capture_layers.size() * sizeof(uint32_t);
   const size_t spans_bytes = capture_spans.size() * sizeof(split::CaptureSpan);
   const size_t bytes = xb + yb + ib + layout_bytes + ids_bytes + spans_bytes;
@@ -243,23 +249,35 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
       return false;
     }
   }
-  {
-    auto *destination = static_cast<uint8_t *>(captures);
-    for (size_t at = 0; at < capture_layers.size(); ++at)
-      for (const split::CaptureSpan &span : capture_spans)
-        for (uint32_t row = 0; row < span.rows; ++row)
-          if (!split::readExact(fd_, destination + uint64_t(span.dest + row) * captures_row_width +
-                                        uint64_t(capture_slots[at]) * capture_row,
-                                capture_row)) {
-            lost_ = "the stage stopped answering (the connection ended)";
-            return false;
-          }
-  }
+  for (const Captures &quiet : std::exchange(kept_, {}))
+    if (!readCaptures(quiet)) return false;
+  return readCaptures(own);
+}
+
+size_t SocketRemote::Captures::bytes() const {
+  size_t count = 0;
+  for (const split::CaptureSpan &span : spans) count += span.rows;
+  return slots.size() * count * row;
+}
+
+bool SocketRemote::readCaptures(const Captures &captures) {
+  for (const uint32_t slot : captures.slots)
+    for (const split::CaptureSpan &span : captures.spans)
+      for (uint32_t row = 0; row < span.rows; ++row)
+        if (!split::readExact(fd_, captures.rows + uint64_t(span.dest + row) * captures.rowWidth +
+                                      uint64_t(slot) * captures.row,
+                              captures.row)) {
+          lost_ = "the stage stopped answering (the connection ended)";
+          return false;
+        }
   return true;
 }
 
 bool SocketRemote::postChunk(int seq, int pos, int rows, const void *x, const void *y, const void *inj, size_t xb,
-                             size_t yb, size_t ib) {
+                             size_t yb, size_t ib, std::span<const uint32_t> capture_layers,
+                             std::span<const uint32_t> capture_slots,
+                             std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+                             size_t captures_row_width) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!lost_.empty() || fd_ < 0) return false;
   // The head runs at most one chunk ahead of the stage: wait for the oldest
@@ -273,13 +291,24 @@ bool SocketRemote::postChunk(int seq, int pos, int rows, const void *x, const vo
   h.seq = seq;
   h.pos = pos;
   h.rows = rows;
-  h.bytes = xb + yb + ib;
+  const bool captured = !capture_layers.empty() && !capture_spans.empty();
+  const size_t ids = captured ? capture_layers.size_bytes() : 0, spans = captured ? capture_spans.size_bytes() : 0;
+  if (captured) {
+    h.pad[0] = uint32_t(capture_layers.size());
+    h.pad[1] = uint32_t(capture_spans.size());
+  }
+  h.bytes = xb + yb + ib + ids + spans;
   if (!split::writeAll(fd_, &h, sizeof h) || (xb && !split::writeAll(fd_, x, xb)) ||
-      (yb && !split::writeAll(fd_, y, yb)) || (ib && !split::writeAll(fd_, inj, ib))) {
+      (yb && !split::writeAll(fd_, y, yb)) || (ib && !split::writeAll(fd_, inj, ib)) ||
+      (ids && !split::writeAll(fd_, capture_layers.data(), ids)) ||
+      (spans && !split::writeAll(fd_, capture_spans.data(), spans))) {
     lost_ = "the stage stopped answering (the connection failed)";
     return false;
   }
   owed_.push_back(h.id);
+  if (captured)
+    kept_.push_back({{capture_slots.begin(), capture_slots.end()}, {capture_spans.begin(), capture_spans.end()},
+                     static_cast<uint8_t *>(captures), capture_row, captures_row_width});
   return true;
 }
 

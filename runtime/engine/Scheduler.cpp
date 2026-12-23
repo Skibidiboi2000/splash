@@ -788,7 +788,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   result.boundCuts += rows < lanes.front().rows && (cut || (promotion && group));
   lanes.front().rows = rows;
   const double budget = cut ? std::max(config_.decodeGapMilliseconds, predicted(lanes)) : 0.0;
-  uint32_t passes = passesFor(lanes, group);
+  uint32_t passes = passesFor(lanes, group && (contended(tier) || !limits_.wholeAlone));
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
                                   uint32_t passes) {
     uint32_t count = 0;

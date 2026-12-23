@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace splash::model {
 
@@ -43,9 +44,13 @@ public:
                     size_t captures_row_width) = 0;
   // Sends a prompt chunk whose rows the head does not read back, and returns
   // once they are written: the stage runs it while the head runs its next
-  // chunk. Its failure is found by a later message (lost()).
+  // chunk. Its failure is found by a later message (lost()). The rows it
+  // captures, as pass's, are in `captures` once the prompt's next pass is
+  // back: `captures` stays valid until then.
   virtual bool postChunk(int seq, int pos, int rows, const void *x, const void *y, const void *inj, size_t xb,
-                         size_t yb, size_t ib) = 0;
+                         size_t yb, size_t ib, std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                         std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+                         size_t captures_row_width) = 0;
   // A decode step's accepted paths: the rows each of its lanes retained (a
   // mask a lane, in the step's lane order, metal/abi/VerifyTree.h), which the
   // stages' commit writes.
@@ -87,7 +92,9 @@ public:
             std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
             size_t captures_row_width) override;
   bool postChunk(int seq, int pos, int rows, const void *x, const void *y, const void *inj, size_t xb, size_t yb,
-                 size_t ib) override;
+                 size_t ib, std::span<const uint32_t> capture_layers, std::span<const uint32_t> capture_slots,
+                 std::span<const split::CaptureSpan> capture_spans, void *captures, size_t capture_row,
+                 size_t captures_row_width) override;
   void commit(std::span<const uint32_t> retainedRows) override;
   int newSeq(int limit) override { return control(split::kNewSeq, -1, 0, 0, limit, 0); }
   int grow(int seq, int need) override { return control(split::kGrow, seq, 0, 0, need, 0); }
@@ -107,12 +114,23 @@ private:
   bool readOwed();
   // Reads every owed answer, in order.
   bool settle();
+  // Where a pass's captured rows go in the head's captured hidden rows.
+  struct Captures final {
+    std::vector<uint32_t> slots;
+    std::vector<split::CaptureSpan> spans;
+    uint8_t *rows = nullptr;
+    size_t row = 0, rowWidth = 0;
+    [[nodiscard]] size_t bytes() const;
+  };
+  // Reads the captured rows of an answer, layer by layer, each span's rows.
+  bool readCaptures(const Captures &captures);
   bool exchange(const split::Header &sent, const void *payload, void *back, size_t bytes);
 
   int fd_ = -1;
   mutable std::mutex mutex_;
   uint32_t next_id_ = 1;
   std::string lost_;
+  std::vector<Captures> kept_; // the quiet chunks' the stage keeps for the prompt's next pass, in order
   std::deque<uint32_t> owed_; // the quiet chunks whose answers are not read yet, oldest first
 };
 

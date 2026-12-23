@@ -152,12 +152,15 @@ GdnParityBuffers gdnCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer
   return cell;
 }
 
-uint64_t groupCellBytes(const GdnStateLayout &layout) noexcept {
+uint64_t groupCellBytes(const GdnStateLayout &layout, bool everyLayer) noexcept {
+  if (everyLayer) return layout.cellBytes();
   return layout.layers ? layout.convolutionLayerBytes() + layout.recurrentLayerBytes() + alignUp(layout.auxiliaryBytes)
                        : alignUp(layout.auxiliaryBytes);
 }
 
-GdnParityBuffers groupCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer base, const GdnStateLayout &layout) {
+GdnParityBuffers groupCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer base, const GdnStateLayout &layout,
+                                  bool everyLayer) {
+  if (everyLayer) return cellViews(backend, std::move(base), layout, layout.recurrentLayerBytes());
   if (base.sizeBytes() < groupCellBytes(layout)) throw std::invalid_argument("a group cell is larger than its buffer");
   GdnParityBuffers cell;
   cell.stateBase = std::move(base);

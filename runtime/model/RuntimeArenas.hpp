@@ -48,6 +48,16 @@ inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // arrive while it runs wait for the whole command: four chunks read a layer
 // once per 8192 rows and keep both bounded.
 inline constexpr uint32_t kPrefillGroupChunks = 4;
+// The least rows of a chunk of a split head's command, for a prompt of
+// `prompt` tokens (Runtime::Impl::preparePrefill). A prompt takes both Macs
+// its rows and its largest chunk's again, the time until the stage starts, so
+// a short one takes small chunks; but a row costs more in them (2.5 ms in 532
+// rows, 2.3 in 1068 and 2.2 in 2128, two M1 Pros), which a long one pays on
+// every row (40K tokens in chunks of 1024 took 9% longer).
+[[nodiscard]] constexpr uint32_t splitStepRows(uint64_t prompt) noexcept {
+  constexpr uint32_t chunk = ExecutionLimits::prefillTokenBudget;
+  return prompt <= 2 * chunk ? 256 : prompt <= 4 * chunk ? 1024 : chunk;
+}
 inline constexpr uint32_t kTileRows = kv::kPageTokens;
 inline constexpr uint32_t kDraftCacheStride = ExecutionLimits::draftContextTokens;
 inline constexpr uint32_t kMaximumPageTableEntries =
@@ -68,6 +78,9 @@ struct RuntimeGeometry final {
   // tensors hold prefillChunks * prefillChunkRows rows, the first chunk's view
   // all of them, so that a dense target's command of one step takes them all.
   uint32_t prefillChunks = 1, prefillChunkRows = kPrefillRows;
+  // Whether the target runs the first layers of a split, whose command's
+  // chunks each run through them before the next.
+  [[nodiscard]] bool headsSplit() const noexcept { return !target.heldLo() && target.heldHi() != target.layers; }
   // Whether the target's experts stream from the SSD.
   bool streamedExperts = false;
   // The bytes in a streamed table's row, zero where no table streams.
@@ -142,8 +155,12 @@ struct RuntimeGeometry final {
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
     if (result.target.heldLo() || result.target.heldHi() != result.target.layers) {
-      // A split's command holds one chunk: a head sends a chunk's rows once
-      // its layers ran them all, so a group's would reach the stage together.
+      // A split's command holds kPrefillRows rows: a stage's one chunk, a
+      // head's one or its quarters (Runtime::Impl::preparePrefill).
+      if (!result.target.heldLo()) {
+        result.prefillChunks = 4;
+        result.prefillChunkRows = kPrefillRows / 4;
+      }
     } else if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
@@ -203,6 +220,7 @@ struct RuntimeGeometry final {
           .prefillLanes = geometry.target.heldLo() || geometry.target.heldHi() != geometry.target.layers
                               ? 1u
                               : std::numeric_limits<uint32_t>::max(),
+          .wholeAlone = geometry.headsSplit(),
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts,
           .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
@@ -648,7 +666,8 @@ public:
           chunkViews_[index] = TargetArena::groupViews(backend, base_, offset, size, chunks_);
       }
     }
-    if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
+    if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout,
+                                                    geometry.headsSplit());
     writeConstants(geometry);
   }
 

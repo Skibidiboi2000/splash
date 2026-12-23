@@ -233,6 +233,12 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       step.ffn.laneRows = step.buffers.laneRows;
     }
   }
+  // A split head's chunks run one after another, each handed to the stage at
+  // the head's last layer.
+  for (PrefillStep &step : steps) {
+    step.stepMajor = remote_ && steps.size() > 1 && !step.decode;
+    step.last = &step == &steps.back();
+  }
   // In the pass that runs the PLE layer: a command's one chunk stages its
   // rows here, so that the work added before the PLE layer's gather runs
   // beside its stage (Qwen4Steps::addPrefillStage), and reads the next
@@ -615,15 +621,17 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
   const size_t capture_row = size_t(geometry_.hiddenSize) * sizeof(uint16_t);
   const size_t captures_row_width = size_t(geometry_.capturedHiddenSize()) * sizeof(uint16_t);
   void *captures = captured.contents();
-  // A prompt chunk whose final hidden nobody reads, and which captures
-  // nothing: the stage's answer is empty, so the head need not wait for it.
+  // A prompt chunk whose final hidden nobody reads: the stage's answer is
+  // empty, so the head need not wait for it. The captures of a chunk before
+  // its command's last come with that one's, before the draft reads any.
   const bool quiet =
-      !step.decode && capture_spans.empty() && std::ranges::none_of(step.sequences, &QwenTargetPrefillSequence::readsFinal);
+      !step.decode && (capture_spans.empty() || !step.last) && std::ranges::none_of(step.sequences, &QwenTargetPrefillSequence::readsFinal);
   const auto exchange = [remote, kind, seq, pos, rows, n_pend, lane_cap, lanes, lane_seqs, lane_positions, tree,
                          laneRows, tree_bytes, layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots,
                          capture_spans, captures, capture_row, captures_row_width, quiet] {
     if (quiet) {
-      if (!remote->postChunk(seq, pos, rows, x, y, inj, xb, yb, ib))
+      if (!remote->postChunk(seq, pos, rows, x, y, inj, xb, yb, ib, capture_layers, capture_slots, capture_spans,
+                             captures, capture_row, captures_row_width))
         std::fprintf(stderr, "HOP-FAIL %s\n", remote->lost().c_str());
       return;
     }

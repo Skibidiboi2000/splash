@@ -38,10 +38,12 @@ struct GdnParityBuffers final {
                                               const GdnStateLayout &layout);
 // A prefill group's scratch cell of `layout` in `base`
 // (groupCellBytes(layout)): every layer's views are one layer's convolution
-// and recurrent state, then the auxiliary (PrefillArena::groupCell).
-[[nodiscard]] uint64_t groupCellBytes(const GdnStateLayout &layout) noexcept;
+// and recurrent state, then the auxiliary (PrefillArena::groupCell); or, with
+// `everyLayer`, a cell of every layer's own, for chunks that each run through
+// the layers before the next (RuntimeGeometry::headsSplit).
+[[nodiscard]] uint64_t groupCellBytes(const GdnStateLayout &layout, bool everyLayer = false) noexcept;
 [[nodiscard]] GdnParityBuffers groupCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer base,
-                                                const GdnStateLayout &layout);
+                                                const GdnStateLayout &layout, bool everyLayer = false);
 // A cached state's cell of `layout` in `base` (layout.cachedCellBytes()):
 // every layer's convolution state, then every layer's recurrent codes
 // (ops::StateCodec), then the auxiliary, each recurrentLayers view a layer's
