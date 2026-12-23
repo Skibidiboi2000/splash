@@ -48,7 +48,7 @@ inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // arrive while it runs wait for the whole command: four chunks read a layer
 // once per 8192 rows and keep both bounded.
 inline constexpr uint32_t kPrefillGroupChunks = 4;
-// The least rows of a chunk of a split head's command, for a prompt of
+// The least rows of a chunk of a split head's command, for a prompt that reads
 // `prompt` tokens (Runtime::Impl::preparePrefill). A prompt takes both Macs
 // its rows and its largest chunk's again, the time until the stage starts, so
 // a short one takes small chunks; but a row costs more in them (2.5 ms in 532

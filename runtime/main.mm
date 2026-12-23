@@ -268,6 +268,9 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.splitLo = arguments.splitLo;
   config.resources.splitHi = arguments.splitHi;
   config.resources.splitPeer = arguments.splitPeer;
+  // Each state inside a prompt makes a split's head wait for its stage: it
+  // keeps those a later prompt resumes from, not the recovery points between.
+  if (!arguments.splitPeer.empty()) config.nativeLoop.engine.prefillCheckpointTokens = 0;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;

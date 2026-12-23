@@ -626,9 +626,24 @@ void Qwen4ExpTarget::addHop(PrefillStep &step) const {
   // its command's last come with that one's, before the draft reads any.
   const bool quiet =
       !step.decode && (capture_spans.empty() || !step.last) && std::ranges::none_of(step.sequences, &QwenTargetPrefillSequence::readsFinal);
-  const auto exchange = [remote, kind, seq, pos, rows, n_pend, lane_cap, lanes, lane_seqs, lane_positions, tree,
+  // Each sequence's pages as the pass reads them, and the states it reaches.
+  struct Sequence final {
+    int seq;
+    bool checked;
+    std::vector<uint32_t> pages;
+    std::vector<QwenTargetStageSave> saves;
+  };
+  auto held = std::make_shared<std::vector<Sequence>>();
+  for (const QwenTargetPrefillSequence &sequence : step.sequences)
+    held->push_back({int(sequence.stage), sequence.stageChecked,
+                     {sequence.stagePages.begin(), sequence.stagePages.end()}, sequence.stageSaves});
+  const auto exchange = [remote, held, kind, seq, pos, rows, n_pend, lane_cap, lanes, lane_seqs, lane_positions, tree,
                          laneRows, tree_bytes, layout_bytes, x, y, inj, xb, yb, ib, capture_layers, capture_slots,
                          capture_spans, captures, capture_row, captures_row_width, quiet] {
+    for (const Sequence &sequence : *held) {
+      remote->table(sequence.seq, sequence.pages, sequence.checked);
+      for (const QwenTargetStageSave &save : sequence.saves) remote->save(sequence.seq, save.state, save.tokens);
+    }
     if (quiet) {
       if (!remote->postChunk(seq, pos, rows, x, y, inj, xb, yb, ib, capture_layers, capture_slots, capture_spans,
                              captures, capture_row, captures_row_width))

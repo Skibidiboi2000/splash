@@ -155,6 +155,18 @@ struct PageCopy final {
   bool operator==(const PageCopy &) const = default;
 };
 
+// Told of what the host does to pages beside the commands' writes, so that
+// another Mac's pages of the same ids follow (a layer split's stage). Calls
+// come on the engine thread, each after the storage did it.
+class PageMirror {
+public:
+  virtual ~PageMirror() = default;
+  virtual void copied(std::span<const PageCopy> copies) = 0;
+  virtual void cleared(std::span<const uint32_t> pages) = 0;
+  // Pages [first, first + pages) hold nothing any more: their extent went.
+  virtual void released(uint32_t first, uint32_t pages) = 0;
+};
+
 // The memory of the engine's page pool: extents of extentPages() pages,
 // pageCount() a whole number of them, each of one form (PageForm) from its
 // allocation to its release. Only KvPool allocates and releases them.

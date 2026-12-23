@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -191,7 +192,7 @@ bool SocketRemote::pass(split::Op kind, int seq, int pos, int rows, int n_pend, 
   h.bytes = bytes;
   h.pad[0] = uint32_t(capture_layers.size());
   h.pad[1] = uint32_t(capture_spans.size());
-  if (!lost_.empty() || fd_ < 0) return false;
+  if (!sendPosted()) return false;
   // One write keeps the header and every small piece of a pass on the wire
   // together. TCP_NODELAY alone still leaves separate write syscalls, each of
   // which can be split by the kernel around the stage's read.
@@ -298,6 +299,7 @@ bool SocketRemote::postChunk(int seq, int pos, int rows, const void *x, const vo
     h.pad[1] = uint32_t(capture_spans.size());
   }
   h.bytes = xb + yb + ib + ids + spans;
+  if (!sendPosted()) return false;
   if (!split::writeAll(fd_, &h, sizeof h) || (xb && !split::writeAll(fd_, x, xb)) ||
       (yb && !split::writeAll(fd_, y, yb)) || (ib && !split::writeAll(fd_, inj, ib)) ||
       (ids && !split::writeAll(fd_, capture_layers.data(), ids)) ||
@@ -357,7 +359,7 @@ int SocketRemote::control(split::Op op, int seq, int pos, int n_pend, int a, int
   h.a = a;
   h.b = b;
   h.id = next_id_++;
-  if (!lost_.empty() || fd_ < 0) return -1;
+  if (!sendPosted()) return -1;
   if (!split::writeMessage(fd_, h, nullptr, 0)) {
     lost_ = "the stage stopped answering (the connection failed)";
     return -1;
@@ -379,11 +381,77 @@ int SocketRemote::control(split::Op op, int seq, int pos, int n_pend, int a, int
     return answer.seq;
   case split::kGrow:
     return answer.b;
-  case split::kNewCkpt:
-    return answer.a;
   default:
     return 0;
   }
+}
+
+void SocketRemote::post(split::Op op, uint32_t pos, uint32_t a, std::span<const std::byte> payload) {
+  split::Header h;
+  h.op = op;
+  h.pos = int(pos);
+  h.a = int(a);
+  h.bytes = payload.size();
+  const std::lock_guard<std::mutex> lock(postedMutex_);
+  const auto *header = reinterpret_cast<const uint8_t *>(&h);
+  const auto *bytes = reinterpret_cast<const uint8_t *>(payload.data());
+  posted_.insert(posted_.end(), header, header + sizeof h);
+  posted_.insert(posted_.end(), bytes, bytes + payload.size());
+}
+
+bool SocketRemote::sendPosted() {
+  if (!lost_.empty() || fd_ < 0) return false;
+  std::vector<uint8_t> notes;
+  {
+    const std::lock_guard<std::mutex> lock(postedMutex_);
+    notes.swap(posted_);
+    if (std::exchange(forgetTables_, false)) tables_.clear();
+  }
+  if (notes.empty() || split::writeAll(fd_, notes.data(), notes.size())) return true;
+  lost_ = "the stage stopped answering (the connection failed)";
+  return false;
+}
+
+bool SocketRemote::note(split::Op op, int seq, uint32_t pos, uint32_t a, std::span<const std::byte> payload) {
+  if (!sendPosted()) return false;
+  split::Header h;
+  h.op = op;
+  h.seq = seq;
+  h.pos = int(pos);
+  h.a = int(a);
+  if (split::writeMessage(fd_, h, payload.data(), payload.size())) return true;
+  lost_ = "the stage stopped answering (the connection failed)";
+  return false;
+}
+
+void SocketRemote::copied(std::span<const kv::PageCopy> copies) {
+  static_assert(sizeof(kv::PageCopy) == 2 * sizeof(uint32_t), "a page copy is two ids on the wire");
+  post(split::kCopied, 0, 0, std::as_bytes(copies));
+}
+
+void SocketRemote::released(uint32_t first, uint32_t pages) {
+  post(split::kReleased, first, pages, {});
+  const std::lock_guard<std::mutex> lock(postedMutex_);
+  forgetTables_ = true;
+}
+
+void SocketRemote::table(int seq, std::span<const uint32_t> pages, bool checked) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // First what the engine left: a page released since may be in the list again.
+  if (seq < 0 || !sendPosted()) return;
+  if (tables_.size() <= size_t(seq)) tables_.resize(size_t(seq) + 1);
+  Table &sent = tables_[size_t(seq)];
+  const size_t shared = std::min(sent.pages.size(), pages.size());
+  const auto same = size_t(std::mismatch(pages.begin(), pages.begin() + std::ptrdiff_t(shared), sent.pages.begin()).first -
+                           pages.begin());
+  if (same == pages.size() && same == sent.pages.size() && checked == sent.checked) return;
+  if (!note(split::kPages, seq, uint32_t(same), checked, std::as_bytes(pages.subspan(same)))) return;
+  sent = {{pages.begin(), pages.end()}, checked};
+}
+
+void SocketRemote::save(int seq, uint32_t state, uint32_t tokens) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  static_cast<void>(note(split::kSave, seq, tokens, state, {}));
 }
 
 void SocketRemote::commit(std::span<const uint32_t> retainedRows) {
@@ -394,7 +462,7 @@ void SocketRemote::commit(std::span<const uint32_t> retainedRows) {
   h.seq = -1;
   h.rows = int(retainedRows.size());
   h.id = next_id_++;
-  if (!lost_.empty() || fd_ < 0) return;
+  if (!sendPosted()) return;
   if (!split::writeMessage(fd_, h, retainedRows.data(), retainedRows.size() * sizeof(uint32_t))) {
     lost_ = "the stage stopped answering (the connection failed)";
     return;
@@ -427,7 +495,7 @@ void SocketRemote::rope(int seq, int rope_n, int rope_delta, const int32_t *tabl
   h.b = rope_delta;
   h.id = next_id_++;
   const size_t bytes = rope_n > 0 && table ? size_t(rope_n) * 3 * sizeof(int32_t) : 0;
-  if (!lost_.empty() || fd_ < 0) return;
+  if (!sendPosted()) return;
   if (!split::writeMessage(fd_, h, table, bytes)) {
     lost_ = "the stage stopped answering (the connection failed)";
     return;

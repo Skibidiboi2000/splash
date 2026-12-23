@@ -305,7 +305,7 @@ void Cache::endRequest(uint64_t requestId) {
 
 size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_t> prompt,
                           PromptIdentity identity) const {
-  if (!reuse_ || prompt.empty())
+  if (prompt.empty())
     return 0;
   // Leave one real input token to regenerate request-specific anchor logits.
   const size_t maximumBlocks = (prompt.size() - 1) / KvCache::pageTokens;

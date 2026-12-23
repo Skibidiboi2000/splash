@@ -120,6 +120,7 @@ void PageStorage::releaseExtent(uint32_t extent) {
         const std::lock_guard lock(records_);
         released = std::exchange(record, {});
     }
+    if (mirror_) mirror_->released(extent * extentPages_, extentPages_);
 }
 
 void PageStorage::copyPages(std::span<const PageCopy> copies) {
@@ -143,6 +144,7 @@ void PageStorage::copyPages(std::span<const PageCopy> copies) {
                         source[tensor].size());
         }
     }
+    if (mirror_) mirror_->copied(copies);
 }
 
 void PageStorage::clearPages(std::span<const uint32_t> pages) {
@@ -156,6 +158,7 @@ void PageStorage::clearPages(std::span<const uint32_t> pages) {
         for (const std::span<std::byte> tensor : spans(page))
             std::memset(tensor.data(), 0, tensor.size());
     }
+    if (mirror_) mirror_->cleared(pages);
 }
 
 uint32_t PageStorage::indexOffset(uint32_t layer) const {

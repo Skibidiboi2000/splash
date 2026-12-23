@@ -1,8 +1,11 @@
 #pragma once
 
 #include "model/SplitWire.hpp"
+#include "ops/PagedKv.hpp"
 
+#include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -17,9 +20,8 @@ namespace splash::model {
 // them in that order. A pass's rows travel to the stages and their state after
 // the last stage comes back into the same buffers; the call waits for it on the
 // CPU, never inside a GPU wait, so a slow network cannot trip the GPU's timeout.
-class Remote {
+class Remote : public kv::PageMirror {
 public:
-  virtual ~Remote() = default;
 
   // One pass of `rows` rows: x, y and inj of xb, yb and ib bytes a row, and a
   // decode step's layout (lane_cap, then `layout`: its rows' SplashTreeRow
@@ -59,13 +61,36 @@ public:
   virtual int grow(int seq, int need) = 0;      // the positions they hold, or -1
   virtual void dropKv(int seq) = 0;
   virtual void reset(int seq) = 0;
-  virtual int newCheckpoint() = 0;
-  virtual void save(int seq, int ckpt, int pos) = 0;
-  virtual void restore(int seq, int ckpt) = 0;
+  // The physical pages of a sequence's K/V, which the stages keep under the
+  // same ids: before each of its passes. `checked` has them verify that they
+  // hold what a pass reads.
+  virtual void table(int seq, std::span<const uint32_t> pages, bool checked) = 0;
+  // The stages' part of a state the head caches (StageState): saved as the
+  // sequence reaches `tokens`, in the pass or commit sent next or, where the
+  // sequence stands there, at once. restore() is false where a stage does not
+  // hold it, which leaves the sequence to start over.
+  virtual uint32_t newState() = 0;
+  virtual void save(int seq, uint32_t state, uint32_t tokens) = 0;
+  virtual bool restore(int seq, uint32_t state, uint32_t tokens) = 0;
+  virtual void dropState(uint32_t state) = 0;
   virtual void flush(int seq, int n_pend) = 0;
   virtual void rope(int seq, int rope_n, int rope_delta, const int32_t *table) = 0;
   // Why the stages no longer answer, or "" while they do.
   virtual std::string lost() const = 0;
+};
+
+// The stages' part of one state the head caches, dropped with it.
+class StageState final {
+public:
+  explicit StageState(std::shared_ptr<Remote> remote) : remote_(std::move(remote)), id_(remote_->newState()) {}
+  ~StageState() { remote_->dropState(id_); }
+  StageState(const StageState &) = delete;
+  StageState &operator=(const StageState &) = delete;
+  [[nodiscard]] uint32_t id() const noexcept { return id_; }
+
+private:
+  std::shared_ptr<Remote> remote_;
+  uint32_t id_;
 };
 
 // The Remote of one connection to the first stage, which passes each message
@@ -100,16 +125,28 @@ public:
   int grow(int seq, int need) override { return control(split::kGrow, seq, 0, 0, need, 0); }
   void dropKv(int seq) override { control(split::kDropKv, seq, -1, 0, 0, 0); }
   void reset(int seq) override { control(split::kReset, seq, -1, 0, 0, 0); }
-  int newCheckpoint() override { return control(split::kNewCkpt, -1, 0, 0, 0, 0); }
-  void save(int seq, int ckpt, int pos) override { control(split::kSave, seq, pos, 0, ckpt, 0); }
-  void restore(int seq, int ckpt) override { control(split::kRestore, seq, -1, 0, ckpt, 0); }
+  void table(int seq, std::span<const uint32_t> pages, bool checked) override;
+  uint32_t newState() override { return nextState_++; }
+  void save(int seq, uint32_t state, uint32_t tokens) override;
+  bool restore(int seq, uint32_t state, uint32_t tokens) override {
+    return control(split::kRestore, seq, int(tokens), 0, int(state), 0) == 0;
+  }
+  void dropState(uint32_t state) override { post(split::kDropState, 0, state, {}); }
+  void copied(std::span<const kv::PageCopy> copies) override;
+  void cleared(std::span<const uint32_t> pages) override { post(split::kCleared, 0, 0, std::as_bytes(pages)); }
+  void released(uint32_t first, uint32_t pages) override;
   void flush(int seq, int n_pend) override { control(split::kFlush, seq, -1, n_pend, 0, 0); }
   void rope(int seq, int rope_n, int rope_delta, const int32_t *table) override;
   std::string lost() const override;
 
 private:
   int control(split::Op op, int seq, int pos, int n_pend, int a, int b);
-  // Both assume mutex_ is held.
+  // A note the engine thread leaves while a pass may be waiting for its
+  // answer: it goes out before the next message, in the order left.
+  void post(split::Op op, uint32_t pos, uint32_t a, std::span<const std::byte> payload);
+  // The rest assume mutex_ is held. Writes the notes left, then one of its own.
+  bool sendPosted();
+  bool note(split::Op op, int seq, uint32_t pos, uint32_t a, std::span<const std::byte> payload);
   // Reads the oldest quiet chunk's answer, if any is owed.
   bool readOwed();
   // Reads every owed answer, in order.
@@ -131,6 +168,16 @@ private:
   uint32_t next_id_ = 1;
   std::string lost_;
   std::vector<Captures> kept_; // the quiet chunks' the stage keeps for the prompt's next pass, in order
+  // The page list each sequence's stage holds, and whether it is checked.
+  struct Table final {
+    std::vector<uint32_t> pages;
+    bool checked = false;
+  };
+  std::vector<Table> tables_;
+  std::atomic<uint32_t> nextState_{1};
+  std::mutex postedMutex_;
+  std::vector<uint8_t> posted_;
+  bool forgetTables_ = false; // pages went since the notes last did: the stage may hold no memory under a list's ids
   std::deque<uint32_t> owed_; // the quiet chunks whose answers are not read yet, oldest first
 };
 

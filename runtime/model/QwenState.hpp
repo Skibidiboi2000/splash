@@ -120,6 +120,7 @@ struct QwenLaneMetadata final {
 };
 
 class QwenStateStorage;
+class StageState;
 
 // One cached cell plus one context window: the buffers a cached state
 // occupies.
@@ -222,6 +223,9 @@ public:
   [[nodiscard]] std::unique_ptr<StateOffload>
   persist(std::function<void()> completion) const override;
   void label(std::vector<std::byte> label) const override;
+  // A split's stages' part of the state, which goes with it; null alone.
+  void setStage(std::shared_ptr<const StageState> stage) const { stage_ = std::move(stage); }
+  [[nodiscard]] const StageState *stage() const noexcept { return stage_.get(); }
 
 private:
   QwenCompositeState(std::shared_ptr<QwenBufferPool> pool,
@@ -251,6 +255,7 @@ private:
   std::shared_ptr<SlotFile> file_;
   std::shared_ptr<StateStaging> staging_;
   std::shared_ptr<SlotFile::Slot> disk_;
+  mutable std::shared_ptr<const StageState> stage_;
 
   friend class QwenStateStorage;
 };
@@ -383,6 +388,9 @@ public:
   // Decodes a state's codes just stored from a lane back into the lane.
   void roundToCodes(const GdnParityBuffers &cell, const GdnParityBuffers &cached);
   void copyBeside(uint32_t lane, QwenStateReservation &reservation) const;
+  // Decodes what a reservation holds back into a lane, which then stands at
+  // `lengths`: a split's stage, whose states have no draft window to seal.
+  void restoreReserved(uint32_t lane, const QwenStateReservation &reservation, QwenLogicalLengths lengths);
   void copyWindow(uint32_t lane, QwenStateReservation &reservation) const;
   [[nodiscard]] std::shared_ptr<const QwenCompositeState>
   seal(QwenStateReservation &reservation, QwenLogicalLengths lengths) const;

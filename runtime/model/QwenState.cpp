@@ -1,6 +1,7 @@
 #include "model/QwenState.hpp"
 
 #include "metal/CommandGraph.hpp"
+#include "model/Remote.hpp"
 #include "ops/StateCodec.hpp"
 
 #include <cstring>
@@ -696,6 +697,13 @@ void QwenStateStorage::copyBeside(uint32_t index, QwenStateReservation &reservat
   copyBesideRecurrent(reservation.buffers().gdn->buffers().stateBase, gdn.cachedRecurrentBytes(),
                       current(index).stateBase, gdn.recurrentBytes(), gdn);
   copyWindow(index, reservation);
+}
+
+void QwenStateStorage::restoreReserved(uint32_t index, const QwenStateReservation &reservation,
+                                       QwenLogicalLengths lengths) {
+  requireCommitted(lane(index));
+  code(false, current(index), reservation.buffers().gdn->buffers());
+  updateLengths(index, lengths);
 }
 
 void QwenStateStorage::copyWindow(uint32_t index, QwenStateReservation &reservation) const {

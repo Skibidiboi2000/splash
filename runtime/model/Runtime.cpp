@@ -16,6 +16,7 @@
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SpilledKvReads.hpp"
+#include "model/StagePages.hpp"
 #include "model/StepCosts.hpp"
 #include "model/StepScratch.hpp"
 #include "model/Thinking.hpp"
@@ -56,6 +57,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -490,6 +492,7 @@ struct Runtime::Impl {
     GdnParityBuffers cell;
     MetalBuffer window;
     QwenLogicalLengths lengths;
+    std::shared_ptr<const StageState> stage;
   };
   std::shared_ptr<ReplyDraft> replyDraft;
 
@@ -519,6 +522,8 @@ struct Runtime::Impl {
     QwenStateReservation *capture = nullptr;
     std::shared_ptr<ReplyDraft> draft;
     QwenLogicalLengths captureLengths;
+    // A split head's: the stages' part of that state.
+    std::shared_ptr<const StageState> captureStage;
     // Why the lane's selection is unusable (invalidSelection), found before
     // any lane commits.
     std::string failure;
@@ -677,11 +682,14 @@ struct Runtime::Impl {
   uint32_t splitLo = 0;
   // Whether this Mac heads a split, whose Macs hold every expert they run.
   bool headsSplit = false;
-  // A stage's sequences (Runtime::runStagePass): each its own KV pages, from
-  // the stage's pool alone.
+  // A stage's sequences (Runtime::runStagePass): each the page list its head
+  // sent, whose ids are pages of this Mac's pool too, and the states to save
+  // as its rows reach them.
   struct StageSeq final {
     std::vector<uint32_t> pageTable;
     uint64_t revision = 0;
+    bool checked = false;
+    std::vector<QwenTargetStageSave> saves;
   };
   std::unordered_map<uint64_t, StageSeq> stageSeqs;
   // The last decode step a stage ran, whose accepted paths the head's commit
@@ -693,10 +701,15 @@ struct Runtime::Impl {
     std::array<uint64_t, kLaneCount> positions{};
     ops::StepRows step{};
   } stageDecodePass;
-  // The next extent the stage's page allocator takes (the runway's are
-  // already allocated, and skipped).
-  uint32_t stageExtent = 0;
-  uint32_t stagePage = 0;
+  // What a stage's pages hold, the extents it allocated for them, and its
+  // part of each state its head caches, by the head's id.
+  StagePages stagePages{kvPages.pageCount()};
+  std::unordered_set<uint32_t> stageExtents;
+  struct StageSaved final {
+    std::shared_ptr<QwenStateReservation> cell;
+    uint32_t tokens = 0;
+  };
+  std::unordered_map<uint32_t, StageSaved> stageStates;
   // The last decode pass's layout as the wire carried it: its rows' tree and
   // its lanes, which the pass writes into its decode arena.
   std::vector<SplashTreeRow> stageTree;
@@ -2019,6 +2032,8 @@ struct Runtime::Impl {
     uint32_t row = 0;
     bool atEnd = false;
     QwenLogicalLengths lengths;
+    // A split head's: the stages' part of the state.
+    std::shared_ptr<const StageState> stage{};
   };
 
   // A lane's rows in a chunk of a prefill command (PrefillChunk): `part`, the
@@ -2082,7 +2097,7 @@ struct Runtime::Impl {
                                          span.resetDraftState, true);
       states.validateLengths(captured, true);
       result.push_back({reservation, static_cast<uint32_t>(capture.tokens - item.logicalPosition),
-                        capture.tokens == end, captured});
+                        capture.tokens == end, captured, newStageState()});
       previous = capture.tokens;
     }
     return result;
@@ -2100,8 +2115,9 @@ struct Runtime::Impl {
     for (const PrefillStateCapture &capture : captures) {
       if (capture.atEnd)
         states.copyBeside(entry.stateLane, *capture.reservation);
-      sealed.push_back(holdStraddledRows(entry, capture.lengths.targetTokens,
-                                         states.seal(*capture.reservation, capture.lengths)));
+      const std::shared_ptr<const QwenCompositeState> state = states.seal(*capture.reservation, capture.lengths);
+      state->setStage(capture.stage);
+      sealed.push_back(holdStraddledRows(entry, capture.lengths.targetTokens, state));
     }
     return sealed;
   }
@@ -2187,12 +2203,15 @@ struct Runtime::Impl {
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
     uint32_t chunkRows = kPrefillRows;
-    if (steps)
-      if (const uint32_t count =
-              std::min(rows / splitStepRows(prefillLane(items.front()).promptTokens), geometry.prefillChunks);
+    if (steps) {
+      // What the prompt reads: the rows past the state it resumed from.
+      const Request &entry = prefillLane(items.front());
+      const uint64_t resumed = entry.draftContextPlan ? entry.draftContextPlan->replayBegin : 0;
+      if (const uint32_t count = std::min(rows / splitStepRows(entry.promptTokens - resumed), geometry.prefillChunks);
           count > 1)
         chunkRows = (rows + count * SPLASH_ATTENTION_TILE_ROWS - 1) / (count * SPLASH_ATTENTION_TILE_ROWS) *
                     SPLASH_ATTENTION_TILE_ROWS;
+    }
     // The arena's chunks one of a split head's takes.
     const uint32_t slots = steps ? (chunkRows + geometry.prefillChunkRows - 1) / geometry.prefillChunkRows : 1;
     const uint32_t firstRows = aneFfn ? aneFfn->firstStepRows(rows) : chunkRows;
@@ -2657,6 +2676,12 @@ struct Runtime::Impl {
         QwenTargetPrefillSequence &destination = sequences[c].emplace_back();
         destination.lane = sequence.lane;
         destination.stage = sequence.entry->stateLane;
+        if (headsSplit) {
+          destination.stagePages = part.pageTable;
+          destination.stageChecked = !isWarmup(sequence.entry->id);
+          for (const PrefillStateCapture &capture : sequence.stateCaptures)
+            destination.stageSaves.push_back({capture.stage->id(), uint32_t(capture.lengths.targetTokens)});
+        }
         destination.rowBegin = sequence.rowBegin;
         destination.rows = part.tokenCount;
         destination.readsFinal = part.logicalPosition + part.tokenCount >= sequence.entry->promptTokens;
@@ -3348,6 +3373,8 @@ struct Runtime::Impl {
       paths[lane] = states.metadata(entry.stateLane).pendingPath;
       sequences[lane] = {.lane = lane,
                          .stage = entry.stateLane,
+                         .stagePages = headsSplit ? items[lane].pageTable : std::span<const uint32_t>{},
+                         .stageChecked = !isWarmup(entry.id),
                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
                          .pageTables = tables.pages,
                          .indexTable = tables.index,
@@ -3528,6 +3555,18 @@ struct Runtime::Impl {
   // their context rows, from `position`, to the state's `window`.
   void encodeCapture(CommandGraph &graph, uint32_t lane, uint32_t stateLane, const GdnParityBuffers &fold,
                      const MetalBuffer &window, uint32_t rows, uint32_t position, const ops::StepRows &step) const {
+    encodeStateFold(graph, lane, stateLane, fold, rows, position, step);
+    // The window takes the first rows of the lane's retained path, which
+    // its capture holds when the lane retained them.
+    ops::DraftAttention::addWindowCommit(graph, decodeArena->all(DecodeTensor::ContextHidden),
+                                         window, decodeArena->get(lane, DecodeTensor::RetainedRows),
+                                         decodeArena->get(lane, DecodeTensor::LaneLayout), step.rows, rows, position,
+                                         geometry.draft.hiddenSize);
+  }
+
+  // Its target's part, all a split's stage has of it.
+  void encodeStateFold(CommandGraph &graph, uint32_t lane, uint32_t stateLane, const GdnParityBuffers &fold,
+                       uint32_t rows, uint32_t position, const ops::StepRows &step) const {
     targetModel->addStateFold(graph,
                               {.retainedRows = decodeArena->get(lane, DecodeTensor::RetainedRows),
                                .laneRows = decodeArena->get(lane, DecodeTensor::LaneLayout),
@@ -3538,12 +3577,6 @@ struct Runtime::Impl {
                                .fold = fold.stateBase,
                                .foldAuxiliary = fold.auxiliary},
                               rows, step);
-    // The window takes the first rows of the lane's retained path, which
-    // its capture holds when the lane retained them.
-    ops::DraftAttention::addWindowCommit(graph, decodeArena->all(DecodeTensor::ContextHidden),
-                                         window, decodeArena->get(lane, DecodeTensor::RetainedRows),
-                                         decodeArena->get(lane, DecodeTensor::LaneLayout), step.rows, rows, position,
-                                         geometry.draft.hiddenSize);
   }
 
   // A verify's selection, acceptance and commits, which end its cycle's last
@@ -3606,6 +3639,16 @@ struct Runtime::Impl {
     result.finished = stop;
     ++entry.generatedTokens;
     return true;
+  }
+
+  // A warmup's request (warmupId): the top of the id space, where the server's
+  // never reach. Its passes read pages nothing wrote.
+  static constexpr bool isWarmup(uint64_t requestId) noexcept { return requestId >> 63; }
+
+  // The stages' part of a state about to be cached, on a split head.
+  [[nodiscard]] std::shared_ptr<const StageState> newStageState() const {
+    const Qwen4ExpTarget *split = splitHead();
+    return split ? std::make_shared<const StageState>(split->splitRemote()) : nullptr;
   }
 
   // Why a split head's stage can no longer answer, or nothing: a hop that
@@ -3728,7 +3771,19 @@ struct Runtime::Impl {
         split != nullptr && split->splitRemote()) {
       std::array<uint32_t, kLaneCount> paths{};
       for (uint32_t lane = 0; lane < items.size(); ++lane)
-        paths[lane] = unreadable[lane].empty() && lanes[lane].failure.empty() ? lanes[lane].retainedRows : 1U;
+      {
+        DecodeLaneResult &laneResult = lanes[lane];
+        const bool kept = unreadable[lane].empty() && laneResult.failure.empty();
+        paths[lane] = kept ? laneResult.retainedRows : 1U;
+        // The state the lane captured, where it kept the rows up to it.
+        const uint64_t tokens = laneResult.captureLengths.targetTokens;
+        if (!kept || !(laneResult.capture || laneResult.draft) ||
+            tokens > items[lane].logicalPosition + laneResult.retained)
+          continue;
+        auto stage = std::make_shared<const StageState>(split->splitRemote());
+        split->splitRemote()->save(int(laneResult.request->stateLane), stage->id(), uint32_t(tokens));
+        laneResult.captureStage = std::move(stage);
+      }
       split->splitRemote()->commit(std::span(paths).first(items.size()));
     }
 
@@ -3803,12 +3858,16 @@ struct Runtime::Impl {
         emitTerminalAnchor(entry, result);
       if (laneResult.captureLengths.targetTokens <= nextLength) {
         if (laneResult.capture) {
-          result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
+          const std::shared_ptr<const QwenCompositeState> state =
+              states.seal(*laneResult.capture, laneResult.captureLengths);
+          state->setStage(std::move(laneResult.captureStage));
+          result.capturedStates.push_back(state);
           if (replyDraft && replyDraft->requestId == entry.id)
             replyDraft.reset();
         } else if (laneResult.draft) {
           replyDraft = laneResult.draft;
           replyDraft->lengths = laneResult.captureLengths;
+          replyDraft->stage = std::move(laneResult.captureStage);
         }
       }
     }
@@ -4679,26 +4738,118 @@ struct Runtime::Impl {
   };
 
   // ---- a stage's passes (a split's Mac holding layers [lo, hi)) ----
-  // The next physical page of the stage's own allocator: the pool's runway
-  // extents are already allocated, so it takes the extents past them.
-  uint32_t stagePageId() {
-    const uint32_t extentPages = kvPages.extentPages();
-    const uint32_t extents = kvPages.pageCount() / extentPages;
-    for (;;) {
-      if (stageExtent >= extents) throw std::runtime_error("a split's stage has no KV page left");
-      if (!kvPages.isAllocated(stageExtent * extentPages)) {
-        const metal::AllocationResult allocated = kvPages.allocateExtent(stageExtent, kv::PageForm::Full);
-        if (!allocated)
-          throw std::runtime_error(std::string("a split's stage cannot allocate KV (") +
-                                   metal::allocationFailureName(allocated.failure) + ")");
-        stagePage = 0;
-      }
-      // The pool's index runway is allocated too, but its pages hold no K/V.
-      const bool full = kvPages.form(stageExtent * extentPages) == kv::PageForm::Full;
-      if (full && stagePage < extentPages) return stageExtent * extentPages + stagePage++;
-      ++stageExtent;
-      stagePage = 0;
+  // The memory of a page the head names: the extent of this Mac's own pool
+  // that holds it. The pool's runway is allocated already.
+  void holdStagePage(uint32_t page) {
+    stagePages.hold(page);
+    if (kvPages.isAllocated(page)) return;
+    const uint32_t extent = page / kvPages.extentPages();
+    const metal::AllocationResult allocated = kvPages.allocateExtent(extent, kv::PageForm::Full);
+    if (!allocated)
+      throw std::runtime_error(std::string("a split's stage cannot allocate KV (") +
+                               metal::allocationFailureName(allocated.failure) + ")");
+    stageExtents.insert(extent);
+  }
+
+  // A note of the head's (split::isNote): what it did to its pages, a
+  // sequence's page list, a state it caches or lets go of.
+  void stageNote(const split::Header &h, std::span<const uint32_t> words) {
+    const auto first = uint32_t(h.pos);
+    switch (h.op) {
+    case split::kPages: {
+      StageSeq &seq = stageSeqs[uint64_t(h.seq) + 1];
+      if (h.seq < 0 || first > seq.pageTable.size()) throw std::invalid_argument("a split's page list has a gap");
+      for (const uint32_t page : words) holdStagePage(page);
+      seq.pageTable.resize(first);
+      seq.pageTable.insert(seq.pageTable.end(), words.begin(), words.end());
+      seq.checked = h.a != 0;
+      return;
     }
+    case split::kCopied:
+      for (size_t at = 0; at + 1 < words.size(); at += 2) {
+        const kv::PageCopy copy{words[at], words[at + 1]};
+        // A page nothing named holds nothing here, and neither does its copy.
+        stagePages.cleared(copy.to);
+        if (!kvPages.isAllocated(copy.from)) continue;
+        holdStagePage(copy.to);
+        kvPages.copyPages({&copy, 1});
+        stagePages.copied(copy);
+      }
+      return;
+    case split::kCleared:
+      for (const uint32_t page : words) {
+        stagePages.cleared(page);
+        if (kvPages.isAllocated(page)) kvPages.clearPages({&page, 1});
+      }
+      return;
+    case split::kReleased: {
+      const auto count = uint32_t(h.a);
+      stagePages.released(first, count);
+      // The head's extents and this Mac's differ in size: an extent goes once
+      // no page of it is the head's.
+      const uint32_t pages = kvPages.extentPages();
+      for (uint32_t extent = first / pages; uint64_t{extent} * pages < uint64_t{first} + count; ++extent)
+        if (stageExtents.contains(extent) && !stagePages.anyHeld(extent * pages, pages)) {
+          kvPages.releaseExtent(extent);
+          stageExtents.erase(extent);
+        }
+      return;
+    }
+    case split::kSave: {
+      StageSeq &seq = stageSeqs[uint64_t(h.seq) + 1];
+      const auto found = requests.find(uint64_t(h.seq) + 1);
+      // The sequence stands there already: the head took its lane's state.
+      if (found != requests.end() && found->second.resident &&
+          states.metadata(found->second.stateLane).lengths.targetTokens == first &&
+          !states.metadata(found->second.stateLane).pendingPath) {
+        if (const auto cell = reserveStageState()) {
+          states.storeState(found->second.stateLane, *cell);
+          stageStates[uint32_t(h.a)] = {cell, first};
+        }
+        return;
+      }
+      seq.saves.push_back({uint32_t(h.a), first});
+      return;
+    }
+    case split::kDropState:
+      stageStates.erase(uint32_t(h.a));
+      return;
+    default:
+      throw std::invalid_argument("a split's stage does not know the note");
+    }
+  }
+
+  // The buffers of one more state, or nothing where memory refuses them: the
+  // head then finds the state missing as it restores it, and reads the prompt.
+  std::shared_ptr<QwenStateReservation> reserveStageState() {
+    metal::AllocationFailure refusal = metal::AllocationFailure::None;
+    return states.reserve(refusal);
+  }
+
+  // Puts the state the head saved as `id` at `tokens` into the sequence's
+  // lane; false, changing nothing, where this Mac does not hold it.
+  bool stageRestore(uint64_t requestId, uint32_t id, uint32_t tokens) {
+    const auto saved = stageStates.find(id);
+    if (saved == stageStates.end() || saved->second.tokens != tokens) return false;
+    const uint32_t lane = request(requestId).stateLane;
+    stageSeqs[requestId].saves.clear();
+    states.clearPendingPath(lane);
+    states.restoreReserved(lane, *saved->second.cell, {.targetTokens = tokens});
+    return true;
+  }
+
+  // Before a pass of rows [pos, end) of a sequence: its page list reaches
+  // them, and its lane and its pages hold everything before them.
+  void checkStagePass(const Request &entry, const StageSeq &seq, uint64_t pos, uint64_t end) const {
+    if (seq.pageTable.size() * uint64_t{kv::kPageTokens} < end)
+      throw std::logic_error("a split's stage pass runs past its page list");
+    if (!seq.checked) return;
+    if (states.metadata(entry.stateLane).lengths.targetTokens != pos)
+      throw std::logic_error("a split's stage stands at position " +
+                             std::to_string(states.metadata(entry.stateLane).lengths.targetTokens) + ", its head at " +
+                             std::to_string(pos));
+    if (const std::string why = stagePages.missing(seq.pageTable, pos); !why.empty())
+      throw std::logic_error("a split's stage misses K/V its head reads: " + why);
   }
 
   // A stage's prompt chunk: this Mac's layers over the head's rows at [pos,
@@ -4717,8 +4868,7 @@ struct Runtime::Impl {
     StageSeq &seq = stageSeqs[entry.id];
     // A new prompt (its first chunk at position 0): the lane starts cold, as
     // the head's prefillLane clears its own lane at position 0. Its state
-    // cells, pending path, lengths and pending decode step are cleared; its
-    // page table stays, its entries allocated for the prompt's rows.
+    // cells, pending path, lengths and pending decode step are cleared.
     if (pos == 0) {
       states.updateLengths(lane, {});
       states.clearPendingPath(lane);
@@ -4726,9 +4876,17 @@ struct Runtime::Impl {
     }
     if (kvPages.layout().blockPages() != 1)
       throw std::logic_error("a split's stage holds no windowed KV layout yet");
-    // The sequence's pages for every row it writes: a page per 32 tokens.
-    const uint32_t pages = (end + kv::kPageTokens - 1) / kv::kPageTokens;
-    while (seq.pageTable.size() < pages) seq.pageTable.push_back(stagePageId());
+    checkStagePass(entry, seq, uint64_t(pos), end);
+    // The states the head caches at positions these rows reach.
+    std::vector<std::pair<uint32_t, StageSaved>> saving;
+    std::vector<PrefillStateCapture> stateCaptures;
+    for (const QwenTargetStageSave &save : std::exchange(seq.saves, {}))
+      if (save.tokens > uint32_t(pos) && save.tokens <= end)
+        if (auto cell = reserveStageState()) {
+          stateCaptures.push_back({cell.get(), save.tokens - uint32_t(pos), save.tokens == end, {}});
+          saving.push_back({save.state, {std::move(cell), save.tokens}});
+        }
+    const std::vector<QwenTargetStateCapture> inside = insideStateCaptures(stateCaptures, rows);
     ModelBatchItem item;
     item.requestId = entry.id;
     item.logicalPosition = uint64_t(pos);
@@ -4783,8 +4941,11 @@ struct Runtime::Impl {
                       .recurrentOut = out.recurrentLayers,
                       .captures = captures,
                       .captureCount = captureCount,
+                      .stateCaptures = inside,
                       .auxiliaryIn = in.auxiliary,
                       .auxiliaryOut = out.auxiliary};
+      for (const PrefillStateCapture &capture : stateCaptures)
+        if (capture.atEnd) sequences[0].endCodes = capture.reservation->buffers().gdn->buffers().recurrentLayers;
       // A stage's chunk ends the rows as the head's last layer does, so that the
       // steps' layer counters are checked; its end writes no head.
       const QwenTargetPrefillChunk chunk{buffers, sequences, rows, nullptr};
@@ -4800,6 +4961,10 @@ struct Runtime::Impl {
     QwenLogicalLengths lengths = states.metadata(lane).lengths;
     lengths.targetTokens = end;
     states.updateLengths(lane, lengths);
+    stagePages.wrote(seq.pageTable, uint64_t(pos), end);
+    for (const PrefillStateCapture &capture : stateCaptures)
+      if (capture.atEnd) states.copyBeside(lane, *capture.reservation);
+    for (auto &[id, saved] : saving) stageStates[id] = std::move(saved);
   }
 
   // A stage's decode step: this Mac's layers over the verify rows of the
@@ -4839,9 +5004,7 @@ struct Runtime::Impl {
       if (entry.tokens.size() < end) entry.tokens.resize(end, 0);
       if (entry.promptTokens < end) entry.promptTokens = end;
       StageSeq &seq = stageSeqs[entry.id];
-      // The sequence's pages for every row it writes: a page per 32 tokens.
-      const uint32_t pages = (end + kv::kPageTokens - 1) / kv::kPageTokens;
-      while (seq.pageTable.size() < pages) seq.pageTable.push_back(stagePageId());
+      checkStagePass(entry, seq, wire.pos, end);
       ModelBatchItem &item = items[lane];
       item.requestId = entry.id;
       item.logicalPosition = uint64_t{wire.pos};
@@ -4910,14 +5073,29 @@ struct Runtime::Impl {
     encodeKvPathCommit(graph, std::span<Request *const>(entries).first(pass.lanes),
                        std::span<const ModelBatchItem>(items).first(pass.lanes), pass.step);
     encodeTargetStateCommit(graph, std::span<Request *const>(entries).first(pass.lanes), pass.step);
+    // The states the head caches inside the rows its lanes kept, as its own
+    // captures fold them (encodeCapture), without the draft's window.
+    std::vector<std::pair<uint32_t, StageSaved>> saving;
+    for (uint32_t lane = 0; lane < pass.lanes; ++lane)
+      for (const QwenTargetStageSave &save : std::exchange(stageSeqs[pass.requests[lane]].saves, {})) {
+        const uint64_t position = pass.positions[lane];
+        if (save.tokens <= position || save.tokens > position + uint32_t(std::popcount(retainedRows[lane]))) continue;
+        auto cell = reserveStageState();
+        if (!cell) continue;
+        encodeStateFold(graph, lane, entries[lane]->stateLane, cell->buffers().gdn->buffers(),
+                        uint32_t(save.tokens - position), uint32_t(position), pass.step);
+        saving.push_back({save.state, {std::move(cell), save.tokens}});
+      }
     recordGraph(GraphSite::DecodeTarget, graph);
     static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    for (auto &[id, saved] : saving) stageStates[id] = std::move(saved);
     for (uint32_t lane = 0; lane < pass.lanes; ++lane) {
       const uint32_t stateLane = entries[lane]->stateLane;
       states.swapDecodeParity(stateLane, retainedRows[lane]);
       QwenLogicalLengths lengths = states.metadata(stateLane).lengths;
       lengths.targetTokens = pass.positions[lane] + uint32_t(std::popcount(retainedRows[lane]));
       states.updateLengths(stateLane, lengths);
+      stagePages.wrote(stageSeqs[pass.requests[lane]].pageTable, pass.positions[lane], lengths.targetTokens);
     }
   }
 };
@@ -5037,6 +5215,19 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   return admission;
 }
 
+namespace {
+
+// The restore of a state a split's stage does not hold.
+class MissingRestore final : public StateRestore {
+public:
+  bool ready() const noexcept override { return true; }
+  bool finish() override { return false; }
+  void cancel() noexcept override {}
+  std::shared_ptr<const CompositeState> snapshot() override { return nullptr; }
+};
+
+} // namespace
+
 std::unique_ptr<StateRestore> Runtime::beginRestore(
     uint64_t requestId, uint32_t boundary,
     std::shared_ptr<const CompositeState> state, bool restoreDraft,
@@ -5044,6 +5235,16 @@ std::unique_ptr<StateRestore> Runtime::beginRestore(
   Impl::Request &entry = impl_->request(requestId);
   if (!entry.resident || !state || boundary >= entry.promptTokens)
     throw std::invalid_argument("invalid state restore");
+  // A split's stages first: where one does not hold its part, the restore
+  // fails as a read from disk does, and the engine looks further up the prompt.
+  if (const Qwen4ExpTarget *split = impl_->splitHead()) {
+    const auto *held = dynamic_cast<const QwenCompositeState *>(state.get());
+    if (!held || !held->stage() ||
+        !split->splitRemote()->restore(int(entry.stateLane), held->stage()->id(), boundary)) {
+      if (completion) completion();
+      return std::make_unique<MissingRestore>();
+    }
+  }
   return impl_->states.beginRestore(entry.stateLane, *state, restoreDraft,
       std::move(completion), [this, requestId, boundary, restoreDraft] {
         finishRestore(requestId, boundary, restoreDraft);
@@ -5609,17 +5810,24 @@ Runtime::finishReply(uint64_t requestId, const std::function<void(uint64_t)> &fu
   auto &entry = impl_->request(requestId);
   impl_->releaseLane(entry);
   entry.resident = false;
-  return impl_->states.saveReply(draft->cell.stateBase, draft->window, draft->lengths, fund);
+  const std::shared_ptr<const QwenCompositeState> state =
+      impl_->states.saveReply(draft->cell.stateBase, draft->window, draft->lengths, fund);
+  if (state) state->setStage(std::move(draft->stage));
+  return state;
 }
 
 std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t requestId) {
   const uint32_t lane = residentLane(requestId);
-  std::shared_ptr<const CompositeState> state = impl_->states.snapshot(lane);
+  const std::shared_ptr<const QwenCompositeState> state = impl_->states.snapshot(lane);
   if (!state)
     return state;
+  if (auto stage = impl_->newStageState()) {
+    impl_->splitHead()->splitRemote()->save(int(lane), stage->id(),
+                                            uint32_t(impl_->states.metadata(lane).lengths.targetTokens));
+    state->setStage(std::move(stage));
+  }
   return impl_->holdStraddledRows(impl_->request(requestId),
-                                  impl_->states.metadata(lane).lengths.targetTokens,
-                                  std::move(state));
+                                  impl_->states.metadata(lane).lengths.targetTokens, state);
 }
 
 bool Runtime::canSnapshotToDisk() const noexcept {
@@ -5763,6 +5971,13 @@ void Runtime::beginStageRequest(uint64_t requestId, size_t end) {
   entry.promptTokens = uint32_t(prompt.size());
 }
 
+bool Runtime::restoreStage(int seq, uint32_t state, uint32_t tokens) {
+  if (seq < 0 || !tokens) return false;
+  const uint64_t requestId = uint64_t(seq) + 1;
+  beginStageRequest(requestId, tokens);
+  return impl_->stageRestore(requestId, state, tokens);
+}
+
 void Runtime::runStagePass(int seq, int pos, uint32_t rows) {
   const uint64_t requestId = uint64_t(seq) + 1;
   beginStageRequest(requestId, size_t(pos) + rows);
@@ -5833,10 +6048,28 @@ int Runtime::serveStage(int fd) {
   std::vector<uint8_t> x, y, inj, back;
   // The quiet chunks' captures, for the answer to the prompt's next chunk that is not quiet.
   std::vector<uint8_t> kept;
+  // Why a note failed, which the next message with an answer reports.
+  std::string failed;
   for (;;) {
     if (!split::readHeader(fd, &h)) break;
     std::vector<uint8_t> rows(size_t(h.bytes));
     if (h.bytes && !split::readExact(fd, rows.data(), rows.size())) break;
+    if (split::isNote(h.op)) {
+      if (!failed.empty()) continue;
+      try {
+        std::vector<uint32_t> words(rows.size() / sizeof(uint32_t));
+        if (!words.empty()) std::memcpy(words.data(), rows.data(), words.size() * sizeof(uint32_t));
+        impl_->stageNote(h, words);
+      } catch (const std::exception &error) {
+        failed = error.what();
+      }
+      continue;
+    }
+    if (!failed.empty()) {
+      h.flags = split::kFail;
+      if (!split::writeMessage(fd, h, failed.data(), failed.size())) break;
+      continue;
+    }
     if (split::isPass(h.op)) {
       if (rows.size() < size_t(h.rows) * row) break;
       const size_t xb = size_t(h.rows) * target->splitStreamBytes();
@@ -5942,6 +6175,15 @@ int Runtime::serveStage(int fd) {
       }
       if (!split::writeMessage(fd, h, nullptr, 0)) break;
     } else {
+      h.flags = 0;
+      if (h.op == split::kRestore) {
+        try {
+          if (!restoreStage(h.seq, uint32_t(h.a), uint32_t(h.pos))) h.flags = split::kFail;
+        } catch (const std::exception &error) {
+          failed = error.what();
+          h.flags = split::kFail;
+        }
+      }
       if (!split::writeMessage(fd, h, nullptr, 0)) break;
     }
   }

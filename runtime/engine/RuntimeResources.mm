@@ -819,8 +819,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
   const uint64_t stateBytes = stateLayout.cachedBytes();
-  const bool automaticDisk = config.cacheDisk.automatic;
-  const uint64_t cacheDiskBytes = automaticDisk ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
+  // A split's Macs keep the same pages in memory: neither has the other's K/V to write to its SSD.
+  const bool split = config.splitLo || config.splitHi;
+  const bool automaticDisk = config.cacheDisk.automatic && !split;
+  const uint64_t cacheDiskBytes = automaticDisk ? kAutomaticCacheDiskBytes : split ? 0 : config.cacheDisk.bytes;
   // A state's write to the disk tier stages through one buffer of a state's
   // size. It is the backend's like every other, so the governor charges it
   // beside the weights and the plan sets it aside before it sizes KV.
@@ -1479,7 +1481,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // stage's [splitHi, every layer). The stage answers with its record.
     std::shared_ptr<model::SocketRemote> split_remote;
     if (!config.splitPeer.empty()) {
-      cache->disableReuse();
       const size_t colon = config.splitPeer.rfind(':');
       split_remote = std::make_shared<model::SocketRemote>();
       const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),
@@ -1495,6 +1496,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const std::string answer = split_remote->hello(config.model.sourceIdentity, assignment);
       if (!answer.empty() && !answer.starts_with("{"))
         throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + answer);
+      kvPages->mirror(split_remote);
     }
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),

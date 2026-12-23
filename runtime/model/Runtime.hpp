@@ -89,6 +89,9 @@ public:
   void runStageDecode(std::span<const split::StageLane> lanes, std::span<const SplashTreeRow> tree, uint32_t rows,
                       uint32_t lane_cap);
   void commitStage(std::span<const uint32_t> retainedRows);
+  // Puts the stage's part of a state the head restores into the sequence;
+  // false where this Mac does not hold it.
+  [[nodiscard]] bool restoreStage(int seq, uint32_t state, uint32_t tokens);
   // The head's handshake and messages on `fd` (a stage's serveStage), and the
   // rows one carries: the row size comes from the target.
   int serveStage(int fd) override;

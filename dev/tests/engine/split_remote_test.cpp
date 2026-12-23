@@ -4,6 +4,7 @@
 
 #include "model/Remote.hpp"
 #include "model/SplitWire.hpp"
+#include "model/StagePages.hpp"
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -14,6 +15,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -346,7 +349,101 @@ int main() {
   ::close(fds[0]);
   ::close(fds[1]);
 
-  expect(splash::model::split::kWireProto == 5, "the C++ split wire is protocol 5");
+  // The head's pages and states: a sequence's page list goes as what changed of
+  // it, what the engine thread leaves goes out before the next message, and a
+  // state the stage does not hold is refused without losing the link.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
+  {
+    namespace split = splash::model::split;
+    struct Seen final {
+      split::Header header;
+      std::vector<uint32_t> words;
+    };
+    std::vector<Seen> seen;
+    std::thread server([fd = fds[1], &seen] {
+      for (int answered = 0; answered < 2;) {
+        Seen message;
+        if (!split::readHeader(fd, &message.header)) return;
+        message.words.resize(size_t(message.header.bytes) / sizeof(uint32_t));
+        if (message.header.bytes && !split::readExact(fd, message.words.data(), size_t(message.header.bytes))) return;
+        seen.push_back(message);
+        if (split::isNote(message.header.op)) continue;
+        split::Header answer = message.header;
+        answer.flags = message.header.a == 9 ? split::kFail : 0;
+        if (!split::writeMessage(fd, answer, nullptr, 0)) return;
+        ++answered;
+      }
+    });
+    auto remote = std::make_shared<splash::model::SocketRemote>(fds[0]);
+    const std::vector<uint32_t> first{5, 6, 7}, second{5, 6, 9, 10};
+    remote->table(2, first, true);
+    remote->table(2, first, true);
+    const std::array<uint32_t, 2> cleared{9, 10};
+    remote->cleared(cleared);
+    const std::array<splash::kv::PageCopy, 1> copies{{{3, 4}}};
+    remote->copied(copies);
+    remote->table(2, second, true);
+    remote->table(1, first, false);
+    remote->released(64, 32);
+    remote->table(1, first, false);
+    uint32_t id = 0;
+    {
+      const splash::model::StageState state(remote);
+      id = state.id();
+      remote->save(2, id, 96);
+      expect(remote->restore(2, id, 96), "a state the stage holds is restored");
+    }
+    expect(!remote->restore(2, 9, 96), "a state the stage does not hold is refused");
+    expect(remote->lost().empty(), "a refused restore does not lose the link");
+    server.join();
+    const auto is = [&](size_t at, uint16_t op, int seq, int pos, int a, std::vector<uint32_t> words) {
+      return at < seen.size() && seen[at].header.op == op && (seq < 0 || seen[at].header.seq == seq) &&
+             seen[at].header.pos == pos && seen[at].header.a == a && seen[at].words == words;
+    };
+    expect(seen.size() == 11, "an unchanged page list is not sent again");
+    expect(is(0, split::kPages, 2, 0, 1, {5, 6, 7}), "a sequence's first page list goes whole");
+    expect(is(1, split::kCleared, -1, 0, 0, {9, 10}) && is(2, split::kCopied, -1, 0, 0, {3, 4}),
+           "what the engine left goes out first, in order");
+    expect(is(3, split::kPages, 2, 2, 1, {9, 10}), "a changed page list goes from its first change");
+    expect(is(4, split::kPages, 1, 0, 0, {5, 6, 7}), "each sequence has its own page list");
+    expect(is(5, split::kReleased, -1, 64, 32, {}), "released pages are named by their run");
+    expect(is(6, split::kPages, 1, 0, 0, {5, 6, 7}), "after a release the same page list goes again, whole");
+    expect(is(7, split::kSave, 2, 96, int(id), {}) && is(8, split::kRestore, 2, 96, int(id), {}),
+           "a state is saved and restored by its id and position");
+    expect(is(9, split::kDropState, -1, 0, int(id), {}), "a state goes with the head's");
+  }
+  ::shutdown(fds[0], SHUT_RDWR);
+  ::close(fds[0]);
+  ::close(fds[1]);
+
+  // What a stage's pages hold: rows written at their own place in a prompt.
+  {
+    splash::model::StagePages pages(8);
+    const std::vector<uint32_t> table{3, 1, 5};
+    pages.wrote(table, 0, 70);
+    expect(pages.missing(table, 70).empty(), "written rows are held");
+    expect(!pages.missing(table, 71).empty(), "a row past them is not");
+    expect(!pages.missing(std::vector<uint32_t>{1, 3}, 64).empty(), "a page of another block is not the block's");
+    expect(!pages.missing(std::vector<uint32_t>{3}, 64).empty(), "a page list that ends short holds no more");
+    pages.copied({5, 6});
+    expect(pages.missing(std::vector<uint32_t>{3, 1, 6}, 70).empty(), "a copied page holds what its source held");
+    pages.cleared(1);
+    expect(!pages.missing(table, 64).empty(), "a cleared page holds nothing");
+    pages.wrote(table, 32, 64);
+    expect(pages.missing(table, 70).empty(), "a page written again holds its rows");
+    pages.released(3, 1);
+    expect(!pages.missing(table, 32).empty() && !pages.anyHeld(2, 2) && pages.anyHeld(4, 2),
+           "a released page is nobody's");
+    bool refused = false;
+    try {
+      pages.hold(8);
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    expect(refused, "a page past the stage's pool is refused");
+  }
+
+  expect(splash::model::split::kWireProto == 6, "the C++ split wire is protocol 6");
   if (failures == 0) std::printf("split-remote: PASS\n");
   return failures == 0 ? 0 : 1;
 }

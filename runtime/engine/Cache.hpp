@@ -423,9 +423,6 @@ public:
   Cache &operator=(const Cache &) = delete;
 
   [[nodiscard]] bool persistent() const noexcept { return persistent_; }
-  // A split head restores no prefix: its stages keep the last request's KV and state a sequence.
-  void disableReuse() noexcept { reuse_ = false; }
-  [[nodiscard]] bool reuses() const noexcept { return reuse_; }
   // A file that stopped taking writes closes the KV tier; existing copies
   // stay readable.
   [[nodiscard]] bool kvTierWritable() const noexcept { return tier_ && tier_->writable(); }
@@ -2118,7 +2115,6 @@ private:
   uint64_t copySerial_ = 0;
   std::optional<CacheSpillPolicy> spill_;
   bool persistent_;
-  bool reuse_ = true;
   std::optional<CacheWindowPolicy> window_;
   uint64_t refusedStates_ = 0;
   mutable uint64_t searchVisits_ = 0;

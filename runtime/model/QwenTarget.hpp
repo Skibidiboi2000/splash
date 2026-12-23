@@ -309,6 +309,13 @@ struct QwenTargetImageRows final {
   uint32_t rows = 0;
 };
 
+// A state cached at `tokens` that a split's stages save beside the head's
+// (StageState), by its id.
+struct QwenTargetStageSave final {
+  uint32_t state = 0;
+  uint32_t tokens = 0;
+};
+
 // A lane's rows of a prefill chunk: `tokens`, of positions from
 // chunk.committed_tokens on of `request`, rows rowBegin to rowBegin + rows of
 // the chunk, the runs of its rows that hold image embeddings among them. A
@@ -320,6 +327,12 @@ struct QwenTargetPrefillSequence final {
   // layers after the head's: the request's state lane, as the stages key
   // their KV and state by it.
   uint32_t stage = 0;
+  // A split head's: the sequence's physical pages, which the stages keep its
+  // K/V under too, whether they check what they hold of them (not a warmup's),
+  // and the states they save in these rows.
+  std::span<const uint32_t> stagePages;
+  bool stageChecked = true;
+  std::vector<QwenTargetStageSave> stageSaves;
   uint32_t rowBegin = 0;
   uint32_t rows = 0;
   // Whether the rows' final hidden is read once they are computed: they reach

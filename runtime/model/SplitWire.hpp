@@ -18,13 +18,15 @@
 namespace splash::model::split {
 
 inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
+// Version 6 gives the stage the head's page ids and has it save and restore a
+// state beside each of the head's, so that a prompt resumes on both Macs.
 // Version 5 lets a quiet chunk carry captures, which its stage keeps for the
 // next prompt chunk's answer. Version 4 adds quiet prompt chunks. Version 3 sends a decode step's lanes
 // (each its sequence, position and rows) and the accepted paths of all of
 // them in one commit; version 2 sent one lane's layout and a commit a lane.
 // Version 2 sent capture layer ids and row spans separately; version 1
 // carried at most two capture ids in header words and one row run per layer.
-inline constexpr uint16_t kWireProto = 5;
+inline constexpr uint16_t kWireProto = 6;
 
 // A pass's op is its kind; the rest are the head's control messages.
 enum Op : uint16_t {
@@ -36,7 +38,9 @@ enum Op : uint16_t {
   kGrow = 11,
   kDropKv = 12,
   kReset = 13,
-  kNewCkpt = 14,
+  // A state the head caches at position `pos` of sequence `seq`, under the id
+  // `a`: a note, sent before the pass or the commit that reaches it. Restoring
+  // it into a sequence is answered, a failure where the stage does not hold it.
   kSave = 15,
   kRestore = 16,
   kFlush = 17,
@@ -46,6 +50,15 @@ enum Op : uint16_t {
   // paths retained (a mask a lane, `rows` of them in the payload), which the
   // stage's commit writes.
   kCommit = 20,
+  // Notes, which no answer follows (a failed one fails the next message that
+  // has one). A sequence's page list from entry `pos` on, its end where the
+  // payload ends; `a` is 1 where the stage checks that it holds what a pass
+  // reads (not a warmup's, whose pages nothing wrote).
+  kPages = 21,
+  kCopied = 22,   // pages the head copied: pairs of ids, from and to
+  kCleared = 23,  // pages the head zeroed
+  kReleased = 24, // `a` pages from id `pos`, whose memory the head released
+  kDropState = 25, // the head let go of the state `a`
 };
 inline constexpr uint16_t kFail = 1;  // a header's flag: the stage could not do it
 inline constexpr uint16_t kQuiet = 2; // a prompt chunk's flag: its answer is empty, and its captures come with the next one's that is not quiet
@@ -63,6 +76,7 @@ struct Header {
 static_assert(sizeof(Header) == 64, "the split's header is 64 bytes");
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the split's wire is little-endian");
 
+inline bool isNote(uint16_t op) { return op == kSave || (op >= kPages && op <= kDropState); }
 inline bool isPass(uint16_t op) { return op == kStep || op == kPrefill || op == kVerify; }
 
 // A span of the draft's capture rows a pass exchanges: the stage's chunk rows

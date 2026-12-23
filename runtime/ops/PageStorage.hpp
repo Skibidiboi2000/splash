@@ -7,8 +7,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace splash::kv {
@@ -92,6 +94,8 @@ public:
   // Zeroes everything each page holds (spans()). std::out_of_range for a
   // page past the pool.
   void clearPages(std::span<const uint32_t> pages) override;
+  // Who follows copyPages(), clearPages() and releaseExtent() from now on.
+  void mirror(std::shared_ptr<PageMirror> mirror) { mirror_ = std::move(mirror); }
   // Where each attention layer's K/V region sits in every extent, its slot's
   // region, by layer: a kernel reaches it through the table of the block
   // page that holds the layer (Layout::blockPage).
@@ -194,6 +198,7 @@ private:
   // (engine::Cache::startUnitRead), whose extent a reclaim may release while
   // the reader finds the base's spans, which it then leaves.
   mutable std::mutex records_;
+  std::shared_ptr<PageMirror> mirror_;
 };
 
 } // namespace splash::kv
