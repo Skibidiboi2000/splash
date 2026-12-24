@@ -2086,8 +2086,12 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
 // Lane 0 needs a two-token close while lane 1 can still draft.
 void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &directory) {
   using splash::model::ResidentDecoder;
-  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
-  ResidentDecoder decoder(backend, directory, 256, 0, 2, true, {floor, floor});
+  // Low-bit experts load whole: they do not stream.
+  const uint64_t floor =
+      ResidentDecoder::lowBitExpertBytes(directory) ? 0 : ResidentDecoder::minimumExpertMemoryBytes();
+  auto owned = std::make_unique<ResidentDecoder>(backend, directory, 256, 0, 2, true,
+                                                 splash::model::NemoExpertStreaming{floor, floor});
+  auto &decoder = *owned;
   constexpr uint32_t think = 34, close = 35;
   const uint32_t prompt[] = {1, 3, 2048, 4, think};
   const uint32_t pages[] = {0, 1};
@@ -2251,7 +2255,9 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   }
 
   // Full ResidentDecoder + KvPool + Cache idle release must free 100% of
-  // decoder Metal allocations and cleanly restore prefill/decode/MTP.
+  // decoder Metal allocations and cleanly restore prefill/decode/MTP. The
+  // first decoder goes first: two whole models need not fit in memory.
+  owned.reset();
   {
     const uint64_t beforeFull = backend.memoryStats().allocatedBytes;
     ResidentDecoder fullDec(backend, directory, 256, 0, 1, true, {floor, floor});
