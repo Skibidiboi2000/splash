@@ -973,9 +973,11 @@ class Frontend:
         )
         # PDFs render only once the whole request is checked: a render holds
         # the one PDF worker for up to 30 s.
-        messages = template_messages(
-            render_files(messages, deadline=deadline, without_slot=without_slot)
-        )
+        messages = render_files(messages, deadline=deadline, without_slot=without_slot)
+        # Mistral's encoder takes a call's arguments as text too, and refuses
+        # a tool result whose call is gone.
+        if self.chat_format != TEKKEN:
+            messages = template_messages(messages)
         return Prompt(
             messages,
             tools,

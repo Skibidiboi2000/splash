@@ -1043,7 +1043,16 @@ class StreamingToolCallProjector:
                         continue
                     if self.streaming:
                         self._start_call(events)
-                for i, char in enumerate(self.pending):
+                # The next call's opening ends the object wherever it stands:
+                # after a quote the model left open no brace reads as the
+                # object's last. An opening a value spells as text is marked
+                # (SPELLED_TAG_MARK).
+                opening = self.pending.find(syntax.call_tag)
+                if opening >= 0:
+                    body, held = self.pending[:opening], ""
+                else:
+                    body, held = hold_partial(self.pending, syntax.call_tag)
+                for i, char in enumerate(body):
                     if self.escaped:
                         self.escaped = False
                     elif char == "\\" and self.quoted:
@@ -1060,8 +1069,13 @@ class StreamingToolCallProjector:
                             self._finish_call(events)
                             break
                 else:
-                    self._emit_argument(self.pending, events)
-                    self.pending = ""
+                    if body:
+                        self._emit_argument(body, events)
+                    self.pending = self.pending[len(body) :]
+                    if opening >= 0:
+                        self._finish_call(events)
+                    elif held:
+                        break
                 continue
             if self.state == "body_prefix":
                 # The object's name, as the template writes it, before the
@@ -1243,6 +1257,9 @@ class StreamingToolCallProjector:
                 self.pending = ""
                 self._finish_call(events)
             if self.state == "object":
+                text, self.pending = self.pending, ""
+                if text:
+                    self._emit_argument(text, events)
                 self._finish_call(events)
             if self.state == "body_open" and (
                 not self.written_name or self.syntax.arguments == "object"

@@ -14,7 +14,7 @@ from llguidance import LLMatcher
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
 from dev.tests.tool_output import put, streamed_arguments, tool_policy
-from server import images, tool_schema
+from server import images, output, tool_schema
 from server.chat_format import TEKKEN
 from server.dialects import scoring
 from server.errors import APIError
@@ -347,6 +347,92 @@ class TekkenTest(unittest.TestCase):
             ),
         ]
         self.assertGreater(len(self.prepare(follow_up, tools=[tool]).prompt_tokens), 0)
+
+    def test_an_open_quote_ends_at_the_next_call(self):
+        # A coding agent's run: one quote too many in the first of several
+        # parallel calls, whose object then has no closing brace.
+        broken, whole = '{"path":"/a","end_line":790"}', '{"path":"/b"}'
+        call = "[TOOL_CALLS]read[ARGS]"
+        text = call + broken + call + whole + call + whole
+        policy = tool_policy({"read": dict(type="object")})
+        for size in (1, 7, len(text)):
+            with self.subTest(size=size):
+                projector = StreamingToolCallProjector(
+                    policy, "test", syntax=TEKKEN.call_syntax, streaming=True
+                )
+                events = put(projector, text, size)
+                _, calls, owed = projector.finish(False)
+                self.assertEqual(
+                    [item["function"]["arguments"] for item in calls],
+                    [broken, whole, whole],
+                )
+                self.assertEqual(
+                    streamed_arguments(events + owed), broken + whole + whole
+                )
+                self.assertEqual(projector.rejections, ["invalid_arguments"])
+                # Not streaming, the broken call is text and the others calls.
+                projector = StreamingToolCallProjector(
+                    policy, "test", syntax=TEKKEN.call_syntax
+                )
+                put(projector, text, size)
+                content, calls, _ = projector.finish(False)
+                self.assertEqual(content, call + broken)
+                self.assertEqual(
+                    [item["function"]["arguments"] for item in calls], [whole, whole]
+                )
+
+    def test_an_opening_spelled_in_a_value_does_not_end_the_call(self):
+        arguments = '{"text":"[TOOL_CALLS]read[ARGS]{}"}'
+        marker = output.TagMarker(("[TOOL_CALLS]", "[ARGS]"))
+        spelled = marker.put(arguments) + marker.flush()
+        for size in (1, 7, len(spelled)):
+            projector = StreamingToolCallProjector(
+                tool_policy({"read": dict(type="object")}),
+                "test",
+                syntax=TEKKEN.call_syntax,
+            )
+            put(projector, "[TOOL_CALLS]read[ARGS]" + spelled, size)
+            _, calls, _ = projector.finish(False)
+            self.assertEqual(
+                [output.unmark(call)["function"]["arguments"] for call in calls],
+                [arguments],
+            )
+
+    def test_a_call_with_unreadable_arguments_keeps_its_result(self):
+        def call(name, arguments):
+            function = dict(name="read", arguments=arguments)
+            return dict(id=name, type="function", function=function)
+
+        def result(name, content):
+            return dict(role="tool", tool_call_id=name, content=content)
+
+        tool = dict(
+            type="function",
+            function=dict(name="read", parameters=dict(type="object")),
+        )
+        cut = '{"path":"/a","end_line":790"}'
+        for arguments in (cut, cut + "[TOOL_CALLS]read[ARGS]{}", "[1]"):
+            for order in ((arguments, "{}"), ("{}", arguments)):
+                with self.subTest(order=order):
+                    ids = self.prepare(
+                        [
+                            dict(role="user", content="Read them."),
+                            dict(
+                                role="assistant",
+                                content="",
+                                tool_calls=[
+                                    call("first", order[0]),
+                                    call("second", order[1]),
+                                ],
+                            ),
+                            result("first", "one"),
+                            result("second", "two"),
+                        ],
+                        tools=[tool],
+                    ).prompt_tokens
+                    # Two calls, whatever a call's text spells, two results.
+                    self.assertEqual(list(ids).count(9), 2)
+                    self.assertEqual(list(ids).count(7), 2)
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'
