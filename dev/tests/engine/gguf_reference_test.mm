@@ -116,7 +116,7 @@ void checkMlx(const char *path) {
 // The CPU loader's reading of the low-bit blocks (model/GgufLowBit.hpp)
 // against the reference: values to fp32 rounding, planes byte for byte.
 void checkLowBit() {
-  uint32_t grids = 0;
+  uint32_t formats = 0;
   for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) {
     const uint32_t type = kQuantFormats[f].ggml_type;
     if (quant_loader_format(f) || !model::gguf::lowBitType(type)) continue;
@@ -134,20 +134,32 @@ void checkLowBit() {
       for (uint32_t k = 0; k < columns; ++k) same &= std::fabs(values[k] - expected[k]) <= largest * 0x1p-22f;
     }
     check(same, std::string("CPU loader decodes ") + fmtName(f));
-    const auto format = model::gguf::gridFormat(type);
-    if (!format) continue;
-    ++grids;
+    const auto format = model::gguf::planeFormat(type);
+    ++formats;
     const Packed packed = repack(Fmt(f), native, rows, columns, nullptr);
     // The reference pads the plane a format has not: nothing is written there.
     Packed got{std::vector<uint8_t>(packed.w0.size()), std::vector<uint8_t>(packed.w1.size()),
                std::vector<uint8_t>(packed.meta.size())};
     for (uint32_t r = 0; r < rows; ++r)
-      model::gguf::packGridRow(*format, native.data() + r * stride, r, columns, got.w0.data(), got.w1.data(),
+      model::gguf::packRow(*format, native.data() + r * stride, r, columns, got.w0.data(), got.w1.data(),
                                got.meta.data());
     check(*format == f && got.w0 == packed.w0 && got.w1 == packed.w1 && got.meta == packed.meta,
           std::string("CPU loader packs ") + fmtName(f));
   }
-  check(grids == 6, "CPU loader packs six grid formats");
+  std::mt19937 rng(kSeed);
+  std::vector<float> values(96), back(96);
+  for (uint32_t i = 0; i < 96; ++i) values[i] = i < 32 ? 0.0f : float(int(rng() % 2001) - 1000) / 777;
+  std::vector<uint8_t> q8(3 * 34);
+  model::gguf::quantizeQ8Row(values.data(), q8.data(), 96);
+  rowValues(Fmt(GGUF_FMT_Q80), q8.data(), 96, back.data());
+  bool near = true;
+  for (uint32_t b = 0; b < 3; ++b) {
+    float largest = 0;
+    for (uint32_t k = 0; k < 32; ++k) largest = std::max(largest, std::fabs(values[32 * b + k]));
+    for (uint32_t k = 0; k < 32; ++k) near &= std::fabs(back[32 * b + k] - values[32 * b + k]) <= largest * 0.0041f;
+  }
+  check(near, "CPU loader quantizes Q8_0 rows");
+  check(formats == 8, "CPU loader packs eight low-bit formats");
 }
 
 } // namespace

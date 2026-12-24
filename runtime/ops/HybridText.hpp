@@ -5,6 +5,7 @@
 #include "metal/abi/QuantFormat.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
+#include "ops/Linear.hpp"
 
 #include <functional>
 #include <memory>
@@ -27,6 +28,8 @@ struct TextMatrix final {
   // Scales are BF16 by default, or native GGML FP16 when `fp16Scales` is set.
   metal::MetalBuffer scales{};
   bool fp16Scales = false;
+  // Weights kept in GGUF formats' planes, which run on ops::Linear (project); `values` and `scales` are then empty.
+  std::shared_ptr<const Projection> planes{};
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
 };
 
@@ -121,6 +124,8 @@ public:
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
   [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }
   void initializeConstants() const noexcept;
+  // Allocates the scratch ops::Linear needs for `matrices`, those with planes, before scratchBuffers() is read.
+  void reservePlanes(std::span<const TextMatrix *const> matrices);
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
@@ -215,8 +220,12 @@ public:
   DeltaProductBuffers delta;
 
 private:
+  void projectPlanes(metal::CommandGraph &graph, const Projection &projection, const metal::MetalBuffer &input,
+                     const metal::MetalBuffer &out, uint32_t rows) const;
   metal::MetalBackend &backend_;
   DenseLinear linear_;
+  Linear planeLinear_;
+  LinearScratch planeScratch_;
   uint32_t capacity_, context_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;

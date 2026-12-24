@@ -267,6 +267,96 @@ void ggufExperts(MetalBackend &backend) {
   }
 }
 
+// Matrices in planes against the CPU reference: each low-bit format alone, and mixes of three and five segments as
+// the joined delta input holds them, at the rows of each tile and past one ops::Linear plan's.
+void planeProjections(MetalBackend &backend) {
+  namespace ref = gguf_reference;
+  using namespace splash::ops;
+  constexpr uint32_t inputs = 3072, columns = 256, capacity = 4096;
+  std::vector<std::vector<uint32_t>> mixes;
+  for (uint32_t f : {GGUF_FMT_Q4K, GGUF_FMT_IQ4XS, GGUF_FMT_IQ1M, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S,
+                     GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3S})
+    mixes.push_back({f});
+  mixes.push_back({GGUF_FMT_IQ1M, GGUF_FMT_IQ2S, GGUF_FMT_Q80});
+  mixes.push_back({GGUF_FMT_IQ3S, GGUF_FMT_IQ4XS, GGUF_FMT_IQ3XXS});
+  mixes.push_back({GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2S, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS, GGUF_FMT_Q80});
+  HybridText text(backend, capacity, 8192);
+  std::mt19937 rng(2412);
+  const auto x = sharedBuffer(backend, uint64_t{capacity} * inputs * 2);
+  for (uint32_t i = 0; i < capacity * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
+  // Values whose sums round.
+  const auto rough = sharedBuffer(backend, uint64_t{64} * inputs * 2);
+  for (uint32_t i = 0; i < 64 * inputs; ++i)
+    bits(rough)[i] = roundBfloat16(std::ldexp(float(rng() % 100003) / 50001.0f - 1.0f, int(rng() % 7) - 4));
+  for (const auto &mix : mixes) {
+    const uint32_t outputs = columns * uint32_t(mix.size());
+    BlockWeights weights;
+    std::vector<float> values;
+    std::string name;
+    for (const uint32_t format : mix) {
+      std::vector<float> part;
+      const auto packed = ref::repack(ref::Fmt(format), ref::makeNative(ref::Fmt(format), columns, inputs, rng), columns,
+                                      inputs, &part);
+      const auto plane = [&](const std::vector<uint8_t> &bytes) {
+        auto buffer = sharedBuffer(backend, bytes.size());
+        std::memcpy(buffer.contents(), bytes.data(), bytes.size());
+        return buffer;
+      };
+      weights.segments.push_back(QuantizedSegment::planes(
+          format, columns, inputs, plane(packed.w0),
+          kQuantFormats[format].plane1_bytes ? plane(packed.w1) : MetalBuffer{}, plane(packed.meta)));
+      weights.segments.back().columnOffset = uint32_t(values.size() / inputs);
+      values.insert(values.end(), part.begin(), part.end());
+      name += (name.empty() ? "" : "+") + std::string(kQuantFormats[format].name);
+    }
+    TextMatrix matrix{{}, outputs, inputs}, exact = matrix;
+    auto sums = std::make_shared<Projection>(outputs, inputs, weights);
+    sums->destination = FloatOutput::Float32;
+    exact.planes = std::move(sums);
+    matrix.planes = std::make_shared<const Projection>(outputs, inputs, std::move(weights));
+    const std::array<const TextMatrix *, 2> matrices{&matrix, &exact};
+    text.reservePlanes(matrices);
+    const auto out = sharedBuffer(backend, uint64_t{capacity} * outputs * 2);
+    const auto squared = sharedBuffer(backend, uint64_t{64} * outputs * 2);
+    for (const uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 17u, 64u, 2048u, 2049u, 4096u}) {
+      CommandGraph graph;
+      text.project(graph, matrix, x, out, rows);
+      if (rows <= 8) text.project(graph, matrix, x, squared, rows, false, TextEpilogue::Relu2);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      std::set<uint32_t> checked{0u, rows / 2, rows - 1, std::min(rows - 1, 2047u), std::min(rows - 1, 2048u)};
+      for (const uint32_t row : checked) {
+        std::vector<float> input(inputs);
+        for (uint32_t k = 0; k < inputs; ++k) input[k] = widenBfloat16(bits(x)[size_t{row} * inputs + k]);
+        for (uint32_t column = 0; column < outputs; ++column) {
+          const auto dot = ref::dot(input.data(), values.data() + size_t{column} * inputs, inputs);
+          const double got = widenBfloat16(bits(out)[size_t{row} * outputs + column]);
+          const double slack = ref::projectionBound(dot, true) + std::ldexp(std::abs(dot.value), -7);
+          require(std::abs(got - dot.value) <= slack,
+                  name + " at " + std::to_string(rows) + " rows differs from the CPU reference");
+          if (rows > 8) continue;
+          const double positive = std::max(0.0, 16.0 * std::tanh(std::max(0.0, got) / 16.0));
+          require(std::abs(widenBfloat16(bits(squared)[size_t{row} * outputs + column]) - positive * positive) <=
+                      std::ldexp(positive * positive, -6),
+                  name + ": squared ReLU differs");
+        }
+      }
+    }
+    // A row's sums are the same bits beside any number of a step's other rows, eight lanes' at most.
+    std::vector<uint32_t> tall;
+    for (uint32_t rows = 64; rows; --rows) {
+      const auto logits = sharedBuffer(backend, uint64_t{64} * outputs * 4);
+      CommandGraph graph;
+      text.project(graph, exact, rough, logits, rows, true);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *got = static_cast<const uint32_t *>(logits.contents());
+      if (tall.empty()) tall.assign(got, got + size_t{rows} * outputs);
+      require(std::equal(got, got + size_t{rows} * outputs, tall.begin()),
+              name + " at " + std::to_string(rows) + " rows sums unlike 64 rows");
+    }
+    std::cout << "plane projection " << name << " ok\n";
+  }
+}
+
 void groupedExperts(MetalBackend &backend) {
   // Cover both sides of each row-tile boundary and scatter back to shuffled routes.
   constexpr uint32_t counts[] = {1, 8, 9, 16, 17, 32, 33, 48, 49, 63, 64, 65, 128, 127, 129, 130, 131, 130, 130};
@@ -2088,7 +2178,7 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   using splash::model::ResidentDecoder;
   // Low-bit experts load whole: they do not stream.
   const uint64_t floor =
-      ResidentDecoder::lowBitExpertBytes(directory) ? 0 : ResidentDecoder::minimumExpertMemoryBytes();
+      ResidentDecoder::lowBitBytes(directory) ? 0 : ResidentDecoder::minimumExpertMemoryBytes();
   auto owned = std::make_unique<ResidentDecoder>(backend, directory, 256, 0, 2, true,
                                                  splash::model::NemoExpertStreaming{floor, floor});
   auto &decoder = *owned;
@@ -3142,6 +3232,7 @@ int main(int argc, char **argv) {
     pagedAttention(backend);
     groupedExperts(backend);
     ggufExperts(backend);
+    planeProjections(backend);
     projectionsAndArgmax(backend);
     q8Prefill(backend);
     multiRequestKernels(backend);

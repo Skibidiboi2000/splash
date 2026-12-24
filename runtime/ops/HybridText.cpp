@@ -27,7 +27,8 @@ uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
 }
 
 HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context)
-    : backend_(backend), linear_(backend.capabilities()), capacity_(rows), context_(context) {
+    : backend_(backend), linear_(backend.capabilities()),
+      planeLinear_(backend.capabilities(), Int8Activations::Off, StepKind::Decode), capacity_(rows), context_(context) {
   if (!rows || rows > 8192 || !context || context > 1048576)
     throw std::invalid_argument("invalid hybrid workspace");
   const auto bytes = [&](uint64_t size) {
@@ -127,6 +128,48 @@ void HybridText::initializeConstants() const noexcept {
               uint64_t{64} * LATENT_WIDTH, uint16_t{});
   std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_HIDDEN,
               uint64_t{64} * LATENT_HIDDEN, uint16_t{});
+  // A split dispatch leaves its counters at zero, where it finds them.
+  for (const MetalBuffer *b : {&planeScratch_.input, &planeScratch_.sums, &planeScratch_.partials, &planeScratch_.counters})
+    if (*b) std::memset(b->contents(), 0, b->sizeBytes());
+}
+
+void HybridText::reservePlanes(std::span<const TextMatrix *const> matrices) {
+  LinearScratchSize size;
+  for (const TextMatrix *m : matrices)
+    if (m->planes)
+      size.include(planeLinear_.scratchSize(m->planes->shape(), std::min(capacity_, SPLASH_PREFILL_TOKEN_BUDGET)));
+  const auto bytes = [&](uint64_t count) {
+    if (!count) return MetalBuffer{};
+    scratch_.push_back(backend_.allocateBuffer(count, metal::BufferStorage::Shared, "hybrid text linear scratch"));
+    return scratch_.back();
+  };
+  planeScratch_ = {bytes(size.input), bytes(size.sums), bytes(size.partials), bytes(size.counters)};
+  initializeConstants();
+}
+
+// A step's height is how many drafts its lanes verify, and a token's logits must not depend on the drafts beside it.
+// ops::Linear sums one and two rows in another order than more, and past 32 rows in other splits: a step runs its rows
+// in passes of up to 32, on the taller tile. A prompt chunk, past any step's rows, runs Linear's own plans.
+constexpr uint32_t kSameSumsFrom = GGUF_COLUMN_ROWS + 1, kStepPassRows = 32, kMaximumStepRows = 128;
+
+// ops::Linear runs a prefill budget's rows at most; a longer chunk takes its rows in parts, each over the views from
+// its first row on, whose padding rows the next part overwrites.
+void HybridText::projectPlanes(CommandGraph &graph, const Projection &p, const MetalBuffer &x, const MetalBuffer &out,
+                               uint32_t rows) const {
+  const bool step = rows <= kMaximumStepRows;
+  if (!step && p.destination == FloatOutput::Float32)
+    throw std::invalid_argument("a head in planes takes a step's rows");
+  const uint32_t pass = step ? kStepPassRows : SPLASH_PREFILL_TOKEN_BUDGET;
+  const uint64_t inBytes = uint64_t{p.inputSize} * 2;
+  const uint64_t outBytes = uint64_t{p.outputSize} * (p.destination == FloatOutput::Float32 ? 4 : 2);
+  for (uint32_t first = 0; first < rows; first += pass) {
+    const uint32_t count = std::min(rows - first, pass);
+    const auto from = [&](const MetalBuffer &b, uint64_t rowBytes) {
+      return first ? backend_.view(b, first * rowBytes, b.sizeBytes() - first * rowBytes) : b;
+    };
+    planeLinear_.addProjection(graph, from(x, inBytes), p, from(out, outBytes), count, planeScratch_,
+                               std::max(count, kSameSumsFrom));
+  }
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
@@ -137,6 +180,14 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
+  if (m.planes) {
+    if (epilogue == TextEpilogue::Add || (epilogue == TextEpilogue::Relu2 && m.outputs % 256) || floatOutput != (m.planes->destination == FloatOutput::Float32))
+      throw std::invalid_argument("unsupported projection of a matrix in planes");
+    projectPlanes(graph, *m.planes, x, out, rows);
+    if (epilogue == TextEpilogue::Relu2)
+      graph.add("clamped_squared_relu", {out}, {uint64_t{rows} * m.outputs / 256, 1, 1});
+    return;
+  }
   if (m.isQ8()) {
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
@@ -549,7 +600,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     }
   }
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
-  if (rows <= 8 && w.up.inputs % 8 == 0) {
+  if (rows <= 8 && w.up.inputs % 8 == 0 && !w.up.planes) {
     project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
   } else {
     project(graph, w.up, latent_, routedOut_, rows);

@@ -4,15 +4,18 @@
 #include "metal/abi/QuantTables.h"
 #include "model/GgufFile.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
 namespace splash::model::gguf {
 namespace {
 
-constexpr uint32_t kQ4K = 12, kIQ2XXS = 16, kIQ2XS = 17, kIQ3XXS = 18, kIQ3S = 21, kIQ2S = 22, kIQ4XS = 23, kIQ1M = 29;
+constexpr uint32_t kQ8_0 = 8, kQ4K = 12, kIQ2XXS = 16, kIQ2XS = 17, kIQ3XXS = 18, kIQ3S = 21, kIQ2S = 22, kIQ4XS = 23,
+                   kIQ1M = 29;
 constexpr uint32_t kBlock = 256, kGroups = kBlock / 32, kIQ1MScaleOffset = 48;
 
 template <class T> T load(const uint8_t *at) noexcept {
@@ -144,16 +147,55 @@ std::optional<uint32_t> gridFormat(uint32_t type) noexcept {
   }
 }
 
-void packGridRow(uint32_t format, const uint8_t *row, uint32_t index, uint32_t columns, uint8_t *plane0,
-                 uint8_t *plane1, uint8_t *meta) {
+std::optional<uint32_t> planeFormat(uint32_t type) noexcept {
+  switch (type) {
+  case kQ4K: return GGUF_FMT_Q4K;
+  case kIQ4XS: return GGUF_FMT_IQ4XS;
+  case kQ8_0: return GGUF_FMT_Q80;
+  default: return gridFormat(type);
+  }
+}
+
+void quantizeQ8Row(const float *values, uint8_t *row, uint32_t columns) {
+  for (uint32_t b = 0; b < columns / 32; ++b, values += 32, row += 34) {
+    float largest = 0;
+    for (uint32_t k = 0; k < 32; ++k) largest = std::max(largest, std::fabs(values[k]));
+    const __fp16 scale = static_cast<__fp16>(largest / 127.0f);
+    std::memcpy(row, &scale, sizeof(scale));
+    const float inverse = scale > 0 ? 1.0f / float(scale) : 0.0f;
+    for (uint32_t k = 0; k < 32; ++k)
+      row[2 + k] = uint8_t(int8_t(std::clamp(std::lround(values[k] * inverse), -127L, 127L)));
+  }
+}
+
+void packRow(uint32_t format, const uint8_t *row, uint32_t index, uint32_t columns, uint8_t *plane0, uint8_t *plane1,
+             uint8_t *meta) {
   const QuantFormat &f = kQuantFormats[format];
-  const uint32_t blocks = columns / kBlock;
+  const uint32_t groups = f.meta_groups, blocks = columns / (32 * groups);
   for (uint32_t b = 0; b < blocks; ++b) {
     const uint8_t *block = row + uint64_t{b} * f.block_bytes;
-    for (uint32_t j = 0; j < kGroups; ++j) {
-      const uint64_t at = quant_tile_index(index, b * kGroups + j, blocks * kGroups);
+    for (uint32_t j = 0; j < groups; ++j) {
+      const uint64_t at = quant_tile_index(index, b * groups + j, blocks * groups);
       uint8_t *p0 = plane0 + at * f.plane0_bytes, *p1 = f.plane1_bytes ? plane1 + at * f.plane1_bytes : nullptr;
       switch (format) {
+      case GGUF_FMT_Q4K:
+      case GGUF_FMT_IQ4XS: {
+        // Word c: slots 8c.., Q4_K's as pairs (the even ones at bits 4p, the odd at 16 + 4p), IQ4_XS's in order.
+        std::array<uint8_t, 32> slots;
+        for (uint32_t k = 0; k < 32; ++k)
+          slots[quant_slot(k)] = format == GGUF_FMT_Q4K ? block[16 + j / 2 * 32 + k] >> (j % 2 * 4) & 15
+                                                        : block[8 + 16 * j + k % 16] >> (k / 16 * 4) & 15;
+        for (uint32_t c = 0; c < 4; ++c) {
+          uint32_t word = 0;
+          for (uint32_t i = 0; i < 8; ++i)
+            word |= uint32_t(slots[8 * c + i]) << (format == GGUF_FMT_Q4K ? (i & 1) * 16 + 4 * (i >> 1) : 4 * i);
+          std::memcpy(p0 + 4 * c, &word, 4);
+        }
+        break;
+      }
+      case GGUF_FMT_Q80:
+        for (uint32_t k = 0; k < 32; ++k) p0[quant_slot(k)] = block[2 + k];
+        break;
       case GGUF_FMT_IQ1M:
         std::memcpy(p0, block + 4 * j, 4);
         std::memcpy(p1, block + 32 + 2 * j, 2);
@@ -188,7 +230,7 @@ void packGridRow(uint32_t format, const uint8_t *row, uint32_t index, uint32_t c
         }
         break;
       }
-      default: throw std::invalid_argument("not a GGUF grid format");
+      default: throw std::invalid_argument("not a format of planeFormat");
       }
     }
     // A meta unit is one block: its scale, and IQ1_M's four scale words.

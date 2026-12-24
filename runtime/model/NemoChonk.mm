@@ -6,6 +6,7 @@
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/GgufFile.hpp"
+#include "model/GgufImageLayout.hpp"
 #include "model/GgufLowBit.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
@@ -31,6 +32,7 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <variant>
@@ -610,8 +612,8 @@ template <class Fn> void overRows(uint64_t rows, Fn fn) {
   for (auto &thread : threads) thread.join();
 }
 
-// Whether a trunk matrix of `type` loads as Q8_0: that type, and the low-bit
-// ones, which no text projection reads.
+// Whether a trunk matrix of `type` that keeps no planes (planeMatrix) loads as
+// Q8_0: that type, and the low-bit ones.
 bool loadsAsQ8(uint32_t type) noexcept { return type == ggml::kQ8_0 || gguf::lowBitType(type); }
 
 void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t rows, uint32_t cols) {
@@ -742,9 +744,8 @@ public:
   [[nodiscard]] gguf::WeightModes weightModes() const noexcept {
     return {originalBytes_, autoBytes_, originalBytes_ != autoBytes_};
   }
-  // The routed experts' bytes in memory where any is in a low-bit format.
-  [[nodiscard]] std::optional<uint64_t> lowBitExpertBytes() const noexcept {
-    return lowBitExperts_ ? std::optional{expertBytes_} : std::nullopt;
+  [[nodiscard]] std::optional<NemoChonk::LowBitBytes> lowBitBytes() const noexcept {
+    return lowBitExperts_ ? std::optional{NemoChonk::LowBitBytes{expertBytes_, trunkSaved_}} : std::nullopt;
   }
 
   static ops::PixtralWeights loadVision(const GgufFile &visionFile, WeightImages *storage) {
@@ -799,7 +800,8 @@ public:
     result.layers.reserve(kGgufBlocks.size());
     for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
-    result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
+    // The draft reads the head's rows (HybridText::packProxyRows, proposeProxy).
+    result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH, false);
     if (hasPred) {
       constexpr uint64_t proxyBytes =
           uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 20u + uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u;
@@ -831,6 +833,8 @@ private:
   uint64_t originalBytes_ = 0;
   uint64_t autoBytes_ = 0;
   uint64_t expertBytes_ = 0;
+  // What the trunk matrices of planeMatrix take less than as Q8_0.
+  uint64_t trunkSaved_ = 0;
   bool lowBitExperts_ = false;
 
   void countFixed(uint64_t bytes) noexcept {
@@ -1054,8 +1058,98 @@ private:
     return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
   }
 
-  TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
+  // A matrix of `parts` side by side in their own formats, a BF16 part in Q8_0, for ops::Linear, which runs three
+  // segments a dispatch: a second one costs a step less than parts kept in Q8_0 to avoid it.
+  TextMatrix planeMatrix(const GgufFile &file, const std::string &label, std::vector<MatrixPart> parts,
+                         uint32_t totalRows, uint32_t in) {
+    struct Segment final {
+      uint32_t format, row, rows;
+      uint64_t plane0 = 0, plane1 = 0, meta = 0;
+    };
+    std::vector<uint32_t> formats;
+    for (const MatrixPart &part : parts)
+      formats.push_back(gguf::planeFormat(part.tensor.type).value_or(GGUF_FMT_Q80));
+    std::vector<Segment> segments;
+    uint32_t partRow = 0;
+    for (size_t i = 0; i < parts.size(); partRow += parts[i++].rows) {
+      if (segments.empty() || segments.back().format != formats[i]) segments.push_back({formats[i], partRow, 0u});
+      segments.back().rows += parts[i].rows;
+    }
+    // The rows past the parts are zeros.
+    segments.back().rows = totalRows - segments.back().row;
+    uint64_t bytes = 0;
+    const auto section = [&](uint64_t size) {
+      const uint64_t at = alignWeightOffset(bytes);
+      bytes = at + size;
+      return at;
+    };
+    for (Segment &s : segments) {
+      if (s.row % QUANT_TILE_ROWS || s.rows % QUANT_TILE_ROWS || in % 256u)
+        throw WeightStoreError("unexpected low-bit GGUF shape for " + label);
+      const GgufPlaneBytes size = ggufPlaneBytes(kQuantFormats[s.format], s.rows, in);
+      s.plane0 = section(size.plane0);
+      s.plane1 = size.plane1 ? section(size.plane1) : 0;
+      s.meta = section(size.meta);
+    }
+    countFixed(bytes);
+    const uint64_t q8 = uint64_t{totalRows} * in + uint64_t{totalRows} * (in / 32u) * 2u;
+    trunkSaved_ += q8 > bytes ? q8 - bytes : 0;
+    if (!storage_) return {{}, totalRows, in};
+    const auto image = storage_->loadBuffer(
+        label + ".planes", bytes,
+        [&file, parts = std::move(parts), formats, segments, in](std::span<uint8_t> dst, const MetalBuffer &) {
+          std::memset(dst.data(), 0, dst.size());
+          uint32_t first = 0;
+          for (size_t i = 0; i < parts.size(); first += parts[i++].rows) {
+            const MatrixPart &part = parts[i];
+            const uint32_t type = part.tensor.type;
+            const auto s = std::find_if(segments.begin(), segments.end(),
+                                        [&](const Segment &x) { return first < x.row + x.rows; });
+            std::vector<uint8_t> raw(part.tensor.bytes);
+            readGgufRaw(file, part.tensor, raw);
+            const uint64_t rowBytes = raw.size() / part.rows;
+            if (part.gdpPermuteDim) {
+              std::vector<uint8_t> ordered(raw.size());
+              permuteGdpRows(raw.data(), ordered.data(), part.gdpPermuteDim, rowBytes);
+              raw.swap(ordered);
+            }
+            const bool native = gguf::planeFormat(type) == formats[i];
+            overRows(part.rows, [&](uint64_t begin, uint64_t end) {
+              std::vector<float> values(in);
+              std::vector<uint8_t> q8(uint64_t{in} / 32u * 34u);
+              for (uint64_t r = begin; r < end; ++r) {
+                const uint8_t *row = raw.data() + r * rowBytes;
+                if (!native) {
+                  if (type == ggml::kBF16)
+                    for (uint32_t k = 0; k < in; ++k) values[k] = bf16ToFloat(reinterpret_cast<const uint16_t *>(row)[k]);
+                  else gguf::decodeLowBitRow(type, row, values.data(), in);
+                  gguf::quantizeQ8Row(values.data(), q8.data(), in);
+                  row = q8.data();
+                }
+                gguf::packRow(formats[i], row, uint32_t(first - s->row + r), in, dst.data() + s->plane0,
+                              dst.data() + s->plane1, dst.data() + s->meta);
+              }
+            });
+          }
+        });
+    ops::BlockWeights weights;
+    for (const Segment &s : segments) {
+      const GgufPlaneBytes size = ggufPlaneBytes(kQuantFormats[s.format], s.rows, in);
+      weights.segments.push_back(ops::QuantizedSegment::planes(
+          s.format, s.rows, in, backend_->view(image, s.plane0, size.plane0),
+          size.plane1 ? backend_->view(image, s.plane1, size.plane1) : MetalBuffer{},
+          backend_->view(image, s.meta, size.meta)));
+      weights.segments.back().columnOffset = s.row;
+    }
+    TextMatrix result{{}, totalRows, in};
+    result.planes = std::make_shared<const ops::Projection>(totalRows, in, std::move(weights));
+    return result;
+  }
+
+  TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in,
+                         bool keepPlanes = true) {
     const GgufTensor &t = requireTrunk(file, name, {in, out});
+    if (keepPlanes && gguf::lowBitType(t.type)) return planeMatrix(file, name, {{t, out, 0u}}, out, in);
     countTrunk(t.type, out, in);
     const bool useQ8 = quantizeTrunk_ || loadsAsQ8(t.type);
     if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
@@ -1073,7 +1167,6 @@ private:
     const auto &ta = requireTrunk(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS});
     const bool anyQ8 = loadsAsQ8(tq.type) || loadsAsQ8(tk.type) || loadsAsQ8(tv.type) ||
                        loadsAsQ8(tg.type) || loadsAsQ8(tb.type) || loadsAsQ8(ta.type);
-    countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, GDP_PACKED_WIDTH, WIDE_WIDTH);
     std::vector<MatrixPart> parts{
         {tq, ops::DeltaProduct::widths[0], 0u},
         {tk, ops::DeltaProduct::widths[1], GDP_KEY},
@@ -1082,7 +1175,12 @@ private:
         {tb, GDP_HEADS * GDP_STEPS, 1u},
         {ta, GDP_HEADS, 0u},
     };
-    if (quantizeTrunk_ || anyQ8) {
+    const bool lowBit = std::ranges::any_of(
+        parts, [](const MatrixPart &part) { return gguf::lowBitType(part.tensor.type); });
+    if (!lowBit) countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, GDP_PACKED_WIDTH, WIDE_WIDTH);
+    if (lowBit) {
+      result.input = planeMatrix(file, p + "in_proj", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH);
+    } else if (quantizeTrunk_ || anyQ8) {
       result.input = packQ8Parts(file, p + "in_proj.q8", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH);
     } else {
       result.input = {packBf16Parts(file, p + "in_proj.weight", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH),
@@ -1295,8 +1393,8 @@ private:
             source.readData(t.offset + uint64_t{expert} * out * rowBytes, native);
             overRows(uint64_t{out} * kBatch, [&](uint64_t begin, uint64_t end) {
               for (uint64_t row = begin; row < end; ++row)
-                gguf::packGridRow(format, native.data() + row * rowBytes, uint32_t(uint64_t{expert} * out + row), in,
-                                  dst.data(), dst.data() + bytes0, dst.data() + bytes0 + bytes1);
+                gguf::packRow(format, native.data() + row * rowBytes, uint32_t(uint64_t{expert} * out + row), in,
+                              dst.data(), dst.data() + bytes0, dst.data() + bytes0 + bytes1);
             });
           }
           source.checkUnchanged();
@@ -1707,7 +1805,7 @@ void NemoChonk::inspectDraft(const std::filesystem::path &configPath) {
   static_cast<void>(readDraftConfig(configPath));
 }
 
-std::optional<uint64_t> NemoChonk::lowBitExpertBytes(const std::filesystem::path &directory) {
+std::optional<NemoChonk::LowBitBytes> NemoChonk::lowBitBytes(const std::filesystem::path &directory) {
   std::error_code error;
   if (std::filesystem::is_regular_file(directory / "params.json", error)) return std::nullopt;
   const OpenGguf target(findTargetGgufs(directory), SourceContents::Headers);
@@ -1717,7 +1815,7 @@ std::optional<uint64_t> NemoChonk::lowBitExpertBytes(const std::filesystem::path
     mtp = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{mtpPath}, SourceContents::Headers);
   GgufLoader loader(target.file(), mtp ? &mtp->file() : nullptr, nullptr);
   loader.load();
-  return loader.lowBitExpertBytes();
+  return loader.lowBitBytes();
 }
 
 uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertStore::minimumBytes(expertLayers); }
@@ -2269,6 +2367,7 @@ struct NemoChonk::Impl final {
                          cache("predictor index scales", positions)});
     }
 
+    text.reservePlanes(planeMatrices());
     // Collect every non-KV base buffer (excluding aliases/views) so idle and
     // POST /v1/memory/release free all workspace scratch alongside WeightImages.
     std::vector<MetalBuffer> scratchBuffers;
@@ -2512,6 +2611,30 @@ struct NemoChonk::Impl final {
     return b;
   }
 
+  // The matrices in planes, which HybridText runs on ops::Linear.
+  [[nodiscard]] std::vector<const ops::TextMatrix *> planeMatrices() const {
+    std::vector<const ops::TextMatrix *> result;
+    const auto note = [&](const ops::TextMatrix &m) {
+      if (m.planes) result.push_back(&m);
+    };
+    const auto noteSparse = [&](const ops::SparseWeights &s) { note(s.out), note(s.indexQ); };
+    for (const auto &layer : weights.layers) {
+      if (layer.mixer) {
+        if (const auto *d = std::get_if<Delta>(&layer.mixer->attention)) note(d->input), note(d->output);
+        else noteSparse(std::get<ops::SparseWeights>(layer.mixer->attention));
+      }
+      if (layer.ffn) {
+        note(layer.ffn->up), note(layer.ffn->down);
+        if (layer.ffn->shortcut) note(layer.ffn->shortcut->weights.up);
+      }
+    }
+    if (hasPredictor) {
+      const auto &p = weights.predictor;
+      note(p.projection), noteSparse(p.attention), note(p.up), note(p.down), note(p.routed.up);
+    }
+    return result;
+  }
+
   void preparePipelines() {
     CommandGraph graph(1024);
     graph.prepareAlternates();
@@ -2622,6 +2745,16 @@ struct NemoChonk::Impl final {
     if (q8Wide) prepareProjectMatrix(*q8Wide, q8Unpack == q8Wide);
     if (q8Unpack && q8Unpack != q8Wide && capacity >= 2048u)
       text.project(graph, *q8Unpack, text.input, text.delta.packed, 2048u, false);
+    // The matrices in planes: the kernels of a fused dispatch are specialized to its formats in order.
+    std::set<std::vector<uint32_t>> planeFormats;
+    for (const ops::TextMatrix *m : planeMatrices()) {
+      std::vector<uint32_t> formats{m->inputs, m->outputs};
+      for (const auto &segment : m->planes->blocks().segments) formats.push_back(segment.formatId);
+      if (!planeFormats.insert(std::move(formats)).second) continue;
+      for (const uint32_t r : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 16u, 17u, 32u, 33u, 48u, 64u, 65u, 128u, 129u, 256u,
+                               512u, 1024u, 2048u})
+        if (r <= capacity) text.project(graph, *m, text.input, text.delta.packed, r);
+    }
     text.project(graph, weights.output, batchReadout, batchLogits, 1u, true);
 
     for (uint32_t r = 1; r <= maxSmallRows; ++r) {
