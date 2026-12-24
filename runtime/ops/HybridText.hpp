@@ -126,6 +126,8 @@ public:
   void initializeConstants() const noexcept;
   // Allocates the scratch ops::Linear needs for `matrices`, those with planes, before scratchBuffers() is read.
   void reservePlanes(std::span<const TextMatrix *const> matrices);
+  // The rows of storage a projection of up to `rows` rows of a head in planes reaches; `rows` for another.
+  [[nodiscard]] uint32_t headStorageRows(const TextMatrix &head, uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
@@ -224,6 +226,8 @@ private:
                      const metal::MetalBuffer &out, uint32_t rows) const;
   metal::MetalBackend &backend_;
   DenseLinear linear_;
+  // The IQ4_XS planes of a head whose rows the draft reads.
+  [[nodiscard]] static const QuantizedSegment &draftHeadPlanes(const TextMatrix &head);
   Linear planeLinear_;
   LinearScratch planeScratch_;
   uint32_t capacity_, context_;

@@ -152,6 +152,23 @@ void HybridText::reservePlanes(std::span<const TextMatrix *const> matrices) {
 // in passes of up to 32, on the taller tile. A prompt chunk, past any step's rows, runs Linear's own plans.
 constexpr uint32_t kSameSumsFrom = GGUF_COLUMN_ROWS + 1, kStepPassRows = 32, kMaximumStepRows = 128;
 
+uint32_t HybridText::headStorageRows(const TextMatrix &head, uint32_t rows) const {
+  if (!head.planes) return rows;
+  if (rows > kMaximumStepRows) throw std::invalid_argument("a head in planes takes a step's rows");
+  const uint32_t first = (rows - 1) / kStepPassRows * kStepPassRows;
+  return first + planeLinear_.plan(*head.planes, kStepPassRows).storageRows();
+}
+
+const QuantizedSegment &HybridText::draftHeadPlanes(const TextMatrix &head) {
+  const auto &segments = head.planes->blocks().segments;
+  if (segments.size() != 1 || segments.front().formatId != GGUF_FMT_IQ4XS)
+    throw std::invalid_argument("the draft reads a head's planes in IQ4_XS alone");
+  const QuantizedSegment &s = segments.front();
+  requireBytes(s.plane0, uint64_t{head.inputs / 32u} * head.outputs * s.format().plane0_bytes, "proxy head codes");
+  requireBytes(s.meta, uint64_t{head.inputs / 256u} * head.outputs * s.format().meta_bytes, "proxy head scales");
+  return s;
+}
+
 // ops::Linear runs a prefill budget's rows at most; a longer chunk takes its rows in parts, each over the views from
 // its first row on, whose padding rows the next part overwrites.
 void HybridText::projectPlanes(CommandGraph &graph, const Projection &p, const MetalBuffer &x, const MetalBuffer &out,
@@ -989,7 +1006,11 @@ void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, cons
   requireBytes(proxy.scales, tiles * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u, "proxy draft scales");
   requireBytes(proxy.dv2v, uint64_t{proxy.capacityRows} * 4u, "proxy draft vocab");
   const TextProxyPackParams p{head.inputs, count, sequential ? 1u : 0u, baseRow};
-  if (head.isQ8()) {
+  if (head.planes) {
+    const QuantizedSegment &s = draftHeadPlanes(head);
+    graph.add("text_proxy_pack_rows_iq4xs", {s.plane0, s.meta, pairs, proxy.codes, proxy.scales, proxy.dv2v}, p,
+              {count, 1, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
+  } else if (head.isQ8()) {
     if (head.fp16Scales) throw std::invalid_argument("proxy draft head requires BF16 Q8 scales");
     requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 proxy source codes");
     requireBytes(head.scales, uint64_t{head.inputs / 32u} * head.outputs * 2u, "Q8 proxy source scales");
@@ -1022,7 +1043,12 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
             {proxyXHalf_, proxyXBias_, proxy.codes, proxy.scales, proxy.dv2v, rowParams, proxyCandVal_, proxyCandRow_},
             TextProxyScoreParams{head.inputs, head.outputs, nTiles, rows}, {nTiles, 1, 1}, {128, 1, 1});
   const TextProxyRescoreParams rp{head.inputs, head.outputs, nTiles * 4u, rows};
-  if (head.isQ8()) {
+  if (head.planes) {
+    const QuantizedSegment &s = draftHeadPlanes(head);
+    graph.add("text_proxy_rescore_iq4xs",
+              {in, s.plane0, s.meta, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist}, rp,
+              {1, rows, 1}, {512, 1, 1});
+  } else if (head.isQ8()) {
     if (head.fp16Scales) throw std::invalid_argument("proxy draft head requires BF16 Q8 scales");
     requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 proxy rescore codes");
     requireBytes(head.scales, uint64_t{head.inputs / 32u} * head.outputs * 2u, "Q8 proxy rescore scales");

@@ -1,5 +1,6 @@
 #include "metal/abi/LatentExperts.h"
 #include "metal/kernels/common/latent_activation.h"
+#include "metal/kernels/common/quant_formats.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -2599,6 +2600,42 @@ kernel void text_proxy_pack_rows_q8(device const uchar *codes [[buffer(0)]],
   text_proxy_pack_store(dst_row, src_tok, lo, hi, qsc, tg_lo, tg_hi, tg_sc, proxy_codes, proxy_scales, dv2v, tid);
 }
 
+// Group `group` of 32 weights of row `row` of a head in IQ4_XS planes.
+inline void text_iq4xs_group(device uchar *codes, device uchar *meta, uint row, uint group, thread float (&w)[32]) {
+  constexpr uint groups = WIDE_WIDTH / 32u;
+  const uint4 words = FmtIQ4XS::load(codes + quant_tile_index(row, group, groups) * FmtIQ4XS::P0, nullptr).a;
+  const float scale =
+      FmtIQ4XS::coef(FmtIQ4XS::loadMeta(meta + quant_tile_index(row, group / 8u, groups / 8u) * FmtIQ4XS::MetaBytes),
+                     ushort(group % 8u)).s.x;
+  for (uint k = 0; k < 32u; ++k) {
+    const uint slot = quant_slot(k);
+    w[k] = scale * float(FmtIQ4XS::value((words[slot / 8u] >> (4u * (slot % 8u))) & 15u));
+  }
+}
+
+kernel void text_proxy_pack_rows_iq4xs(device uchar *codes [[buffer(0)]],
+                                       device uchar *meta [[buffer(1)]],
+                                       device const uint2 *pairs [[buffer(2)]],
+                                       device uint4 *proxy_codes [[buffer(3)]],
+                                       device half2 *proxy_scales [[buffer(4)]],
+                                       device uint *dv2v [[buffer(5)]],
+                                       constant TextProxyPackParams &p [[buffer(6)]],
+                                       uint g [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup uint tg_lo[TEXT_PROXY_BLOCKS];
+  threadgroup uint tg_hi[TEXT_PROXY_BLOCKS];
+  threadgroup half tg_sc[TEXT_PROXY_BLOCKS];
+  if (g >= p.count) return;
+  const uint dst_row = p.sequential ? (p.base_row + g) : pairs[g].x;
+  const uint src_tok = p.sequential ? (p.base_row + g) : pairs[g].y;
+  float w[32];
+  text_iq4xs_group(codes, meta, src_tok, tid, w);
+  uint lo = 0u, hi = 0u;
+  half qsc = half(0.0f);
+  text_proxy_quantize_block(w, lo, hi, qsc);
+  text_proxy_pack_store(dst_row, src_tok, lo, hi, qsc, tg_lo, tg_hi, tg_sc, proxy_codes, proxy_scales, dv2v, tid);
+}
+
 kernel void text_proxy_pack_rows_bf16(device const bfloat *weight [[buffer(0)]],
                                       device const uint2 *pairs [[buffer(1)]],
                                       device uint4 *proxy_codes [[buffer(2)]],
@@ -2985,6 +3022,46 @@ kernel void text_proxy_rescore_q8(device const bfloat *x [[buffer(0)]],
       { const uint4 xv = x_quads[q0 + 3u]; d += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<char4>(w_hi.z))) +
                                                 dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<char4>(w_hi.w))); }
       acc += d * sc;
+    }
+    const float exact = simd_sum(acc);
+    if (!lane) tg_exact[cand] = exact;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!tid) text_proxy_finalize(row, p.vocab_size, row_params, tg_tok, tg_exact, ids_out, sample_dist);
+}
+
+kernel void text_proxy_rescore_iq4xs(device const bfloat *x [[buffer(0)]],
+                                     device uchar *codes [[buffer(1)]],
+                                     device uchar *meta [[buffer(2)]],
+                                     device const uint *dv2v [[buffer(3)]],
+                                     device const float *cand_val [[buffer(4)]],
+                                     device const uint *cand_row [[buffer(5)]],
+                                     device const TextDraftRowParams *row_params [[buffer(6)]],
+                                     device uint *ids_out [[buffer(7)]],
+                                     device TextProxySampleDist *sample_dist [[buffer(8)]],
+                                     constant TextProxyRescoreParams &p [[buffer(9)]],
+                                     uint2 g [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat x_tg[WIDE_WIDTH];
+  threadgroup float tg_val[256];
+  threadgroup uint tg_row[256];
+  threadgroup uint tg_tok[TEXT_PROXY_TOP_CANDS];
+  threadgroup float tg_exact[TEXT_PROXY_TOP_CANDS];
+  const uint row = g.y;
+  if (row >= p.rows) return;
+  for (uint i = tid; i < WIDE_WIDTH; i += 512u) x_tg[i] = x[ulong(row) * WIDE_WIDTH + i];
+  text_proxy_select_top64(cand_val, cand_row, dv2v, row, p.n_cands, tg_val, tg_row, tg_tok, tg_exact, tid, lane, sg);
+  for (uint pass = 0; pass < TEXT_PROXY_TOP_CANDS / 16u; ++pass) {
+    const uint cand = pass * 16u + sg;
+    const uint tok = tg_tok[cand];
+    if (tok >= p.vocab_size) continue;
+    float acc = 0.0f;
+    for (uint j = lane; j < WIDE_WIDTH / 32u; j += 32u) {
+      float w[32];
+      text_iq4xs_group(codes, meta, tok, j, w);
+      for (uint k = 0; k < 32u; ++k) acc += float(x_tg[j * 32u + k]) * w[k];
     }
     const float exact = simd_sum(acc);
     if (!lane) tg_exact[cand] = exact;

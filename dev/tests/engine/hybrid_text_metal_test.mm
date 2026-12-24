@@ -7,6 +7,7 @@
 #include "metal/abi/LatentExperts.h"
 #include "Bfloat16.hpp"
 #include "model/DFlashDraft.hpp"
+#include "model/GgufLowBit.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/ResidentDecoder.hpp"
@@ -2790,9 +2791,51 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
     }
   }
 
-  const splash::ops::TextMatrix heads[2] = {
+  // And one in IQ4_XS planes: a block's scale is its row's largest magnitude over 31 times the codebook's.
+  const auto iqCodes = sharedBuffer(backend, uint64_t{kVocab} * WIDE_WIDTH / 2u);
+  const auto iqMeta = sharedBuffer(backend, uint64_t{kVocab} * (WIDE_WIDTH / 256u) * 8u);
+  for (uint32_t tok = 0; tok < kVocab; ++tok) {
+    std::vector<uint8_t> native(WIDE_WIDTH / 256u * 136u);
+    float vals[WIDE_WIDTH], largest = 0.0f;
+    for (uint32_t k = 0; k < WIDE_WIDTH; ++k) {
+      vals[k] = widenBfloat16(wBits[uint64_t{tok} * WIDE_WIDTH + k]);
+      largest = std::max(largest, std::fabs(vals[k]));
+    }
+    const __fp16 d = __fp16(largest / (31.0f * 113.0f));
+    for (uint32_t b = 0; b < WIDE_WIDTH / 256u; ++b) {
+      uint8_t *block = native.data() + b * 136u;
+      std::memcpy(block, &d, 2);
+      uint16_t high = 0;
+      for (uint32_t j = 0; j < 8u; ++j) {
+        const float *v = vals + b * 256u + j * 32u;
+        float most = 0.0f;
+        for (uint32_t k = 0; k < 32u; ++k) most = std::max(most, std::fabs(v[k]));
+        const uint32_t scale = 32u + (d > 0 ? std::min(31u, uint32_t(std::ceil(most / (float(d) * 113.0f)))) : 0u);
+        high |= uint16_t(scale >> 4 << (2u * j));
+        block[4u + j / 2u] |= uint8_t((scale & 15u) << (4u * (j % 2u)));
+        for (uint32_t k = 0; k < 32u; ++k) {
+          uint32_t best = 0;
+          const float s = float(d) * float(int(scale) - 32);
+          for (uint32_t i = 1; i < 16u; ++i)
+            if (std::fabs(s * kIQ4NLValues[i] - v[k]) < std::fabs(s * kIQ4NLValues[best] - v[k])) best = i;
+          block[8u + 16u * j + k % 16u] |= uint8_t(best << (k / 16u * 4u));
+        }
+      }
+      std::memcpy(block + 2, &high, 2);
+    }
+    splash::model::gguf::packRow(GGUF_FMT_IQ4XS, native.data(), tok, WIDE_WIDTH,
+                                 static_cast<uint8_t *>(iqCodes.contents()), nullptr,
+                                 static_cast<uint8_t *>(iqMeta.contents()));
+  }
+  splash::ops::TextMatrix iqHead{{}, kVocab, WIDE_WIDTH};
+  iqHead.planes = std::make_shared<const splash::ops::Projection>(
+      kVocab, WIDE_WIDTH, splash::ops::BlockWeights{{splash::ops::QuantizedSegment::planes(
+                              GGUF_FMT_IQ4XS, kVocab, WIDE_WIDTH, iqCodes, {}, iqMeta)}});
+
+  const splash::ops::TextMatrix heads[3] = {
       {bfHeadBuf, kVocab, WIDE_WIDTH},
       {q8Codes, kVocab, WIDE_WIDTH, q8Scales},
+      iqHead,
   };
   for (const auto &head : heads) {
     splash::ops::ProxyDraftHead proxy{

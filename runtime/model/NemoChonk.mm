@@ -800,8 +800,10 @@ public:
     result.layers.reserve(kGgufBlocks.size());
     for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
-    // The draft reads the head's rows (HybridText::packProxyRows, proposeProxy).
-    result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH, false);
+    // The draft reads the head's rows, in planes IQ4_XS's alone (HybridText::draftHeadPlanes).
+    const bool headPlanes = gguf::planeFormat(target_.require("output.weight").type) == GGUF_FMT_IQ4XS;
+    result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH, headPlanes,
+                                ops::FloatOutput::Float32);
     if (hasPred) {
       constexpr uint64_t proxyBytes =
           uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 20u + uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u;
@@ -1061,7 +1063,8 @@ private:
   // A matrix of `parts` side by side in their own formats, a BF16 part in Q8_0, for ops::Linear, which runs three
   // segments a dispatch: a second one costs a step less than parts kept in Q8_0 to avoid it.
   TextMatrix planeMatrix(const GgufFile &file, const std::string &label, std::vector<MatrixPart> parts,
-                         uint32_t totalRows, uint32_t in) {
+                         uint32_t totalRows, uint32_t in,
+                         ops::FloatOutput destination = ops::FloatOutput::BFloat16) {
     struct Segment final {
       uint32_t format, row, rows;
       uint64_t plane0 = 0, plane1 = 0, meta = 0;
@@ -1142,14 +1145,16 @@ private:
       weights.segments.back().columnOffset = s.row;
     }
     TextMatrix result{{}, totalRows, in};
-    result.planes = std::make_shared<const ops::Projection>(totalRows, in, std::move(weights));
+    auto projection = std::make_shared<ops::Projection>(totalRows, in, std::move(weights));
+    projection->destination = destination;
+    result.planes = std::move(projection);
     return result;
   }
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in,
-                         bool keepPlanes = true) {
+                         bool keepPlanes = true, ops::FloatOutput destination = ops::FloatOutput::BFloat16) {
     const GgufTensor &t = requireTrunk(file, name, {in, out});
-    if (keepPlanes && gguf::lowBitType(t.type)) return planeMatrix(file, name, {{t, out, 0u}}, out, in);
+    if (keepPlanes && gguf::lowBitType(t.type)) return planeMatrix(file, name, {{t, out, 0u}}, out, in, destination);
     countTrunk(t.type, out, in);
     const bool useQ8 = quantizeTrunk_ || loadsAsQ8(t.type);
     if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
@@ -2292,7 +2297,8 @@ struct NemoChonk::Impl final {
     mtpCacheHidden = text.shortcut;
     batchGreedyIds = shared(backend, uint64_t{maxVerifyTotal} * 4, "greedy verify IDs");
     verifyRowMasks = shared(backend, uint64_t{maxVerifyTotal} * 4, "verify row masks");
-    const uint32_t logitsRows = std::max(maxVerifyTotal, dflashHeadStorageRows);
+    const uint32_t logitsRows =
+        std::max(text.headStorageRows(weights.output, maxVerifyTotal), dflashHeadStorageRows);
     batchLogits = shared(backend, uint64_t{logitsRows} * vocabulary * 4, "batch output logits");
     if (hasExternalDraft) {
       dflashDecode.logits = batchLogits;
@@ -2617,6 +2623,7 @@ struct NemoChonk::Impl final {
     const auto note = [&](const ops::TextMatrix &m) {
       if (m.planes) result.push_back(&m);
     };
+    note(weights.output);
     const auto noteSparse = [&](const ops::SparseWeights &s) { note(s.out), note(s.indexQ); };
     for (const auto &layer : weights.layers) {
       if (layer.mixer) {
@@ -2748,6 +2755,7 @@ struct NemoChonk::Impl final {
     // The matrices in planes: the kernels of a fused dispatch are specialized to its formats in order.
     std::set<std::vector<uint32_t>> planeFormats;
     for (const ops::TextMatrix *m : planeMatrices()) {
+      if (m == &weights.output) continue;
       std::vector<uint32_t> formats{m->inputs, m->outputs};
       for (const auto &segment : m->planes->blocks().segments) formats.push_back(segment.formatId);
       if (!planeFormats.insert(std::move(formats)).second) continue;
@@ -2755,7 +2763,8 @@ struct NemoChonk::Impl final {
                                512u, 1024u, 2048u})
         if (r <= capacity) text.project(graph, *m, text.input, text.delta.packed, r);
     }
-    text.project(graph, weights.output, batchReadout, batchLogits, 1u, true);
+    for (uint32_t r = 1; r <= (weights.output.planes ? std::min(capacity, numLanes * verifyRows) : 1u); ++r)
+      text.project(graph, weights.output, batchReadout, batchLogits, r, true);
 
     for (uint32_t r = 1; r <= maxSmallRows; ++r) {
       if (gateDownMat)
@@ -2826,7 +2835,8 @@ struct NemoChonk::Impl final {
     // Head argmax, logits argmax/filter, row copy, and row gather.
     ops::RowCopy::add(graph, text.input, {0u, WIDE_WIDTH, 0u}, batchReadout, {0u, WIDE_WIDTH, 0u}, 1u, WIDE_WIDTH);
     text.gatherRows(graph, batchReadout, gatherIndices, draftHidden, 1u);
-    text.projectArgmax(graph, weights.output, batchReadout, batchGreedyIds, 1u, TEXT_ALLOW_ALL);
+    if (!weights.output.planes)
+      text.projectArgmax(graph, weights.output, batchReadout, batchGreedyIds, 1u, TEXT_ALLOW_ALL);
     text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, 1u, vocabulary);
     text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates, 1u,
                       vocabulary);
@@ -3274,7 +3284,8 @@ struct NemoChonk::Impl final {
 
     if (totalVerifyRows > 0) {
       const MetalBuffer &headIn = draftHidden;
-      if (allLastGpuArgmax && totalVerifyRows <= 8) {
+      // A head in planes writes its logits, whose argmax logitsArgmax takes.
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.planes) {
         if (sameAllowMask) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {
@@ -3703,7 +3714,8 @@ struct NemoChonk::Impl final {
       MetalBuffer headIn;
       if (contiguousFromZero) {
         headIn = batchReadout;
-      } else if (lastLanesCount == 1 && totalVerifyRows == 1) {
+      } else if (lastLanesCount == 1 && totalVerifyRows == 1 && !weights.output.planes) {
+        // A head in planes reads its tile's padding rows too, which draftHidden has.
         for (const auto &item : batch) {
           if (!item.last) continue;
           const auto &L = lanes[item.lane];
@@ -3723,7 +3735,8 @@ struct NemoChonk::Impl final {
         headIn = draftHidden;
       }
 
-      if (allLastGpuArgmax && totalVerifyRows <= 8) {
+      // A head in planes writes its logits, whose argmax logitsArgmax takes.
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.planes) {
         if (sameAllowMask) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {
