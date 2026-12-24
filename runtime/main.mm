@@ -347,8 +347,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
   const bool externalDraft = draftDir.has_value();
   ResidentModel::ExpertStreaming expertStreaming{};
+  const auto lowBitExperts = ResidentModel::lowBitExpertBytes(resources.modelRoot / "target");
   const uint64_t residentBytes =
-      ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, core.maxImagePatches);
+      lowBitExperts
+          ? ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, core.maxImagePatches) + *lowBitExperts
+          : ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, core.maxImagePatches);
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
   const uint64_t charged = governor.snapshot().chargedBytes;
@@ -358,6 +361,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Size:
     case StreamedSetting::Mode::Loaded:
+      if (lowBitExperts)
+        throw UsageError("--expert-memory cannot stream low-bit experts: use --expert-memory off");
       if (resources.expertMemory.bytes < minExperts)
         throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
                          " MiB for " + std::string(ResidentModel::family));
@@ -367,7 +372,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                            .fileCache = resources.expertFileCache};
       break;
     case StreamedSetting::Mode::Auto:
-      if (residentBytes > budget) {
+      if (residentBytes > budget && !lowBitExperts) {
         const uint64_t nonExpert =
             ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, core.maxImagePatches, true);
         if (budget < nonExpert + minExperts)
@@ -390,7 +395,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes =
-        ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, core.maxImagePatches);
+        lowBitExperts ? residentBytes
+                      : ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft,
+                                                     core.maxImagePatches);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
                                                lanes, quantizeTrunk, expertStreaming, draftDir, admit);

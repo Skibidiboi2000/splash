@@ -6,6 +6,7 @@
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/GgufFile.hpp"
+#include "model/GgufLowBit.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/LatentExpertStore.hpp"
@@ -599,6 +600,20 @@ void readGgufRaw(const GgufFile &file, const GgufTensor &t, std::span<uint8_t> d
   src.checkUnchanged();
 }
 
+// fn(first, end) over the rows on up to eight threads, one for a small matrix.
+template <class Fn> void overRows(uint64_t rows, Fn fn) {
+  const uint64_t workers = rows >= 512 ? std::clamp<uint64_t>(std::thread::hardware_concurrency(), 1u, 8u) : 1u;
+  if (workers == 1) return fn(uint64_t{0}, rows);
+  std::vector<std::thread> threads;
+  const uint64_t step = (rows + workers - 1) / workers;
+  for (uint64_t begin = 0; begin < rows; begin += step) threads.emplace_back(fn, begin, std::min(rows, begin + step));
+  for (auto &thread : threads) thread.join();
+}
+
+// Whether a trunk matrix of `type` loads as Q8_0: that type, and the low-bit
+// ones, which no text projection reads.
+bool loadsAsQ8(uint32_t type) noexcept { return type == ggml::kQ8_0 || gguf::lowBitType(type); }
+
 void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t rows, uint32_t cols) {
   const uint64_t elems = rows * cols;
   if (type == ggml::kBF16) {
@@ -628,6 +643,17 @@ void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t
       }
       for (auto &th : threads) th.join();
     }
+  } else if (gguf::lowBitType(type)) {
+    const GgmlTypeTraits &traits = *ggmlTypeTraits(type);
+    if (cols % traits.blockElements) throw WeightStoreError("unexpected low-bit GGUF row length");
+    const uint64_t rowBytes = uint64_t{cols / traits.blockElements} * traits.blockBytes;
+    overRows(rows, [&](uint64_t begin, uint64_t end) {
+      std::vector<float> values(cols);
+      for (uint64_t row = begin; row < end; ++row) {
+        gguf::decodeLowBitRow(type, raw + row * rowBytes, values.data(), cols);
+        for (uint32_t k = 0; k < cols; ++k) dst[row * cols + k] = floatToBf16(values[k]);
+      }
+    });
   } else {
     throw WeightStoreError("unsupported GGUF float/Q8 type " + ggmlTypeName(type));
   }
@@ -716,6 +742,10 @@ public:
   [[nodiscard]] gguf::WeightModes weightModes() const noexcept {
     return {originalBytes_, autoBytes_, originalBytes_ != autoBytes_};
   }
+  // The routed experts' bytes in memory where any is in a low-bit format.
+  [[nodiscard]] std::optional<uint64_t> lowBitExpertBytes() const noexcept {
+    return lowBitExperts_ ? std::optional{expertBytes_} : std::nullopt;
+  }
 
   static ops::PixtralWeights loadVision(const GgufFile &visionFile, WeightImages *storage) {
     checkPixtralGgufMetadata(visionFile);
@@ -800,6 +830,8 @@ private:
   std::vector<std::vector<LatentExpertSource>> *streamSources_;
   uint64_t originalBytes_ = 0;
   uint64_t autoBytes_ = 0;
+  uint64_t expertBytes_ = 0;
+  bool lowBitExperts_ = false;
 
   void countFixed(uint64_t bytes) noexcept {
     originalBytes_ += bytes;
@@ -809,7 +841,7 @@ private:
   void countTrunk(uint32_t type, uint32_t out, uint32_t in) noexcept {
     const uint64_t q8 = uint64_t{out} * in + uint64_t{out} * (in / 32u) * 2u;
     const uint64_t bf = uint64_t{out} * in * 2u;
-    originalBytes_ += (type == ggml::kQ8_0) ? q8 : bf;
+    originalBytes_ += loadsAsQ8(type) ? q8 : bf;
     autoBytes_ += q8;
   }
 
@@ -823,6 +855,14 @@ private:
       if (t.type == allowed) ok = true;
     if (!ok) throw WeightStoreError("unsupported GGUF type " + ggmlTypeName(t.type) + " for " + name);
     return t;
+  }
+
+  // A trunk matrix: BF16, Q8_0 or a low-bit type.
+  const GgufTensor &requireTrunk(const GgufFile &file, const std::string &name,
+                                 std::initializer_list<uint64_t> dims) const {
+    const GgufTensor &t = file.require(name);
+    return gguf::lowBitType(t.type) ? requireTensor(file, name, dims, {t.type})
+                                    : requireTensor(file, name, dims, {ggml::kBF16, ggml::kQ8_0});
   }
 
   MetalBuffer tensorBf16(const GgufFile &file, const std::string &name, std::initializer_list<uint64_t> dims,
@@ -1015,27 +1055,24 @@ private:
   }
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
-    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
+    const GgufTensor &t = requireTrunk(file, name, {in, out});
     countTrunk(t.type, out, in);
-    const bool useQ8 = quantizeTrunk_ || t.type == ggml::kQ8_0;
+    const bool useQ8 = quantizeTrunk_ || loadsAsQ8(t.type);
     if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
     return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
   }
 
   Delta delta(const GgufFile &file, const std::string &p) {
     Delta result;
-    const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[0]},
-                                   {ggml::kBF16, ggml::kQ8_0});
-    const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[1]},
-                                   {ggml::kBF16, ggml::kQ8_0});
-    const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[2]},
-                                   {ggml::kBF16, ggml::kQ8_0});
-    const auto &tg = requireTensor(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT}, {ggml::kBF16, ggml::kQ8_0});
+    const auto &tq = requireTrunk(file, p + "attn_q.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[0]});
+    const auto &tk = requireTrunk(file, p + "attn_k.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[1]});
+    const auto &tv = requireTrunk(file, p + "attn_v.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[2]});
+    const auto &tg = requireTrunk(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT});
     const auto &tb =
-        requireTensor(file, p + "ssm_beta.weight", {WIDE_WIDTH, GDP_HEADS * GDP_STEPS}, {ggml::kBF16, ggml::kQ8_0});
-    const auto &ta = requireTensor(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS}, {ggml::kBF16, ggml::kQ8_0});
-    const bool anyQ8 = tq.type == ggml::kQ8_0 || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 ||
-                       tg.type == ggml::kQ8_0 || tb.type == ggml::kQ8_0 || ta.type == ggml::kQ8_0;
+        requireTrunk(file, p + "ssm_beta.weight", {WIDE_WIDTH, GDP_HEADS * GDP_STEPS});
+    const auto &ta = requireTrunk(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS});
+    const bool anyQ8 = loadsAsQ8(tq.type) || loadsAsQ8(tk.type) || loadsAsQ8(tv.type) ||
+                       loadsAsQ8(tg.type) || loadsAsQ8(tb.type) || loadsAsQ8(ta.type);
     countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, GDP_PACKED_WIDTH, WIDE_WIDTH);
     std::vector<MatrixPart> parts{
         {tq, ops::DeltaProduct::widths[0], 0u},
@@ -1112,16 +1149,16 @@ private:
   ops::SparseWeights sparse(const GgufFile &file, const std::string &p) {
     constexpr uint32_t query = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
     constexpr uint32_t kvikOut = SPARSE_MQA_WIDTH * 2u + SPARSE_INDEX_WIDTH;
-    const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, query}, {ggml::kBF16, ggml::kQ8_0});
-    const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
-    const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
+    const auto &tq = requireTrunk(file, p + "attn_q.weight", {WIDE_WIDTH, query});
+    const auto &tk = requireTrunk(file, p + "attn_k.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH});
+    const auto &tv = requireTrunk(file, p + "attn_v.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH});
     const auto &tik =
-        requireTensor(file, p + "indexer.attn_k.weight", {WIDE_WIDTH, SPARSE_INDEX_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
+        requireTrunk(file, p + "indexer.attn_k.weight", {WIDE_WIDTH, SPARSE_INDEX_WIDTH});
     const auto &th =
         requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS}, {ggml::kF32, ggml::kBF16});
-    const bool kvikQ8 = quantizeTrunk_ || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0;
-    const bool qQ8 = quantizeTrunk_ || tq.type == ggml::kQ8_0;
-    countTrunk((tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0) ? ggml::kQ8_0 : ggml::kBF16,
+    const bool kvikQ8 = quantizeTrunk_ || loadsAsQ8(tk.type) || loadsAsQ8(tv.type) || loadsAsQ8(tik.type);
+    const bool qQ8 = quantizeTrunk_ || loadsAsQ8(tq.type);
+    countTrunk((loadsAsQ8(tk.type) || loadsAsQ8(tv.type) || loadsAsQ8(tik.type)) ? ggml::kQ8_0 : ggml::kBF16,
                kvikOut, WIDE_WIDTH);
     countTrunk(tq.type, query, WIDE_WIDTH);
     countFixed(uint64_t{SPARSE_INDEX_HEADS} * WIDE_WIDTH * 2u);
@@ -1183,12 +1220,14 @@ private:
   }
 
   ops::ExpertMatrix expertsResident(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
+    if (const auto format = gguf::gridFormat(file.require(name).type)) return gridExperts(file, name, out, in, *format);
     const GgufTensor &t = requireTensor(file, name, {in, out, LATENT_EXPERTS}, {ggml::kMXFP4});
     const uint64_t codesPerExp = uint64_t{out} * (in / 2u);
     const uint64_t scalesPerExp = uint64_t{out} * (in / 32u);
     const uint64_t totalCodes = codesPerExp * LATENT_EXPERTS;
     const uint64_t totalScales = scalesPerExp * LATENT_EXPERTS;
     countFixed(totalCodes + totalScales);
+    expertBytes_ += totalCodes + totalScales;
     if (!storage_) return {};
     auto combined = storage_->loadBuffer(
         name + ".mxfp4", totalCodes + totalScales,
@@ -1230,7 +1269,46 @@ private:
     return {backend_->view(combined, 0, totalCodes), backend_->view(combined, totalCodes, totalScales)};
   }
 
+  // A bank of experts in a grid format, in its planes (ops::ExpertMatrix): the CPU writes them, again after an idle
+  // release.
+  ops::ExpertMatrix gridExperts(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in,
+                                uint32_t format) {
+    const QuantFormat &f = kQuantFormats[format];
+    const GgufTensor &t = requireTensor(file, name, {in, out, LATENT_EXPERTS}, {f.ggml_type});
+    if (out % QUANT_TILE_ROWS || in % f.block_elements) throw WeightStoreError("unexpected low-bit expert shape");
+    const uint64_t groups = uint64_t{LATENT_EXPERTS} * out * (in / 32u);
+    const uint64_t bytes0 = groups * f.plane0_bytes, bytes1 = groups * f.plane1_bytes;
+    const uint64_t metaBytes = groups / f.meta_groups * f.meta_bytes;
+    countFixed(bytes0 + bytes1 + metaBytes);
+    expertBytes_ += bytes0 + bytes1 + metaBytes;
+    lowBitExperts_ = true;
+    if (!storage_) return {.format = format};
+    auto combined = storage_->loadBuffer(
+        name + "." + f.name, bytes0 + bytes1 + metaBytes,
+        [&file, t, format, out, in, bytes0, bytes1](std::span<uint8_t> dst, const MetalBuffer &) {
+          const QuantFormat &layout = kQuantFormats[format];
+          const WeightSource &source = file.source(t.file);
+          const uint64_t rowBytes = uint64_t{in / layout.block_elements} * layout.block_bytes;
+          constexpr uint32_t kBatch = 32u;
+          std::vector<uint8_t> native(rowBytes * out * kBatch);
+          for (uint32_t expert = 0; expert < LATENT_EXPERTS; expert += kBatch) {
+            source.readData(t.offset + uint64_t{expert} * out * rowBytes, native);
+            overRows(uint64_t{out} * kBatch, [&](uint64_t begin, uint64_t end) {
+              for (uint64_t row = begin; row < end; ++row)
+                gguf::packGridRow(format, native.data() + row * rowBytes, uint32_t(uint64_t{expert} * out + row), in,
+                                  dst.data(), dst.data() + bytes0, dst.data() + bytes0 + bytes1);
+            });
+          }
+          source.checkUnchanged();
+        });
+    return {backend_->view(combined, 0, bytes0), backend_->view(combined, bytes0 + bytes1, metaBytes),
+            bytes1 ? backend_->view(combined, bytes0, bytes1) : MetalBuffer{}, format};
+  }
+
   uint32_t collectStreamedExperts(const GgufFile &file, const std::string &p) {
+    if (gguf::gridFormat(file.require(p + "ffn_up_exps.weight").type) ||
+        gguf::gridFormat(file.require(p + "ffn_down_exps.weight").type))
+      throw WeightStoreError("experts stream from SSD in MXFP4 only: load low-bit experts with --expert-memory off");
     const GgufTensor &tw1 =
         requireTensor(file, p + "ffn_up_exps.weight", {LATENT_WIDTH, LATENT_HIDDEN, LATENT_EXPERTS}, {ggml::kMXFP4});
     const GgufTensor &tw2 =
@@ -1264,14 +1342,14 @@ private:
     const auto &tg =
         requireTensor(file, p + "ffn_gate_inp.weight", {WIDE_WIDTH, LATENT_EXPERTS}, {ggml::kF32, ggml::kBF16});
     const auto &td =
-        requireTensor(file, p + "ffn_latent_down.weight", {WIDE_WIDTH, LATENT_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
+        requireTrunk(file, p + "ffn_latent_down.weight", {WIDE_WIDTH, LATENT_WIDTH});
     countFixed(uint64_t{LATENT_EXPERTS} * WIDE_WIDTH * 2u);
     countTrunk(td.type, LATENT_WIDTH, WIDE_WIDTH);
 
     auto viewOrEmpty = [&](const MetalBuffer &buf, uint64_t off, uint64_t len) {
       return buf ? backend_->view(buf, off, len) : MetalBuffer{};
     };
-    const bool downQ8 = quantizeTrunk_ || td.type == ggml::kQ8_0;
+    const bool downQ8 = quantizeTrunk_ || loadsAsQ8(td.type);
     TextMatrix gateMat, downMat, gateDownMat{};
     if (downQ8) {
       gateMat = {packBf16Parts(file, p + "ffn_gate_inp.bf16", {{tg, LATENT_EXPERTS, 0u}}, LATENT_EXPERTS, WIDE_WIDTH),
@@ -1591,7 +1669,7 @@ bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
   try {
     const OpenGguf headers(findTargetGgufs(directory), SourceContents::Headers);
     const GgufTensor *t = headers.file().find("blk.0.ffn_up.weight");
-    return t != nullptr && t->type == ggml::kQ8_0;
+    return t != nullptr && loadsAsQ8(t->type);
   } catch (...) {
     return false;
   }
@@ -1627,6 +1705,19 @@ void NemoChonk::inspectVisionGguf(const std::filesystem::path &visionDirectory, 
 
 void NemoChonk::inspectDraft(const std::filesystem::path &configPath) {
   static_cast<void>(readDraftConfig(configPath));
+}
+
+std::optional<uint64_t> NemoChonk::lowBitExpertBytes(const std::filesystem::path &directory) {
+  std::error_code error;
+  if (std::filesystem::is_regular_file(directory / "params.json", error)) return std::nullopt;
+  const OpenGguf target(findTargetGgufs(directory), SourceContents::Headers);
+  std::unique_ptr<OpenGguf> mtp;
+  const auto mtpPath = directory.parent_path() / "predictor/mtp.gguf";
+  if (std::filesystem::is_regular_file(mtpPath, error))
+    mtp = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{mtpPath}, SourceContents::Headers);
+  GgufLoader loader(target.file(), mtp ? &mtp->file() : nullptr, nullptr);
+  loader.load();
+  return loader.lowBitExpertBytes();
 }
 
 uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertStore::minimumBytes(expertLayers); }

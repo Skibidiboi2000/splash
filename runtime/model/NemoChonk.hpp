@@ -89,6 +89,9 @@ public:
                           std::optional<gguf::WeightModes> *weights = nullptr);
   static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
   static void inspectDraft(const std::filesystem::path &configPath);
+  // The bytes of the routed experts of a GGUF that stores any in a low-bit
+  // format (gguf::gridFormat), which load whole; none for another checkpoint.
+  static std::optional<uint64_t> lowBitExpertBytes(const std::filesystem::path &directory);
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
