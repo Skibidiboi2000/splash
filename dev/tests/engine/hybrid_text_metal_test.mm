@@ -1,3 +1,4 @@
+#include "GgufFormatReference.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "engine/Cache.hpp"
@@ -165,6 +166,107 @@ void pagedAttention(MetalBackend &backend) {
 
 // Compare the batched and one-row projections with different routes per
 // token, partially filled tiles and repeated use of each expert.
+// The routed experts in each GGUF grid format: a row's result is the same bits
+// alone and in a tile of a few rows, and every pass keeps to the CPU
+// reference's sums. With power-of-two block scales all products and sums are
+// exact, so there the matrix tile, which adds in another order, must match too.
+void ggufExperts(MetalBackend &backend) {
+  namespace ref = gguf_reference;
+  constexpr uint32_t counts[] = {1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 64, 65, 12};
+  constexpr uint32_t experts = std::size(counts);
+  constexpr uint32_t routes = std::accumulate(std::begin(counts), std::end(counts), 0u);
+  static_assert(routes % LATENT_ROUTES == 0);
+  constexpr uint32_t rows = routes / LATENT_ROUTES;
+  constexpr uint32_t batchRows = splash::ops::HybridText::kGgufBatchTileRows;
+  constexpr uint32_t fewRows = splash::ops::HybridText::kGgufTileRows;
+  struct GroupParams {
+    uint32_t count, maxRows, expandGridX, contractGridX;
+  };
+  const auto activation = [](double sum) {
+    const double x = widenBfloat16(roundBfloat16(float(sum)));
+    const double value = 16.0 * std::tanh(std::max(0.0, x) / 16.0);
+    return value * value;
+  };
+  std::mt19937 rng(2203);
+  const auto ids = sharedBuffer(backend, routes * 4);
+  auto *routeIds = static_cast<uint32_t *>(ids.contents());
+  auto *next = routeIds;
+  for (uint32_t e = 0; e < experts; ++e) next = std::fill_n(next, counts[e], e);
+  std::shuffle(routeIds, next, rng);
+  const auto groupedFew = sharedBuffer(backend, routes * 4), groupedBatch = sharedBuffer(backend, routes * 4);
+  const auto descsFew = sharedBuffer(backend, (2 + routes + LATENT_EXPERTS) * 16);
+  const auto descsBatch = sharedBuffer(backend, (2 + routes + LATENT_EXPERTS) * 16);
+
+  for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) {
+    if (!splash::ops::latentGgufFormat(format)) continue;
+    const auto &f = kQuantFormats[format];
+    for (const bool expand : {true, false}) {
+      const uint32_t inputs = expand ? LATENT_WIDTH : LATENT_HIDDEN, outputs = expand ? LATENT_HIDDEN : LATENT_WIDTH;
+      for (const bool exact : {true, false}) {
+        const std::string name = std::string(f.name) + (expand ? " expand" : " contract") + (exact ? " exact" : "");
+        const auto native =
+            exact ? ref::makeNative(ref::Fmt(format), experts * outputs, inputs, rng,
+                                    [&] { return ref::f2h(std::ldexp(1.0F, -int(10 + rng() % 2))); })
+                  : ref::makeNative(ref::Fmt(format), experts * outputs, inputs, rng);
+        std::vector<float> values;
+        const auto packed = ref::repack(ref::Fmt(format), native, experts * outputs, inputs, &values);
+        const auto plane = [&](const std::vector<uint8_t> &bytes) {
+          auto buffer = sharedBuffer(backend, bytes.size());
+          std::memcpy(buffer.contents(), bytes.data(), bytes.size());
+          return buffer;
+        };
+        const auto w0 = plane(packed.w0), w1 = plane(packed.w1), meta = plane(packed.meta);
+        const uint32_t inputRows = expand ? rows : routes;
+        const auto x = sharedBuffer(backend, uint64_t{inputRows} * inputs * 2);
+        for (uint32_t i = 0; i < inputRows * inputs; ++i)
+          bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
+        const uint64_t bytes = uint64_t{routes} * outputs * 2;
+        const auto one = zeros(backend, bytes), few = zeros(backend, bytes), batch = zeros(backend, bytes);
+        const std::string kernel = std::string("latent_gguf_") + (expand ? "expand" : "contract");
+        const splash::metal::IndirectGrid gridFew{descsFew, expand ? 0u : 16u}, gridBatch{descsBatch, expand ? 0u : 16u};
+        const uint32_t across = outputs / 256 * (expand ? LATENT_GGUF_EXPAND_SPLIT : LATENT_GGUF_CONTRACT_SPLIT);
+        CommandGraph graph;
+        graph.add("latent_group", {ids, groupedFew, descsFew},
+                  GroupParams{routes, fewRows, LATENT_HIDDEN / 256u * LATENT_GGUF_EXPAND_SPLIT,
+                              LATENT_WIDTH / 256u * LATENT_GGUF_CONTRACT_SPLIT}, {1, 1, 1},
+                  {LATENT_EXPERTS, 1, 1});
+        graph.add("latent_group", {ids, groupedBatch, descsBatch},
+                  GroupParams{routes, batchRows, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1},
+                  {LATENT_EXPERTS, 1, 1});
+        graph.add(kernel + "_one_" + f.name, {x, w0, w1, meta, ids, one}, {across, routes, 1});
+        graph.add(kernel + "_few_" + f.name, {x, w0, w1, meta, groupedFew, descsFew, few}, {across, routes, 1},
+                  gridFew);
+        graph.add(kernel + "_batch_" + f.name, {x, w0, w1, meta, groupedBatch, descsBatch, batch},
+                  {outputs / 64, routes / batchRows + LATENT_EXPERTS, 1}, gridBatch, {64, 1, 1});
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        require(!std::memcmp(one.contents(), few.contents(), bytes), name + ": a few rows differ from one row");
+        if (exact) require(!std::memcmp(one.contents(), batch.contents(), bytes), name + ": batch differs from one row");
+        // The reference is slow: a prime stride visits every column of a plane tile over the routes.
+        std::vector<float> input(inputs);
+        for (uint32_t route = 0; route < routes; ++route) {
+          const uint32_t row = expand ? route / LATENT_ROUTES : route;
+          for (uint32_t k = 0; k < inputs; ++k) input[k] = widenBfloat16(bits(x)[size_t{row} * inputs + k]);
+          for (uint32_t column = route % 13; column < outputs; column += 13) {
+            const auto dot = ref::dot(
+                input.data(), values.data() + (size_t{routeIds[route]} * outputs + column) * inputs, inputs);
+            const size_t at = size_t{route} * outputs + column;
+            for (const auto &[result, staged] : {std::pair{&one, true}, std::pair{&batch, true}}) {
+              const double got = widenBfloat16(bits(*result)[at]);
+              const double bound = exact ? 0.0 : ref::projectionBound(dot, staged);
+              double low = dot.value - bound, high = dot.value + bound;
+              if (expand) low = activation(low), high = activation(high);
+              // One bf16 step for the output's rounding.
+              const double slack = std::ldexp(std::max(std::abs(low), std::abs(high)), -7);
+              require(got >= low - slack && got <= high + slack, name + ": differs from the CPU reference");
+            }
+          }
+        }
+      }
+    }
+    std::cout << "gguf experts " << f.name << " ok\n";
+  }
+}
+
 void groupedExperts(MetalBackend &backend) {
   // Cover both sides of each row-tile boundary and scatter back to shuffled routes.
   constexpr uint32_t counts[] = {1, 8, 9, 16, 17, 32, 33, 48, 49, 63, 64, 65, 128, 127, 129, 130, 131, 130, 130};
@@ -3033,6 +3135,7 @@ int main(int argc, char **argv) {
     }
     pagedAttention(backend);
     groupedExperts(backend);
+    ggufExperts(backend);
     projectionsAndArgmax(backend);
     q8Prefill(backend);
     multiRequestKernels(backend);

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace splash::ops {
 
@@ -428,27 +429,64 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     uint32_t expandGridX;
     uint32_t contractGridX;
   };
+  // An MXFP4 threadgroup runs 16 columns, a GGUF one 256 over its split.
+  const uint32_t expandFew = LATENT_HIDDEN / 16u * (w.expand.isGguf() ? LATENT_GGUF_EXPAND_SPLIT : 16u) / 16u;
+  const uint32_t contractFew = LATENT_WIDTH / 16u * (w.contract.isGguf() ? LATENT_GGUF_CONTRACT_SPLIT : 16u) / 16u;
+  if (w.expand.isGguf() != w.contract.isGguf())
+    throw std::invalid_argument("a layer's routed experts must both be MXFP4 or both GGUF grid formats");
   if (rows >= 2 && rows <= 16) {
     graph.add("latent_routes_group", {logits_, w.bias, routes_, scales_, grouped_, tileDescs_},
-              GroupParams{rows, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+              GroupParams{rows, 4u, expandFew, contractFew}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     return;
   }
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
   const uint32_t count = rows * LATENT_ROUTES;
-  if (rows >= 128) {
+  if (rows >= kGgufBatchRows && w.expand.isGguf()) {
+    graph.add("latent_group", {routes_, grouped_, tileDescs_},
+              GroupParams{count, kGgufBatchTileRows, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1},
+              {LATENT_EXPERTS, 1, 1});
+  } else if (rows >= 128) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 64u, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE},
               {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
   } else if (rows >= 2) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
-              GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+              GroupParams{count, 4u, expandFew, contractFew}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+  }
+}
+
+void HybridText::ggufExperts(CommandGraph &graph, const ExpertMatrix &m, bool expand, const MetalBuffer &in,
+                             const MetalBuffer &routes, const MetalBuffer &grouped, const MetalBuffer &tileDescs,
+                             const MetalBuffer &out, uint32_t rows) const {
+  if (!latentGgufFormat(m.format)) throw std::invalid_argument("unsupported routed expert format");
+  const QuantFormat &f = kQuantFormats[m.format];
+  constexpr uint64_t groups = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH / 32;
+  requireBytes(m.codes, groups * f.plane0_bytes, "expert plane0");
+  if (f.plane1_bytes) requireBytes(m.plane1, groups * f.plane1_bytes, "expert plane1");
+  requireBytes(m.scales, groups / f.meta_groups * f.meta_bytes, "expert scales");
+  // A format without a second plane reads none: its kernel binds the meta plane there.
+  const MetalBuffer &plane1 = f.plane1_bytes ? m.plane1 : m.scales;
+  const uint32_t count = rows * LATENT_ROUTES, outputs = expand ? LATENT_HIDDEN : LATENT_WIDTH;
+  const uint32_t across = outputs / 256 * (expand ? LATENT_GGUF_EXPAND_SPLIT : LATENT_GGUF_CONTRACT_SPLIT);
+  const std::string pass = std::string("latent_gguf_") + (expand ? "expand" : "contract");
+  const metal::IndirectGrid grid{tileDescs, expand ? 0u : 16u};
+  if (rows >= kGgufBatchRows) {
+    if (KernelCalibration::of(backend_.capabilities()).matmulLanes != MatmulLanes::Quads)
+      throw std::invalid_argument("low-bit NemoChonk experts need an M5 or newer GPU");
+    graph.add(pass + "_batch_" + f.name, {in, m.codes, plane1, m.scales, grouped, tileDescs, out},
+              {outputs / 64, count / kGgufBatchTileRows + LATENT_EXPERTS, 1}, grid, {64, 1, 1});
+  } else if (rows >= 2) {
+    graph.add(pass + "_few_" + f.name, {in, m.codes, plane1, m.scales, grouped, tileDescs, out},
+              {across, count, 1}, grid);
+  } else {
+    graph.add(pass + "_one_" + f.name, {in, m.codes, plane1, m.scales, routes, out}, {across, count, 1});
   }
 }
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
   // Only gather once the mixer and shared FFN have released packed scratch.
-  if (rows >= 128)
+  if (rows >= 128 && !w.expand.isGguf())
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
   if (w.stream) {
     auto slots = w.stream->slotTable(w.streamLayer);
@@ -477,6 +515,9 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
                 {LATENT_WIDTH / 16, count, 1});
       graph.addresses(std::move(chunks));
     }
+  } else if (w.expand.isGguf()) {
+    ggufExperts(graph, w.expand, true, latent_, routes_, grouped_, tileDescs_, expertHidden_, rows);
+    ggufExperts(graph, w.contract, false, expertHidden_, routes_, grouped_, tileDescs_, expertOut_, rows);
   } else {
     constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;
     for (const auto *m : {&w.expand, &w.contract}) {

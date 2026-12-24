@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/QuantFormat.h"
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
 
@@ -48,9 +49,22 @@ struct WideWriter final {
   metal::MetalBuffer write, retention;
 };
 
+// One matrix of a layer's routed experts, every expert's: MXFP4 codes and
+// exponents, or the planes of a GGUF grid format (metal/abi/QuantFormat.h),
+// plane0 in `codes`, the meta plane in `scales` and plane1, where the format
+// has one, in `plane1`. The two matrices of a layer may differ in format.
 struct ExpertMatrix final {
   metal::MetalBuffer codes, scales;
+  metal::MetalBuffer plane1{};
+  uint32_t format = GGUF_FMT_MXFP4;
+  [[nodiscard]] bool isGguf() const noexcept { return format != GGUF_FMT_MXFP4; }
 };
+
+// Whether kernels/shared/latent_gguf.metal runs experts of `format`.
+[[nodiscard]] constexpr bool latentGgufFormat(uint32_t format) noexcept {
+  return format == GGUF_FMT_IQ1M || format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2XS ||
+         format == GGUF_FMT_IQ2S || format == GGUF_FMT_IQ3XXS || format == GGUF_FMT_IQ3S;
+}
 
 // Streamed MXFP4 routed expert store interface (implemented by
 // model::LatentExpertStore). Keeps runtime/ops free of model dependencies.
@@ -139,6 +153,13 @@ public:
   void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
+  // One matrix of the routed experts in a GGUF format: `in` holds a token's
+  // latent row (expand) or a route's hidden row (contract), `out` a row a route.
+  void ggufExperts(metal::CommandGraph &graph, const ExpertMatrix &matrix, bool expand, const metal::MetalBuffer &in,
+                   const metal::MetalBuffer &routes, const metal::MetalBuffer &grouped,
+                   const metal::MetalBuffer &tileDescs, const metal::MetalBuffer &out, uint32_t rows) const;
+  // The rows from which GGUF experts run the matrix tile, and a tile's most routes there.
+  static constexpr uint32_t kGgufBatchRows = 128, kGgufBatchTileRows = 32, kGgufTileRows = 4;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,

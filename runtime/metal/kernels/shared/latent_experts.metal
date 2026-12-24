@@ -1,15 +1,11 @@
 #include "metal/abi/LatentExperts.h"
+#include "metal/kernels/common/latent_activation.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
 
 inline float text_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-
-inline float clamped_square(float x) {
-  const float value = 16.0f * precise::tanh(max(0.0f, x) / 16.0f);
-  return value * value;
-}
 
 template<class OutT, uint Ep>
 inline void text_store_ep(device OutT *dst, float s) {
