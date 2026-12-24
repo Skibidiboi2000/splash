@@ -321,6 +321,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   } catch (const std::invalid_argument &error) {
     throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
   }
+  if (result.splitLo || result.splitHi)
+    try {
+      result.model = model::heldBy(std::move(result.model), result.splitLo, result.splitHi);
+    } catch (const std::invalid_argument &error) {
+      throw UsageError(std::string("--split-lo, --split-hi: ") + error.what());
+    }
   // A relaunch's context is one its first engine served: MAX_CONTEXT at
   // most, which a relaunch passes as that engine's, else one the model holds.
   if (relaunchContext) {

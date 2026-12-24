@@ -480,6 +480,11 @@ public:
     bool restore = false;
   };
   [[nodiscard]] Warmup warmup(uint32_t runwayPages) const noexcept;
+  // Takes the pages of KV a split's stage holds, where they are fewer than
+  // this Mac's: every page is on both.
+  void limitKv(uint32_t pages) noexcept;
+  // What the budget holds of KV beside the state of every lane.
+  [[nodiscard]] uint32_t pagesBesideLanes() const noexcept;
   // Takes the context a first start of `defaultLanes`, the plan of the
   // default's lanes, would serve, its most (ContextBounds::maximum), where
   // it is more than `servedTokens`, this start's

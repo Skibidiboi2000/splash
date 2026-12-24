@@ -699,8 +699,10 @@ std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t m
 }
 
 uint32_t Scheduler::isolatedRows(const Lane &leader) const {
+  // A split head's last command holds more than a chunk.
+  const uint32_t most = std::max(kChunk, limits_.lastRows);
   if (!measured_ || !std::isfinite(config_.isolatedBoundMilliseconds) || measured_->milliseconds <= 0.0)
-    return kChunk;
+    return most;
   // As cutRows: the last command's time a row, more where this lane's layers
   // reach more pairs than its heaviest did. Its fixed part counts as rows,
   // which only lowers the bound's rows.
@@ -711,7 +713,7 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
   const double fitting = measured_->rows * config_.isolatedBoundMilliseconds * config_.isolatedBuffers /
                          measured_->milliseconds * deeper;
   if (fitting >= kChunk)
-    return std::max(kChunk, limits_.lastRows);
+    return most;
   // With tail alignment the bound keeps the most whole multiples of it that
   // fit, rather than halving: on an M1 Max a whole-command bound of 2 s at
   // 10K of context halved to 256-row commands where 384 rows fit.

@@ -11,6 +11,10 @@ from . import protocol as wire
 # or shutting down. Each API answers these with 503, /v1/systemone with 529.
 RETRY_STATUSES = (503, 529)
 
+# How a request that stopped the engine twice is refused, whatever the API: a
+# router tells it by these words.
+QUARANTINED = "this request was in flight at two engine failures in a row"
+
 
 class APIError(Exception):
     def __init__(self, status, message, code="invalid_request_error", retry_after=1):

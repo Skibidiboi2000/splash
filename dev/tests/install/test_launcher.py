@@ -680,9 +680,8 @@ class LauncherTests(unittest.TestCase):
             "--chat-template-file",
             "--reasoning-effort",
             # The cluster and split flags are the launcher's, not the app's.
-            "--private",
+            "--advertise",
             "--peer",
-            "--local",
             "--cluster-route",
             "--split",
             "--stage",

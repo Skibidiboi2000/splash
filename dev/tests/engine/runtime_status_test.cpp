@@ -173,11 +173,6 @@ StatusInputs representativeStatus() {
   // A GPU share of 60%, whose waits held commands back 1.2 s in all.
   engine.gpuSharePercent = 60;
   engine.pausedMilliseconds = 1234.5;
-  // A split's hop: a pass held the head 12.5 ms, the stages computed 10 ms of
-  // it, and two passes were in flight at most.
-  engine.splitPassMilliseconds = 12.5;
-  engine.splitStageComputeMilliseconds = 10.0;
-  engine.splitInflightMax = 2;
   // Sliding windows, and a target whose KV can spill: a request spilled,
   // one converted and one's output was bounded.
   engine.resources.window =
@@ -965,25 +960,6 @@ void testKvSpillStatus() {
           "the spilled K/V reads are not the disk's spilled_kv_read_bytes:\n" + json);
 }
 
-// A split's hop reports its pass time, the stages' compute in it and the most
-// passes in flight, under metrics; a Mac that runs alone reports zeros.
-void testSplitTelemetryStatus() {
-  const auto memoryPlan = plan();
-  engine::EngineSnapshot engine;
-  const auto status = [&] {
-    return statusOf(memoryPlan, {.engine = engine});
-  };
-  require(status().find("\"split_pass_ms\":0,\"split_stage_compute_ms\":0,\"split_inflight_max\":0,") !=
-              std::string::npos,
-          "a Mac that runs alone reported a split's hop:\n" + status());
-  engine.splitPassMilliseconds = 12.5;
-  engine.splitStageComputeMilliseconds = 10.0;
-  engine.splitInflightMax = 2;
-  require(status().find("\"split_pass_ms\":12.5,\"split_stage_compute_ms\":10,\"split_inflight_max\":2,") !=
-              std::string::npos,
-          "a split's hop is missing or inaccurate:\n" + status());
-}
-
 // A windowed target's KV reports its window under kv.window: the pages a
 // row's window and a state's tail read, the blocks states' tails hold, and
 // the blocks that took the page of a writer that computed them again.
@@ -1206,7 +1182,6 @@ int main(int argc, char **argv) {
     testStreamedTableStatus();
     testStreamedExpertsStatus();
     testKvSpillStatus();
-    testSplitTelemetryStatus();
     testKvWindowStatus();
     testThermalStateStatus();
     testThermalStateTransitions();

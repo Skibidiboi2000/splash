@@ -296,11 +296,6 @@ struct Image {
   // image does not load, and stands in the weights' records as when it does,
   // as the rows read are its rows.
   std::optional<StreamedRows> streamedRows;
-  // The descriptor bytes of each quantized tensor, in plan order: a loader
-  // that opens the image while its memory is reserved (a start planning
-  // before it loads) parses them, as they are written, from the plan
-  // (WeightFile::read, `planned`).
-  std::vector<uint8_t> descriptors;
 };
 
 // How the BF16 and F16 matrices the projection kernels read load (splash
@@ -531,6 +526,10 @@ private:
 // check from the installer's copy of its headers before any download.
 [[nodiscard]] std::vector<Image> planImages(const GgufFile &file, std::string_view architecture,
                                             const QwenTargetDimensions &geometry, PlanOptions options = {});
+// Of a target's images as its plan gives them, those the Mac loads: its
+// layers' (QwenTargetDimensions::heldLo), and those after the layers but on a
+// split's stage, which runs neither the head nor what reads a prompt's tokens.
+[[nodiscard]] std::vector<Image> heldImages(std::vector<Image> images, const QwenTargetDimensions &geometry);
 
 // A GGUF's metadata held to a target's values key by key under its
 // architecture's prefix, as planImages holds it: each mismatch, of a whole

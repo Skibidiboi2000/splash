@@ -67,13 +67,9 @@ public:
   // order.
   [[nodiscard]] std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const override;
 
-  // What a split's wire carries of a row: the residual streams, the block
-  // output (bf16) and the injection weights.
-  [[nodiscard]] SplitRowBytes splitRowBytes() const noexcept override {
-    return {size_t(geometry_.streamWidth()) * sizeof(float), size_t(geometry_.hiddenSize) * sizeof(uint16_t),
-            size_t(geometry_.hyperConnections) * sizeof(float)};
-  }
+  [[nodiscard]] size_t splitRowBytes() const noexcept override { return geometry_.streamWidth() * sizeof(float); }
   void useDecodeGroup(uint32_t group) override { steps_.useDecodeGroup(group); }
+  [[nodiscard]] bool decodesInRanges() const noexcept override { return true; }
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
@@ -102,6 +98,9 @@ private:
   void addPrefillBegin(PrefillStep &step) const;
   [[nodiscard]] bool attends(uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  // What the draft reads of layer `index`, before a split's head mixes the
+  // rows that came back into the same streams.
+  void addDraftCaptures(PrefillStep &step, uint32_t index) const;
   // The PLE history a state captured `capture.row` rows into a sequence
   // holds: the history of `auxiliaryIn` advanced by those rows of the
   // sequence's convolution inputs from `rowBegin` of the chunk's scratch.
@@ -109,10 +108,8 @@ private:
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
-  // The step's rows as a split's wire carries them (splitRowBytes).
-  [[nodiscard]] static SplitBuffers splitBuffers(const PrefillStep &step) {
-    return {step.scratch.streams, step.scratch.branch, step.scratch.weights};
-  }
+  // The step's rows between two layers (splitRowBytes).
+  [[nodiscard]] static metal::MetalBuffer splitStream(const PrefillStep &step) { return step.scratch.streams; }
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
   // A step's mix of the streams through `hyper` into `output` and, when it
@@ -132,7 +129,8 @@ private:
   // something reads the streams before that mix (the next application's PLE
   // gate or loop steps, the draft's capture of the layer's stream mean). A
   // multi-chunk prefill group's chunks share the branch (Qwen4Steps), which
-  // the next chunk's experts overwrite before the layer after reads it.
+  // the next chunk's experts overwrite before the layer after reads it, but
+  // for a split head's, each of which runs its layers before the next begins.
   [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows

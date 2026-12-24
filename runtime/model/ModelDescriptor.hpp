@@ -96,6 +96,11 @@ struct ModelDescriptor final {
   // (inspectModelRoot): what every image is written from
   // (WeightFileRecord).
   std::string sourceIdentity;
+  // The SHA-256 of its weight files' digests and its configurations': the same on
+  // every Mac that holds the same model, wherever it lies. The record names the
+  // Hub's small files by another digest than a local copy's (install/assembly.py
+  // _digest), so these are read.
+  std::string contentIdentity;
   // The target's RoPE scaling (servedFor), which stretches the window
   // capabilities states beyond the layout's native one.
   RopeScaling ropeScaling;
@@ -121,6 +126,11 @@ struct ModelDescriptor final {
   // The KV formats its starts take (QwenTargetDimensions::kvFormats).
   [[nodiscard]] kv::Formats kvFormats() const noexcept {
     return std::visit([](const auto &layout) { return layout.kvFormats; }, target);
+  }
+  // Whether this Mac holds a run of the target's layers, the rest another Mac's
+  // (heldBy).
+  [[nodiscard]] bool split() const noexcept {
+    return std::visit([](const auto &layout) { return layout.heldLayers() != layout.layers; }, target);
   }
   [[nodiscard]] bool valid() const noexcept;
 };
@@ -160,6 +170,12 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model` as a Mac of a layer split holds it: the trunk's layers
+// [first, end), a head's from its first one on or a stage's through its last,
+// whose images alone it loads and whose KV and state its layouts are.
+// std::invalid_argument for any other run, one that parts the head from a
+// layer that reads the prompt's tokens, or a target that does not split.
+[[nodiscard]] ModelDescriptor heldBy(ModelDescriptor model, uint32_t first, uint32_t end);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

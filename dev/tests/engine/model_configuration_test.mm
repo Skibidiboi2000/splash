@@ -236,6 +236,29 @@ void testFamilies(const std::filesystem::path &fixtures) {
               inspect(dense.with(&SourceModel::record, "community/fine-tune", "community/other"))
                       .sourceIdentity != denseDescriptor.sourceIdentity,
           "the sources' identity is not the digest of the record naming them");
+  // The weights' own identity is the same whatever they are called and however
+  // the other files' digests were made, and another's with another weight file.
+  const auto holding = [&](std::string_view name, std::string_view digest, std::string_view config) {
+    return inspect(dense.with(&SourceModel::record, R"("version":1)",
+                              R"("version":1,"files":{"target/)" + std::string(name) + R"(":{"digest":")" +
+                                  std::string(digest) + R"("},"draft/b.safetensors":{"digest":"d"},"config.json":{"digest":")" +
+                                  std::string(config) + R"("}})"))
+        .contentIdentity;
+  };
+  require(denseDescriptor.contentIdentity.empty() && holding("a.gguf", "x", "1").size() == 64 &&
+              holding("a.gguf", "x", "1") == holding("z.gguf", "x", "2") &&
+              holding("a.gguf", "x", "1") != holding("a.gguf", "y", "1"),
+          "the weights' identity follows their names, or not what they hold");
+  // The configurations' own bytes count: a layer scales by them.
+  const SourceModel recorded = dense.with(&SourceModel::record, R"("version":1)", R"("version":1,"files":{})");
+  const auto adapted = [&](std::string_view alpha) {
+    return inspect(recorded, R"({"peft_type":"LORA","r":8,"lora_alpha":)" + std::string(alpha) +
+                                 R"(,"target_modules":["gate_proj"]})")
+        .contentIdentity;
+  };
+  require(inspect(recorded).contentIdentity != inspect(recorded.with(&SourceModel::config, "{", "{ ")).contentIdentity &&
+              adapted("16") == adapted("16") && adapted("16") != adapted("32"),
+          "the model's identity leaves a configuration out");
   require(inspect(dense.with(&SourceModel::record, R"("none")", R"("safetensors")")).visionSource ==
               model::VisionSource::Safetensors,
           "an MLX Qwen3.8-27B with its vision tower made another descriptor");
@@ -1502,6 +1525,40 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
 
 } // namespace
 
+// A split's Macs (heldBy): each runs the model of its own layers, whose KV and
+// state are parts of the whole's; no Mac runs a middle of the trunk, a stage the
+// layers that read a prompt's tokens, or a family that does not split any run.
+void testHeldBy(const std::filesystem::path &fixtures) {
+  const model::ModelDescriptor whole = inspect(SourceModel{
+      R"({"version":1,"model":"community/qwen4","target_format":"mlx-affine","vision_format":"none"})",
+      text(fixtures / "qwen4-35b-a3b" / "mlx-config.json"),
+      text(fixtures / "qwen4-35b-a3b" / "draft" / "config.json")});
+  const model::ModelDescriptor head = model::heldBy(whole, 0, 13), stage = model::heldBy(whole, 13, 40);
+  require(!whole.split() && head.split() && stage.split() && head.valid() && stage.valid() &&
+              head.targetKvLayout.attentionLayers == 3 && stage.targetKvLayout.attentionLayers == 7 &&
+              whole.targetKvLayout.attentionLayers == 10 && head.stateLayout.target.layers == 10 &&
+              stage.stateLayout.target.layers == 20 &&
+              head.stateLayout.target.auxiliaryBytes + stage.stateLayout.target.auxiliaryBytes ==
+                  whole.stateLayout.target.auxiliaryBytes &&
+              head.draft == whole.draft && head.sourceIdentity == whole.sourceIdentity,
+          "a split's Macs do not hold the parts of the model");
+  const uint32_t ple = std::get<model::Qwen4ExpLayout>(whole.target).pleLayer;
+  require(model::heldBy(whole, 0, 4).valid() && model::heldBy(whole, 4, 40).valid(),
+          "a head that ends with its first attention layer was refused");
+  for (const auto &[first, end, error] : std::initializer_list<std::tuple<uint32_t, uint32_t, std::string_view>>{
+           {0, 41, "holds the first of the 40 layers or the last of them"},
+           {20, 20, "holds the first of the 40 layers or the last of them"},
+           {13, 39, "holds the first of the 40 layers or the last of them"},
+           {40, 0, "holds the first of the 40 layers or the last of them"},
+           {0, 3, "holds an attention layer, one of every 4 layers"},
+           {0, ple, "which reads the prompt's tokens"},
+           {ple, 40, "which reads the prompt's tokens"}})
+    rejects([&] { static_cast<void>(model::heldBy(whole, first, end)); }, error,
+            "a run of layers " + std::to_string(first) + " to " + std::to_string(end) + " was held");
+  rejects([&] { static_cast<void>(model::heldBy(inspect(mlxModel(fixtures, "qwen3.8-27b")), 0, 32)); },
+          "Qwen3.8-27B does not split across Macs", "a family that does not split was split");
+}
+
 // A family served for a context past its 262,144-token window takes YaRN by
 // the context over the native window (servedFor), the factor Qwen gives for
 // a context, and that context as its window, up to the 1,010,000 tokens Qwen
@@ -2457,6 +2514,7 @@ int main(int argc, char **argv) {
     testPrunedExperts(argv[1]);
     testConfigurationCheck(argv[1]);
     testYarn(argv[1]);
+    testHeldBy(argv[1]);
     testRotaryFrequencies();
     testFlint(argv[1]);
     testInkling2(argv[1]);

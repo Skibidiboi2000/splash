@@ -1612,6 +1612,33 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
+ModelDescriptor heldBy(ModelDescriptor model, uint32_t first, uint32_t end) {
+  if (model.loopAdapter) throw std::invalid_argument("a looped target does not split across Macs");
+  std::visit(
+      [&](auto &layout) {
+        if (!std::decay_t<decltype(layout)>::splitsAcrossMacs)
+          throw std::invalid_argument(std::string(layout.family) + " does not split across Macs");
+        if (first >= end || end > layout.layers || (first && end != layout.layers))
+          throw std::invalid_argument("a split's Mac holds the first of the " + std::to_string(layout.layers) +
+                                      " layers or the last of them, not " + std::to_string(first) + " to " +
+                                      std::to_string(end));
+        // The PLE block reads the prompt's tokens, which a stage has none of.
+        if (layout.pleNgram && (first ? first : end) <= layout.pleLayer)
+          throw std::invalid_argument("a split's head holds the layers through " + std::to_string(layout.pleLayer) +
+                                      ", which reads the prompt's tokens");
+        layout.splitLo = first;
+        layout.splitHi = end;
+        if (!layout.heldAttentionLayers())
+          throw std::invalid_argument("each of a split's Macs holds an attention layer, one of every " +
+                                      std::to_string(layout.fullAttentionPeriod) + " layers");
+        model.targetKvLayout = layout.kvLayout();
+        model.stateLayout.target = layout.gdnStateLayout();
+      },
+      model.target);
+  if (!model.valid()) throw std::invalid_argument("the split's run of layers is invalid");
+  return model;
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);
@@ -1809,7 +1836,8 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     std::string name = requireString(record, @"model", "model name");
     const std::string targetFormat = requireString(record, @"target_format", "target format");
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
-    NSDictionary *config = readObject(root / "config.json", "upstream model config");
+    std::string configIdentity;
+    NSDictionary *config = readObject(root / "config.json", "upstream model config", &configIdentity);
     // Every family decodes with its DFlash2 draft, in draft/.
     if (!std::filesystem::exists(root / "draft"))
       throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
@@ -1828,7 +1856,19 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       // none (QwenTargetDimensions::loraAdapters).
       if (!std::visit([](const auto &layout) { return layout.loraAdapters; }, result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
-      result.lora = loraAdapterLayout(root / "lora");
+      std::string loraIdentity;
+      result.lora = describeLoraAdapter(readObject(root / "lora" / "adapter_config.json", "LoRA adapter config", &loraIdentity));
+      configIdentity += loraIdentity;
+    }
+    if (NSDictionary *files = record[@"files"]; [files isKindOfClass:NSDictionary.class]) {
+      std::vector<std::string> digests{configIdentity};
+      for (NSString *file in files)
+        if ([file.pathExtension isEqual:@"gguf"] || [file.pathExtension isEqual:@"safetensors"])
+          digests.emplace_back([[NSString stringWithFormat:@"%@", files[file][@"digest"]] UTF8String]);
+      std::ranges::sort(digests);
+      std::string contents;
+      for (const std::string &digest : digests) contents += digest + "\n";
+      result.contentIdentity = weightDigest(contents);
     }
     return result;
   }

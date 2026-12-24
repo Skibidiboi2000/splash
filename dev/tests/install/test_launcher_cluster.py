@@ -15,94 +15,78 @@ class ClusterFlagsTests(unittest.TestCase):
                 "serve",
                 "--model",
                 "owner/repo",
-                "--private",
+                "--advertise",
                 "--peer",
                 "10.0.0.2",
                 "--peer",
                 "10.0.0.3:9000",
-                "--local",
                 "--cluster-route",
             ]
         )
-        self.assertTrue(args.private)
+        self.assertTrue(args.advertise)
         self.assertEqual(args.peer, ["10.0.0.2", "10.0.0.3:9000"])
-        self.assertTrue(args.local)
         self.assertTrue(args.cluster_route)
 
     def test_cluster_flags_default_off(self):
         args = launcher.parse_args(["serve", "--model", "owner/repo"])
-        self.assertFalse(args.private)
+        self.assertFalse(args.advertise)
         self.assertEqual(args.peer, [])
-        self.assertFalse(args.local)
         self.assertFalse(args.cluster_route)
 
     def test_server_command_line_carries_cluster_flags(self):
         args = launcher.parse_args(
-            ["serve", "--model", "owner/repo", "--private", "--peer", "10.0.0.2"]
-        )
-        command, _ = launcher._server(
-            args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
-        )
-        self.assertIn("--private", command)
-        self.assertIn("--peer=10.0.0.2", command)
-
-    def test_stage_command_parses(self):
-        args = launcher.parse_args(
             [
-                "stage",
-                "--model",
-                "owner/repo",
-                "--layers",
-                "10-30",
-                "--stage-port",
-                "9331",
-                "--mem-budget",
-                "24G",
+                *("serve", "--model", "owner/repo", "--advertise"),
+                *("--cluster-route", "--peer", "10.0.0.2"),
             ]
         )
-        self.assertEqual(args.command, "stage")
-        self.assertEqual(args.split_layers, "10-30")
-        self.assertEqual(args.stage_port, 9331)
-        self.assertEqual(args.mem_budget, 24 * 1024**3)
-
-    def test_stage_command_line_carries_the_split(self):
-        args = launcher.parse_args(
-            ["stage", "--model", "owner/repo", "--layers", "10-30"]
-        )
         command, _ = launcher._server(
             args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
         )
-        self.assertIn("--split-layers=10-30", command)
-        # The server starts the stage's listener only for --stage.
-        self.assertIn(f"--stage=0.0.0.0:{launcher.STAGE_PORT}", command)
+        for flag in ("--advertise", "--cluster-route", "--peer=10.0.0.2"):
+            self.assertIn(flag, command)
 
-    def test_stage_command_line_carries_its_stage_port(self):
-        args = launcher.parse_args(
-            ["stage", "--model", "owner/repo", "--stage-port", "9331"]
-        )
-        command, _ = launcher._server(
-            args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
-        )
-        self.assertIn("--stage=0.0.0.0:9331", command)
+    def test_cluster_flags_that_would_do_nothing_are_refused(self):
+        for arguments in (
+            ["serve", "--peer", "10.0.0.2"],
+            ["serve", "--cluster-route", "--peer", "10.0.0.2:99999"],
+            ["serve", "--cluster-route", "--peer", ""],
+            ["stage", "--", "--anything"],
+        ):
+            command, *rest = arguments
+            with (
+                self.subTest(arguments=arguments),
+                mock.patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                launcher.parse_args([command, "--model", "owner/repo", *rest])
 
-    def test_serve_split_flags(self):
-        args = launcher.parse_args(
-            [
-                "serve",
-                "--model",
-                "owner/repo",
-                "--split",
-                "10.55.0.2:9330",
-                "--split",
-                "10.55.0.3:9330",
-            ]
-        )
-        self.assertEqual(args.split, ["10.55.0.2:9330", "10.55.0.3:9330"])
-        command, _ = launcher._server(
-            args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
-        )
-        self.assertIn("--split=10.55.0.2:9330", command)
-        self.assertIn("--split=10.55.0.3:9330", command)
+    def test_a_stage_never_routes(self):
+        for command, routes in (("serve", True), ("stage", False)):
+            args = launcher.parse_args(
+                [command, "--model", "owner/repo", "--cluster-route"]
+            )
+            self.assertIs(args.cluster_route, routes)
+
+    def test_a_stage_starts_the_same_server_as_its_head(self):
+        for arguments, expected in (
+            (["stage", "--layers", "10-30"], ["--stage", "--split-layers=10-30"]),
+            (
+                ["stage", "--stage-port", "9331", "--max-memory", "24G"],
+                ["--stage", "--stage-port=9331", f"--max-memory={24 * 1024**3}"],
+            ),
+            (["serve", "--split", "10.55.0.2:9330"], ["--split=10.55.0.2:9330"]),
+        ):
+            args = launcher.parse_args([*arguments, "--model", "owner/repo"])
+            command, _ = launcher._server(
+                args, launcher.paths.ROOT, launcher.paths.RUNTIME / "r.json"
+            )
+            for argument in expected:
+                self.assertIn(argument, command)
+            # A stage's head reaches it from another Mac.
+            self.assertEqual(
+                "--host=0.0.0.0" in command, arguments[0] == "stage", command
+            )
 
     def test_cluster_subcommand_parses(self):
         args = launcher.parse_args(["cluster", "--json", "--peer", "10.0.0.2"])

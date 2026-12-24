@@ -497,7 +497,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 self.assert_fatal_event(p.IssueCode.INVALID_COUNT, event)
         self.assert_fatal_event(
             p.IssueCode.INVALID_ENUM_VALUE,
-            p.StartFailedEvent(9, p.ShortfallBound.DISK, 0, 0, 0, b""),
+            p.StartFailedEvent(10, p.ShortfallBound.DISK, 0, 0, 0, b""),
         )
         self.assert_fatal_event(
             p.IssueCode.INVALID_ENUM_VALUE,

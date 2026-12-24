@@ -1,5 +1,6 @@
 import signal
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -41,6 +42,26 @@ class ThresholdTests(unittest.TestCase):
 
 
 class RestartPolicyTests(unittest.TestCase):
+    def test_a_stage_that_went_away_is_waited_for_without_end(self):
+        """A split's stage that is off, starts slowly or loses its cable neither
+        stops the relaunches nor hides an engine that fails by itself."""
+        policy = supervision.RestartPolicy()
+        lost = supervision.EngineFailure(supervision.STAGE_LOST, "gone", 30.0)
+        away = start_failure(wire.StartFailureKind.STAGE)
+        delays = [policy.after(failure) for failure in (lost, away) * 20]
+        self.assertEqual(delays[:6], [0.0, 5.0, 10.0, 20.0, 40.0, 60.0])
+        self.assertEqual(set(delays[6:]), {60.0})
+        crash = supervision.EngineFailure("engine_unhealthy", "crashed", 1.0)
+        self.assertEqual([policy.after(crash) for _ in range(6)], [60.0] * 5 + [None])
+        # It is the engine's word for it.
+        engine = Path(supervision.__file__).parents[1] / "runtime/engine"
+        self.assertIn(
+            f'engineError("{supervision.STAGE_LOST}"',
+            (engine / "NativeRuntime.cpp").read_text(),
+        )
+        # No request did it, however the engine that said so exited.
+        self.assertFalse(supervision.request_caused(supervision.STAGE_LOST, 70))
+
     def test_the_sixth_short_lived_failure_in_a_row_stops(self):
         """Short-lived failures in a row double the backoff, and the sixth,
         whose wait would have reached the 60 s cap, stops the relaunches

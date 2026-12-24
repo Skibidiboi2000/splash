@@ -40,6 +40,17 @@ reportForResourceFailure(const RuntimeResourcesError &error) {
   return report;
 }
 
+// Whether a split's stage went away, which fails whatever runs then.
+bool stageLost(model::RuntimeModel &runtime) {
+  try {
+    runtime.checkHealth();
+  } catch (const model::SplitStageLost &) {
+    return true;
+  } catch (...) {
+  }
+  return false;
+}
+
 [[noreturn]] void fail(RuntimeBootstrapReport report,
                        RuntimeBootstrapStage stage, std::string message) {
   report.stage = stage;
@@ -150,6 +161,8 @@ protocol::StartFailedEvent startFailedEvent(const RuntimeBootstrapReport &report
   else if (report.shortfall)
     // A context refusal names the context its plan holds, at least one token.
     kind = report.shortfall->planContextTokens ? Kind::ContextBudget : Kind::MemoryBudget;
+  else if (report.resourceFailure == RuntimeResourceFailure::Stage)
+    kind = Kind::Stage;
   else if (report.resourceFailure == RuntimeResourceFailure::HostCapacity)
     kind = Kind::HostMemory;
   else if (report.resourceFailure == RuntimeResourceFailure::DriverAllocation)
@@ -252,25 +265,14 @@ void ServingRuntime::sampleThermalState() {
 RuntimeBootstrapReport ServingRuntime::requireWarmup(
     const EngineMemoryPlan &memoryPlan, std::span<const uint32_t> prefillRowClasses,
     model::RuntimeModel &modelRuntime, KvPool &kvPool, WarmupProgress progress,
-    ActualMemoryReporter memoryReporter, const std::function<uint32_t(double)> &setUp, bool stage, bool split) {
+    ActualMemoryReporter memoryReporter, const std::function<uint32_t(double)> &setUp, bool stage) {
   RuntimeBootstrapReport report = reportForPlan(memoryPlan);
-  // A stage of a split runs no warmup of its own: its passes are its head's
-  // rows, which no warmup request has. Its first pass creates its kernels. Its
-  // Neural Engine split takes the GPU time of a pass of the most rows.
-  if (stage) {
-    if (setUp) {
-      const model::WarmupStepResult most = modelRuntime.warmupPrefill(model::ExecutionLimits::prefillTokenBudget);
-      if (const uint32_t rows = setUp(1000.0 * most.wallSeconds)) static_cast<void>(modelRuntime.warmupPrefill(rows));
-    }
-    report.stage = RuntimeBootstrapStage::Ready;
-    report.message = "a stage of a split warms up on its head's passes";
-    return report;
-  }
   // Its steps: the prefill of the most rows, one of each row class, each
   // decode width, the state restore and, where given, the split's set-up,
   // each counted done as it ends.
-  protocol::WarmingEvent warming{.steps = static_cast<uint32_t>(prefillRowClasses.size()) +
-                                          memoryPlan.breakdown().maximumBatchWidth + 2 + (setUp ? 1 : 0)};
+  const uint32_t widths = stage ? 0 : memoryPlan.breakdown().maximumBatchWidth;
+  protocol::WarmingEvent warming{.steps = static_cast<uint32_t>(prefillRowClasses.size()) + widths +
+                                          (stage ? 1 : 2) + (setUp ? 1 : 0)};
   progress(warming);
   const auto ended = [&] {
     ++warming.stepsDone;
@@ -295,6 +297,7 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       report.commandOutOfMemory = error.outOfMemory();
       fail(report, stage, name + " threw: " + error.what());
     } catch (const std::exception &error) {
+      if (stageLost(modelRuntime)) report.resourceFailure = RuntimeResourceFailure::Stage;
       fail(report, stage, name + " threw: " + error.what());
     } catch (...) {
       fail(report, stage, name + " threw an unknown exception");
@@ -337,14 +340,8 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     // limit: the engine still admits lanes dynamically.
     const EngineMemoryPlan::Warmup fits = memoryPlan.warmup(kvPool.runwayPages());
     const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(budget.maximumBatchWidth);
-    for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
+    for (uint32_t width = 1; width <= widths; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
-      if (split && width > 1) {
-        // A split serves one request at a time: its passes are one lane's, so
-        // wider batches are not warmed.
-        ended();
-        continue;
-      }
       if (width > fits.decodeWidth ||
           (width > 1 && report.warmup.decodeBatches[width - 2] ==
                             WarmupStepStatus::MemoryLimited))
@@ -369,7 +366,9 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
         logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
       }
     }
-    if (fits.restore) {
+    if (stage) {
+      // Its states follow its head's (StageState).
+    } else if (fits.restore) {
       run(RuntimeBootstrapStage::CompositeStateRestore, report.warmup.compositeStateRestore,
           [&] { return modelRuntime.warmupCompositeStateRestore(); }, true);
     } else {
@@ -588,8 +587,10 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       loopPointer->refreshCommandLimits();
       return resourcesPointer->aneFfnMinimumRows();
     };
+  const bool stage = config.resources.model.split() && config.resources.splitPeer.empty();
   RuntimeBootstrapReport report = requireWarmup(
-      resources->memoryPlan(), modelRuntime->prefillRowClasses(), *modelRuntime, resources->kvPool(),
+      resources->memoryPlan(), stage ? std::vector<uint32_t>{} : modelRuntime->prefillRowClasses(), *modelRuntime,
+      resources->kvPool(),
       [loopPointer](const protocol::WarmingEvent &event) { loopPointer->announceWarming(event); },
       [resourcesPointer, modelPointer] {
         // Audit every attempted warmup before reclaiming idle buffers.
@@ -615,8 +616,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         }
         return report;
       },
-      aneFfn, config.resources.splitLo > 0,
-      config.resources.splitLo > 0 || config.resources.splitHi > 0);
+      aneFfn, stage);
   // The precision the runtime runs at, once warmup has planned every class of
   // chunk and step: how the target's 16-bit projections loaded, then its KV
   // cache, cached states and activations.

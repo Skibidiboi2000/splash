@@ -26,36 +26,6 @@ def peer(**kw):
     return PeerInfo(**base)
 
 
-class PairingTests(unittest.TestCase):
-    def test_pick_pair_takes_the_earliest_streaming_peer_within_the_round_trip(self):
-        peers = [
-            peer(whole=False, model="m:4bit", rtt_ms=30, id="far", since=0),
-            peer(whole=False, model="m:4bit", rtt_ms=2, id="later", since=5),
-            peer(whole=False, model="m:4bit", rtt_ms=2, id="first", since=1),
-        ]
-        self.assertEqual(cluster.pick_pair(peers, "m:4bit").since, 1)
-
-    def test_pick_pair_skips_a_peer_that_is_no_pair(self):
-        peers = [
-            peer(whole=True, id="whole"),
-            peer(whole=False, routes_to="x", id="routes"),
-            peer(whole=False, stage_port=9330, id="stage"),
-            peer(whole=False, model="other:4bit", id="other"),
-            peer(whole=False, rtt_ms=40, id="slow"),
-        ]
-        self.assertIsNone(cluster.pick_pair(peers, "m:4bit"))
-
-    def test_pick_head_for_stage_skips_a_head_that_is_not_streamed_alone(self):
-        peers = [
-            peer(whole=True, id="whole", since=1),
-            peer(whole=False, routes_to="x", id="routes", since=2),
-            peer(whole=False, rtt_ms=3, since=9, id="head"),
-        ]
-        self.assertEqual(
-            cluster.pick_head_for_stage(peers, "qwen3.8-flash-next:4bit").since, 9
-        )
-
-
 class TxtTests(unittest.TestCase):
     def test_txt_round_trips_the_short_fields(self):
         m = peer(model="qwen3.8-27b:4bit", whole=False, tok_s=61.0, ram_gb=64)
@@ -118,6 +88,10 @@ class JsonTests(unittest.TestCase):
         self.assertEqual(m.ram_gb, 0.0)
         self.assertEqual(m.since, 0.0)
 
+    def test_text_that_would_steer_a_terminal_is_dropped(self):
+        peer = cluster.from_json({"proto": 1, "name": "\x1b[2J", "model": "a/b"})
+        self.assertEqual((peer.name, peer.model), ("", "a/b"))
+
     def test_parse_cluster_refuses_oversized_deep_and_non_json_bodies(self):
         self.assertIsNone(cluster.parse_cluster(b"[" * 20 + b"]" * 20))
         self.assertIsNone(cluster.parse_cluster(b"not json"))
@@ -145,27 +119,20 @@ class ModelNameTests(unittest.TestCase):
 
 
 class PickServerTests(unittest.TestCase):
-    def test_runs_whole_here_never_routes(self):
-        self.assertIsNone(
-            cluster.pick_server([peer()], "qwen3.8-flash-next:4bit", True)
-        )
-
     def test_picks_same_variant_then_lowest_rtt_then_fastest(self):
         a = peer(id="a", rtt_ms=5.0, tok_s=90)
         b = peer(id="b", rtt_ms=2.0, tok_s=50)
-        self.assertEqual(
-            cluster.pick_server([a, b], "qwen3.8-flash-next:4bit", False).id, "b"
-        )
+        self.assertEqual(cluster.pick_server([a, b], "qwen3.8-flash-next:4bit").id, "b")
         c = peer(id="c", rtt_ms=2.0, tok_s=70)
         self.assertEqual(
-            cluster.pick_server([a, b, c], "qwen3.8-flash-next:4bit", False).id, "c"
+            cluster.pick_server([a, b, c], "qwen3.8-flash-next:4bit").id, "c"
         )
 
     def test_prefers_same_variant_over_more_precise_other_variant(self):
         same = peer(id="same", model="qwen3.8-flash-next:4bit", rtt_ms=9.0)
         precise = peer(id="precise", model="qwen3.8-flash-next:bf16", rtt_ms=1.0)
         self.assertEqual(
-            cluster.pick_server([precise, same], "qwen3.8-flash-next:4bit", False).id,
+            cluster.pick_server([precise, same], "qwen3.8-flash-next:4bit").id,
             "same",
         )
 
@@ -183,14 +150,14 @@ class PickServerTests(unittest.TestCase):
             peer(id="stage", stage_port=9330),
         ):
             self.assertEqual(
-                cluster.pick_server([bad, good], "qwen3.8-flash-next:4bit", False).id,
+                cluster.pick_server([bad, good], "qwen3.8-flash-next:4bit").id,
                 "good",
                 bad.id,
             )
 
     def test_no_peer_returns_none(self):
-        self.assertIsNone(cluster.pick_server([], "qwen3.8-flash-next:4bit", False))
-        self.assertIsNone(cluster.pick_server([peer()], "", False))
+        self.assertIsNone(cluster.pick_server([], "qwen3.8-flash-next:4bit"))
+        self.assertIsNone(cluster.pick_server([peer()], ""))
 
 
 class TextTests(unittest.TestCase):

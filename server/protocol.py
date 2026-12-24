@@ -655,6 +655,8 @@ class StartFailureKind(IntEnum):
     # A start command failed for want of GPU memory: another process holds
     # what the model's commands need; a retry would take it from that process.
     COMMAND_MEMORY = 8
+    # A split's stage, another Mac, cannot be reached or went away.
+    STAGE = 9
 
 
 # What bounds a shortfall: the Metal budget the Mac gives, the one

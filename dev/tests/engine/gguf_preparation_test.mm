@@ -91,12 +91,10 @@ std::vector<uint8_t> slice(const std::vector<uint8_t> &bytes, uint64_t offset, u
 void loadImages(MetalBackend &backend, model::WeightImages &images, const std::filesystem::path &path,
                 const model::QwenTargetDimensions &geometry,
                 model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0) {
-  const model::GgufTargetPlan plan{
-      .layerImages = geometry.layers,
-      .firstMoeLayer = geometry.leadingDenseLayers,
-      .images = [&](const model::GgufFile &file, model::gguf::PlanOptions options) {
-        return model::gguf::planImages(file, architecture(geometry), geometry, options);
-      }};
+  const model::GgufTargetPlan plan{geometry.layers, geometry.leadingDenseLayers,
+                                   [&](const model::GgufFile &file, model::gguf::PlanOptions options) {
+                                     return model::gguf::planImages(file, architecture(geometry), geometry, options);
+                                   }};
   model::GgufTargetLoader loader(backend, images, {path}, plan, {}, {}, weights);
   for (uint32_t layer = 0; layer < geometry.layers; ++layer) static_cast<void>(loader.layer(layer));
   static_cast<void>(loader.head());

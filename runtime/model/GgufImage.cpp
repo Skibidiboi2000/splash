@@ -131,15 +131,10 @@ public:
   void read(const GgufTensor &tensor) { read_.insert(tensor.name); }
   // Adds every tensor of `file` the plan did not read, but those of the
   // `extraBlocks` multi-token prediction blocks after the target's `layers`
-  // (nextn_predict_layers), which the target does not run, and those of the
-  // layers outside [heldLo, heldHi), which this Mac does not hold (a split's
-  // run; every layer for a Mac that runs alone).
-  void addUnread(const GgufFile &file, uint32_t layers, uint64_t extraBlocks, uint32_t heldLo = 0,
-                 uint32_t heldHi = 0) {
-    if (heldHi == 0) heldHi = layers;
+  // (nextn_predict_layers), which the target does not run.
+  void addUnread(const GgufFile &file, uint32_t layers, uint64_t extraBlocks) {
     for (const GgufTensor &tensor : file.tensors())
-      if (!read_.contains(tensor.name) && !inBlocks(tensor.name, layers, layers + extraBlocks) &&
-          !(inBlocks(tensor.name, 0, layers) && !inBlocks(tensor.name, heldLo, heldHi)))
+      if (!read_.contains(tensor.name) && !inBlocks(tensor.name, layers, layers + extraBlocks))
         add(tensor.name, "unused");
   }
   // A tensor's fault counts once, however many times the plan reads it (the
@@ -944,8 +939,7 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   tables(problems, images);
   const GgufMetadata &metadata = file.metadata();
   problems.addUnread(file, layerImages,
-                     metadata.unsignedValue(metadata.architecture() + ".nextn_predict_layers").value_or(0),
-                     g.heldLo(), g.heldHi());
+                     metadata.unsignedValue(metadata.architecture() + ".nextn_predict_layers").value_or(0));
   if (!problems.empty()) throw GgufError(problems.refusal());
   return images;
 }
@@ -1309,10 +1303,6 @@ void ImageBuilder::expertScales(uint64_t experts, const std::array<ExpertScales,
 }
 
 Image ImageBuilder::finish() {
-  // The descriptors' bytes, in plan order, for a reader of the reserved image.
-  for (const Fill &fill : image_.fills)
-    if (fill.bytes.size() == GgufTensorDescriptor::kBytes)
-      image_.descriptors.insert(image_.descriptors.end(), fill.bytes.begin(), fill.bytes.end());
   image_.bytes = alignWeightOffset(cursor_);
   image_.residentBytes = alignWeightOffset(residentCursor_);
   return std::move(image_);
@@ -1422,6 +1412,14 @@ std::vector<Image> planImages(const GgufFile &file, std::string_view architectur
   std::vector<Image> images = withFamily(
       architecture, [&](auto family) { return familyImages<decltype(family)>(file, geometry, options); });
   if (file.rotation()) requireRotation(file, geometry, images);
+  return images;
+}
+
+std::vector<Image> heldImages(std::vector<Image> images, const QwenTargetDimensions &geometry) {
+  const auto layers = images.begin();
+  if (geometry.heldLo()) images.erase(layers + geometry.layers, images.end());
+  images.erase(layers + geometry.heldHi(), layers + geometry.layers);
+  images.erase(layers, layers + geometry.heldLo());
   return images;
 }
 

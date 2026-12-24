@@ -1,14 +1,21 @@
 import json
 import threading
 import time
-from types import SimpleNamespace
 from unittest import mock
 
 from dev.tests.native_peer import status_event
-from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, Plan
-from server import cluster, stage_server
+from dev.tests.server_fixtures import (
+    FakeRuntime,
+    HarnessTestCase,
+    Plan,
+    anthropic_body,
+    chat_body,
+    responses_body,
+)
+from server import cluster
 from server import router as router_mod
 from server import server as api
+from server.errors import QUARANTINED
 
 
 class _Fixed:
@@ -21,7 +28,7 @@ class _Fixed:
 
 class ClusterRouteTests(HarnessTestCase):
     def test_get_cluster_describes_this_server(self):
-        harness = self.harness()
+        harness = self.harness(advertise=True)
         status, ctype, payload = harness.request("GET", "/cluster")
         self.assertEqual(status, 200)
         body = json.loads(payload)
@@ -32,12 +39,12 @@ class ClusterRouteTests(HarnessTestCase):
         self.assertTrue(body["whole"])
 
     def test_get_cluster_is_public_without_api_key(self):
-        harness = self.harness(api_key="secret")
+        harness = self.harness(api_key="secret", advertise=True)
         status, _, payload = harness.request("GET", "/cluster")
         self.assertEqual(status, 200, payload)
 
-    def test_private_server_does_not_answer_cluster(self):
-        harness = self.harness(private=True)
+    def test_a_server_not_asked_to_advertise_does_not_answer_cluster(self):
+        harness = self.harness()
         status, _, _ = harness.request("GET", "/cluster")
         self.assertEqual(status, 404)
 
@@ -48,7 +55,7 @@ class ClusterRouteTests(HarnessTestCase):
         self.assertIn("cluster", json.loads(payload))
 
     def test_cluster_parses_back_with_parse_cluster(self):
-        harness = self.harness()
+        harness = self.harness(advertise=True)
         _, _, payload = harness.request("GET", "/cluster")
         parsed = cluster.parse_cluster(payload)
         self.assertIsNotNone(parsed)
@@ -59,7 +66,7 @@ class ClusterRouteTests(HarnessTestCase):
         runtime.status_event = status_event(
             streamed_experts={"shrinks": 0, "regrows": 0}
         )
-        harness = self.harness(runtime)
+        harness = self.harness(runtime, advertise=True)
         status, _, payload = harness.request("GET", "/cluster")
         self.assertEqual(status, 200)
         self.assertIs(json.loads(payload)["whole"], False)
@@ -75,9 +82,9 @@ class ClusterRouteTests(HarnessTestCase):
             tok_s=42.0,
             rtt_ms=1.0,
         )
-        router = router_mod.Router(_Fixed([info]), "test-model", False)
+        router = router_mod.Router(_Fixed([info]), "test-model")
         self.addCleanup(router.close)
-        harness = self.harness(router=router)
+        harness = self.harness(router=router, advertise=True)
         # The last peer is picked by the forwarding of a request; /cluster
         # reports this Mac's own record as routed once one is.
         router.peer()
@@ -89,18 +96,23 @@ class ClusterRouteTests(HarnessTestCase):
 
 
 class AdvertisesTests(HarnessTestCase):
-    def test_advertises_only_on_a_reachable_address(self):
-        for host, private, expected in (
-            ("127.0.0.1", False, False),
-            ("localhost", False, False),
-            ("::1", False, False),
-            ("unix:/tmp/s", False, False),
-            ("0.0.0.0", False, True),
-            ("192.168.1.5", False, True),
-            ("0.0.0.0", True, False),
+    def test_other_macs_hear_of_a_server_that_asks_and_is_reachable(self):
+        from dev.tests.server_fixtures import main_args
+
+        for host, asked, expected in (
+            ("0.0.0.0", {}, False),
+            ("0.0.0.0", {"advertise": True}, True),
+            ("192.168.1.5", {"advertise": True}, True),
+            ("0.0.0.0", {"stage": True}, True),
+            ("0.0.0.0", {"split": "10.55.0.2:9330"}, True),
+            ("0.0.0.0", {"cluster_route": True}, False),
+            ("127.0.0.1", {"advertise": True}, False),
+            ("localhost", {"advertise": True}, False),
+            ("::1", {"split": "10.55.0.2:9330"}, False),
+            ("unix:/tmp/s", {"advertise": True}, False),
         ):
-            with self.subTest(host=host, private=private):
-                self.assertIs(api._advertises(host, private), expected)
+            with self.subTest(host=host, asked=asked):
+                self.assertIs(api._advertises(main_args(host=host, **asked)), expected)
 
 
 class ClusterStartupTests(HarnessTestCase):
@@ -148,78 +160,35 @@ class ClusterStartupTests(HarnessTestCase):
         self.addCleanup(lambda: router is not None and router.close())
         return advertiser, router, advertiser_type, browser_type
 
-    def test_advertises_on_a_wildcard_address_only(self):
+    def test_bonjour_runs_only_for_a_server_that_advertises(self):
         from dev.tests.server_fixtures import main_args
 
-        for host, private, advertised in (
-            ("0.0.0.0", False, True),
-            ("127.0.0.1", False, False),
-            ("0.0.0.0", True, False),
-        ):
-            with self.subTest(host=host, private=private):
+        for advertise in (True, False):
+            with self.subTest(advertise=advertise):
                 advertiser, _, advertiser_type, _ = self.start(
-                    main_args(host=host, private=private), self.server()
+                    main_args(host="0.0.0.0", advertise=advertise), self.server()
                 )
-                self.assertEqual(advertiser_type.called, advertised)
-                self.assertEqual(advertiser is not None, advertised)
+                self.assertEqual(advertiser_type.called, advertise)
+                self.assertEqual(advertiser is not None, advertise)
 
-    def test_routes_to_a_whole_peer_when_not_whole_here(self):
+    def test_routes_only_where_asked_to(self):
         from dev.tests.server_fixtures import main_args
 
-        args = main_args()
-        server = self.server(whole=False)
-        advertiser, router, _, browser_type = self.start(
-            args, server, [self.whole_peer()]
-        )
-        self.assertIsNotNone(router)
-        self.assertIs(server.router, router)
-        browser_type.assert_called_once()
-
-    def test_no_router_when_whole_here(self):
-        from dev.tests.server_fixtures import main_args
-
-        server = self.server(whole=True)
-        _, router, _, browser_type = self.start(
-            main_args(), server, [self.whole_peer()]
-        )
-        self.assertIsNone(router)
-        self.assertIsNone(server.router)
-        browser_type.assert_not_called()
-
-    def test_no_router_for_local_or_private(self):
-        from dev.tests.server_fixtures import main_args
-
-        for flags in ({"local": True}, {"private": True}):
-            with self.subTest(**flags):
-                server = self.server(whole=False)
-                _, router, _, browser_type = self.start(
-                    main_args(**flags), server, [self.whole_peer()]
-                )
-                self.assertIsNone(router)
-                self.assertIsNone(server.router)
-                browser_type.assert_not_called()
-
-    def test_cluster_route_routes_even_when_whole(self):
-        from dev.tests.server_fixtures import main_args
-
-        server = self.server(whole=True)
-        _, router, _, _ = self.start(
-            main_args(cluster_route=True), server, [self.whole_peer()]
-        )
-        self.assertIsNotNone(router)
-
-    def test_no_router_when_no_peer_answers(self):
-        from dev.tests.server_fixtures import main_args
-
-        server = self.server(whole=False)
-        _, router, _, _ = self.start(main_args(), server, [])
-        self.assertIsNone(router)
-        self.assertIsNone(server.router)
+        for whole in (True, False):
+            for asked in (True, False):
+                with self.subTest(whole=whole, asked=asked):
+                    server = self.server(whole=whole)
+                    _, router, _, browser_type = self.start(
+                        main_args(cluster_route=asked), server, [self.whole_peer()]
+                    )
+                    self.assertEqual(router is not None, asked)
+                    self.assertIs(server.router, router)
+                    self.assertEqual(browser_type.called, asked)
 
 
 class ClusterRoutingTests(HarnessTestCase):
     def peer_harness(self, runtime=None):
-        peer = self.harness(runtime)
+        peer = self.harness(runtime, advertise=True)
         _, _, payload = peer.request("GET", "/cluster")
         info = cluster.parse_cluster(payload)
         info.host, info.port = "127.0.0.1", peer.server.server_port
@@ -230,9 +199,7 @@ class ClusterRoutingTests(HarnessTestCase):
         # A peer server (a Harness with FakeRuntime) and a front server whose
         # Router points at the peer's cluster record.
         _, info = self.peer_harness()
-        front = self.harness(
-            router=router_mod.Router(_Fixed([info]), "test-model", False)
-        )
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
         status, ctype, body = front.request(
             "POST",
             "/v1/chat/completions",
@@ -245,8 +212,8 @@ class ClusterRoutingTests(HarnessTestCase):
         self.assertEqual(status, 200, body)
         self.assertIn(b"choices", body)
 
-    def test_forwarding_router_answers_503_when_no_peer(self):
-        front = self.harness(router=router_mod.Router(_Fixed([]), "test-model", False))
+    def test_a_server_that_routes_serves_while_no_peer_answers(self):
+        front = self.harness(router=router_mod.Router(_Fixed([]), "test-model"))
         status, _, body = front.request(
             "POST",
             "/v1/chat/completions",
@@ -255,15 +222,295 @@ class ClusterRoutingTests(HarnessTestCase):
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
-        self.assertEqual(status, 503)
-        self.assertIn(b"test-model", body)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(front.backend.runtime.requests), 1)
+        # No other server routes to it, so that no request is sent around.
+        self.assertFalse(front.server.cluster_info().whole)
+
+    def test_a_peer_that_does_not_serve_a_request_leaves_it_to_this_server(self):
+        # A peer behind another API key, one that is a split's stage, one whose
+        # engine fails, and one that is gone.
+        for answer in (401, 421, 500, 504, None):
+            with self.subTest(answer=answer):
+                peer, info = self.peer_harness()
+                if answer is None:
+                    info.port = 1
+                front = self.harness(
+                    router=router_mod.Router(_Fixed([info]), "test-model")
+                )
+                with mock.patch.object(
+                    front.server.RequestHandlerClass,
+                    "_generate",
+                    autospec=True,
+                    side_effect=self.refusing(peer, answer),
+                ):
+                    status, _, body = front.request(
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "test-model",
+                            "messages": [{"role": "user", "content": "hi"}],
+                        },
+                    )
+                self.assertEqual(status, 200, body)
+                self.assertEqual(len(front.backend.runtime.requests), 1)
+                self.assertEqual(len(peer.backend.runtime.requests), 0)
+                # It is passed over for a while, but where the request alone
+                # ran out of the peer's time.
+                self.assertEqual(front.server.router.peer() is None, answer != 504)
+
+    def refusing(self, peer, status, message="refused"):
+        """The handler's _generate, which on `peer` answers `status`."""
+        generate = peer.server.RequestHandlerClass._generate
+
+        def answer(handler, *arguments):
+            if handler.server is peer.server:
+                raise api.APIError(status, message, "refused")
+            return generate(handler, *arguments)
+
+        return answer
+
+    def test_a_request_the_peer_refuses_is_this_servers_to_judge(self):
+        peer, info = self.peer_harness()
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
+        for body in ({"model": "test-model"}, {"model": "no-such-model"}):
+            status, _, answer = front.request("POST", "/v1/chat/completions", body)
+            self.assertIn(status, (400, 404), answer)
+        self.assertEqual(front.backend.runtime.requests, [])
+        # A prompt past the peer's context fits this server's.
+        with mock.patch.object(
+            front.server.RequestHandlerClass,
+            "_generate",
+            autospec=True,
+            side_effect=self.refusing(peer, 400),
+        ):
+            status, _, answer = front.request(
+                "POST", "/v1/chat/completions", chat_body()
+            )
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(len(front.backend.runtime.requests), 1)
+        # The peer did nothing wrong.
+        self.assertIsNotNone(front.server.router.peer())
+
+    def test_a_request_that_stopped_the_peers_engine_does_not_reach_this_one(self):
+        peer, info = self.peer_harness()
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
+        with mock.patch.object(
+            front.server.RequestHandlerClass,
+            "_generate",
+            autospec=True,
+            side_effect=self.refusing(peer, 400, QUARANTINED),
+        ):
+            for path, body in (
+                ("/v1/chat/completions", chat_body()),
+                ("/v1/messages", anthropic_body()),
+            ):
+                status, _, answer = front.request("POST", path, body)
+                self.assertEqual(status, 400)
+                self.assertIn(QUARANTINED.encode(), answer)
+        self.assertEqual(front.backend.runtime.requests, [])
+
+    def test_this_macs_own_settings_are_never_a_peers(self):
+        _, info = self.peer_harness()
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
+        with mock.patch.object(front.server.router, "forward") as forward:
+            front.request("POST", "/v1/gpu-share", {"percent": 80})
+            front.request("POST", "/v1/memory/release", {})
+            front.request("GET", "/v1/models")
+        forward.assert_not_called()
+
+    def test_a_stream_past_the_request_timeout_says_so_in_each_dialect(self):
+        for path, body, code in (
+            ("/v1/chat/completions", chat_body(stream=True), b"request_timeout"),
+            ("/v1/responses", responses_body(stream=True), b"request_timeout"),
+            ("/v1/messages", anthropic_body(stream=True), b"timed out"),
+        ):
+            with self.subTest(path=path):
+                _, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=60)))
+                router = router_mod.Router(_Fixed([info]), "test-model")
+                self.addCleanup(router.close)
+                front = self.harness(router=router)
+                front.app.request_timeout = 0.5
+                handler = front.server.RequestHandlerClass
+                with mock.patch.object(handler, "abort_connection"):
+                    status, _, answer = front.request("POST", path, body)
+                self.assertEqual(status, 200)
+                self.assertIn(code, answer)
+                self.assertNotIn(b"stopped answering", answer)
+
+    def test_a_keepalive_never_lands_inside_an_event(self):
+        import socket
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def peer():
+            connection, _ = listener.accept()
+            request = b""
+            while not request.endswith(b"}") and (piece := connection.recv(65536)):
+                request += piece
+            connection.sendall(
+                b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {"a":'
+            )
+            time.sleep(0.6)
+            connection.sendall(b"1}\n\n")
+            time.sleep(0.6)
+            connection.close()
+
+        threading.Thread(target=peer, daemon=True).start()
+        _, info = self.peer_harness()
+        info.port = listener.getsockname()[1]
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
+        with mock.patch.object(api, "SSE_KEEPALIVE_SECONDS", 0.2):
+            _, _, answer = front.request(
+                "POST", "/v1/chat/completions", chat_body(stream=True)
+            )
+        self.assertTrue(answer.startswith(b'data: {"a":1}\n\n'), answer)
+        self.assertIn(b": splash-keepalive\n\n", answer)
+
+    def test_a_stream_a_stop_cuts_says_so(self):
+        peer, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=60)))
+        router = router_mod.Router(_Fixed([info]), "test-model")
+        front = self.harness(router=router)
+
+        def stop():
+            while not peer.backend.runtime.requests:
+                time.sleep(0.01)
+            time.sleep(0.2)
+            router.close()
+
+        threading.Thread(target=stop, daemon=True).start()
+        with mock.patch.object(front.server.RequestHandlerClass, "abort_connection"):
+            _, _, answer = front.request(
+                "POST", "/v1/chat/completions", chat_body(stream=True)
+            )
+        self.assertIn(b"server_shutdown", answer)
+
+    def test_a_response_stored_here_is_continued_here(self):
+        peer, info = self.peer_harness()
+        peers = _Fixed([])
+        front = self.harness(router=router_mod.Router(peers, "test-model"))
+        _, _, first = front.request("POST", "/v1/responses", responses_body())
+        stored = json.loads(first)["id"]
+        peers._p.append(info)
+        status, _, body = front.request("GET", f"/v1/responses/{stored}")
+        self.assertEqual(status, 200, body)
+        status, _, body = front.request(
+            "POST", "/v1/responses", responses_body(previous_response_id=stored)
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(front.backend.runtime.requests), 2)
+        self.assertEqual(peer.backend.runtime.requests, [])
+
+    def test_a_peers_malformed_reply_does_not_reach_the_console(self):
+        import socket
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def peer():
+            connection, _ = listener.accept()
+            connection.recv(65536)
+            connection.sendall(b"\x1b]0;pwn\x07\x1b[2J\r\n\r\n")
+            connection.close()
+
+        threading.Thread(target=peer, daemon=True).start()
+        _, info = self.peer_harness()
+        info.port = listener.getsockname()[1]
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
+        with mock.patch.object(api, "print_status") as console:
+            status, _, body = front.request("POST", "/v1/chat/completions", chat_body())
+        self.assertEqual(status, 200, body)
+        (line,) = [c.args[0] for c in console.call_args_list if "Cluster" in c.args[0]]
+        self.assertIn("(BadStatusLine)", line)
+        self.assertTrue(line.isprintable())
+
+    def test_a_relayed_request_is_measured_once(self):
+        def counts(harness):
+            stages = harness.server.status()["latency"]
+            return [stages[stage]["count"] for stage in ("upload", "http_request")]
+
+        for answers in (True, False):
+            with self.subTest(answers=answers):
+                _, info = self.peer_harness()
+                if not answers:
+                    info.port = 1
+                front = self.harness(
+                    router=router_mod.Router(_Fixed([info]), "test-model")
+                )
+                front.request("POST", "/v1/chat/completions", chat_body())
+                deadline = time.monotonic() + 2
+                while counts(front) != [1, 1] and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(counts(front), [1, 1])
+
+    def test_a_stopping_server_lets_a_relayed_request_finish(self):
+        peer, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=0.5)))
+        router = router_mod.Router(_Fixed([info]), "test-model")
+        self.addCleanup(router.close)
+        front = self.harness(router=router)
+        answers = []
+        client = threading.Thread(
+            target=lambda: answers.append(
+                front.request("POST", "/v1/chat/completions", chat_body())
+            )
+        )
+        client.start()
+        deadline = time.monotonic() + 3
+        while not peer.backend.runtime.requests and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stopping = mock.Mock(router=router)
+        stopped = threading.Event()
+        stopping.serve_forever.side_effect = lambda: stopped.wait(5)
+        stopping.shutdown.side_effect = stopped.set
+        api._drain(stopping, front.backend, 5)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(router.drain(0), 0)
+        client.join(3)
+        self.assertEqual(answers[0][0], 200, answers)
+
+    def test_a_server_that_routes_answers_to_its_own_names(self):
+        peer, info = self.peer_harness()
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
+        front.app.model_names = ("alias", "test-model")
+        self.assertEqual(front.request("GET", "/v1/models/alias")[0], 200)
+        status, _, body = front.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "alias", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(peer.backend.runtime.requests), 1)
+
+    def test_a_drain_waits_for_a_relayed_request_and_sends_none_on(self):
+        peer, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=0.5)))
+        router = router_mod.Router(_Fixed([info]), "test-model")
+        self.addCleanup(router.close)
+        front = self.harness(router=router)
+        request = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        answers = []
+        client = threading.Thread(
+            target=lambda: answers.append(
+                front.request("POST", "/v1/chat/completions", request)
+            )
+        )
+        client.start()
+        deadline = time.monotonic() + 3
+        while not peer.backend.runtime.requests and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(router.drain(0), 1)
+        self.assertIsNone(router.peer())
+        self.assertEqual(router.drain(5), 0)
+        client.join(3)
+        self.assertEqual(answers[0][0], 200, answers)
 
     def test_memory_release_stays_local(self):
         # /v1/memory/release is this Mac's, never a peer's.
         peer, info = self.peer_harness()
-        front = self.harness(
-            router=router_mod.Router(_Fixed([info]), "test-model", False)
-        )
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
         status, _, body = front.request("POST", "/v1/memory/release", {})
         # It ran here: the fake engine answers it, not the peer.
         self.assertNotIn(b"choices", body)
@@ -272,9 +519,7 @@ class ClusterRoutingTests(HarnessTestCase):
 
     def test_streaming_request_is_relayed_as_event_stream(self):
         _, info = self.peer_harness()
-        front = self.harness(
-            router=router_mod.Router(_Fixed([info]), "test-model", False)
-        )
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
         status, ctype, body = front.request(
             "POST",
             "/v1/chat/completions",
@@ -291,41 +536,35 @@ class ClusterRoutingTests(HarnessTestCase):
     def test_streaming_disconnect_cancels_the_peer_request(self):
         import http.client
 
-        peer, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=5)))
-        router = router_mod.Router(_Fixed([info]), "test-model", False)
+        # A peer that would generate for a minute after its first token.
+        peer, info = self.peer_harness(FakeRuntime(Plan([[4]], delay=60)))
+        router = router_mod.Router(_Fixed([info]), "test-model")
         self.addCleanup(router.close)
-        with mock.patch.object(router_mod.Forward, "cancel", autospec=True) as cancel:
-            front = self.harness(router=router)
-            connection = http.client.HTTPConnection(
-                "127.0.0.1", front.server.server_port, timeout=3
-            )
-            connection.request(
-                "POST",
-                "/v1/chat/completions",
-                json.dumps(
-                    {
-                        "model": "test-model",
-                        "stream": True,
-                        "messages": [{"role": "user", "content": "hi"}],
-                    }
-                ),
-                {"Content-Type": "application/json"},
-            )
-            response = connection.getresponse()
-            response.read(16)
-            response.close()
-            connection.close()
-            deadline = time.monotonic() + 3
-            while (
-                not (cancel.call_count and peer.backend.runtime.cancel_count)
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.02)
-            # The relay cancels its own request, by its handle. A bound, not
-            # an exact count: a cancel racing the request's end may land
-            # once more.
-            self.assertGreaterEqual(cancel.call_count, 1)
-            self.assertEqual(peer.backend.runtime.cancel_count, 1)
+        front = self.harness(router=router)
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", front.server.server_port, timeout=3
+        )
+        connection.request(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(
+                {
+                    "model": "test-model",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            ),
+            {"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        response.read(16)
+        self.assertEqual(peer.backend.runtime.cancel_count, 0)
+        response.close()
+        connection.close()
+        deadline = time.monotonic() + 1.5
+        while not peer.backend.runtime.cancel_count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(peer.backend.runtime.cancel_count, 1)
 
     def test_a_stream_cut_short_sends_its_error_event_and_ends_with_a_reset(self):
         # The peer answers an event stream, sends a piece, and its connection
@@ -335,7 +574,6 @@ class ClusterRoutingTests(HarnessTestCase):
         import http.client
         import socket
         import struct
-        import threading
 
         listener = socket.socket()
         self.addCleanup(listener.close)
@@ -345,11 +583,15 @@ class ClusterRoutingTests(HarnessTestCase):
 
         def peer():
             connection, _ = listener.accept()
-            connection.recv(65536)
+            # The whole request, which its reset would answer otherwise.
+            request = b""
+            while not request.endswith(b"}") and (piece := connection.recv(65536)):
+                request += piece
             connection.sendall(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
                 b"data: first\n\n"
             )
+            time.sleep(0.1)
             # The Mac serving the model goes away mid-stream: linger zero
             # makes close a reset the relay reads as a failure, not the
             # clean end of the stream.
@@ -368,9 +610,7 @@ class ClusterRoutingTests(HarnessTestCase):
             port=port,
             rtt_ms=0.5,
         )
-        front = self.harness(
-            router=router_mod.Router(_Fixed([info]), "test-model", False)
-        )
+        front = self.harness(router=router_mod.Router(_Fixed([info]), "test-model"))
         connection = http.client.HTTPConnection(
             "127.0.0.1", front.server.server_port, timeout=5
         )
@@ -397,70 +637,3 @@ class ClusterRoutingTests(HarnessTestCase):
                 got += response.read1(65536)
         self.assertIn(b"data: first", got)
         self.assertIn(b"stopped answering in the middle of the reply", got)
-
-
-class _StageModel:
-    """A StageModel that never runs a pass: the assignment is all these
-    tests ask of it."""
-
-    def run_pass(self, header, payload):
-        return payload
-
-
-class AssignStageTests(HarnessTestCase):
-    def start(self, queried, holds=None):
-        """A real stage on a port of its own answering a query with
-        `queried` and an assignment with `holds` (default: what it queried);
-        returns its address and the assignments it was sent."""
-        answered = []
-
-        def layers(assign):
-            answered.append(assign)
-            return holds if holds is not None else queried
-
-        server = stage_server.StageServer(
-            "127.0.0.1",
-            0,
-            stage_server.StageInfo(name="stage", lo=0, hi=0, rows=8),
-            layers,
-        )
-        # What the stage's query answers: its kept run, as --split-layers sets.
-        server.info_layers = queried
-        server.model = _StageModel()
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.stop)
-        while not server.bound_port:
-            pass
-        return f"127.0.0.1:{server.bound_port}", answered
-
-    def test_a_query_answers_its_layers_from_the_top_level(self):
-        # A query's answer has lo and hi at the top, not a stage in a list.
-        answer = {"name": "stage", "rows": 8, "lo": 10, "hi": 40, "fixed": False}
-        self.assertEqual(api._assigned_layers(answer, 0, 0), (10, 40))
-        # The head's own numbers stand in for what the stage leaves out.
-        self.assertEqual(api._assigned_layers({"lo": 10}, 0, 99), (10, 99))
-        # An assignment's answer keeps the stages-first reading.
-        answer = {"stages": [{"lo": 20, "hi": 30}], "first": 20}
-        self.assertEqual(api._assigned_layers(answer, 5, 10), (20, 30))
-
-    def test_the_head_assigns_the_stage_its_run_and_reads_it_back(self):
-        addr, answered = self.start((10, 40))
-        self.assertEqual(api._assign_stage(SimpleNamespace(split=[addr])), 10)
-        # A query, then the assignment: the head keeps [0, 10), the stage
-        # holds [10, 40).
-        self.assertEqual(answered, [[(0, 10), (10, 40)]])
-
-    def test_a_stage_holding_other_layers_than_assigned_refuses_the_split(self):
-        # It says [10, 40) when asked, then holds another run.
-        addr, _ = self.start((10, 40), holds=(20, 30))
-        with self.assertRaises(api.ListenError) as refused:
-            api._assign_stage(SimpleNamespace(split=[addr]))
-        self.assertIn(
-            "holds layers 20-29, not the assigned 10-39", str(refused.exception)
-        )
-
-    def test_a_stage_with_no_layers_after_the_heads_refuses_the_split(self):
-        addr, _ = self.start((0, 0))
-        with self.assertRaises(api.ListenError) as refused:
-            api._assign_stage(SimpleNamespace(split=[addr]))
-        self.assertIn("holds no layers after the head's", str(refused.exception))

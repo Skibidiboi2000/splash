@@ -48,45 +48,28 @@ public:
   // scale and min, which the test would only refuse.
   void tryUniformQ4K() noexcept { uniformQ4K_ = true; }
 
-  // The images begin with the layers this Mac holds, `heldLayers_` of them
-  // from trunk layer `layerBase_` (a Mac that runs alone holds them all:
-  // GgufTargetPlan::layerLo/layerHi), then the head's, the embedding's and
-  // the table's.
   [[nodiscard]] WeightFile layer(uint32_t index) {
-    if (index >= heldLayers_) throw WeightStoreError("target layer is out of range");
+    if (index >= layers_) throw WeightStoreError("target layer is out of range");
     return open(index);
   }
-  [[nodiscard]] WeightFile head() { return open(heldLayers_); }
-  [[nodiscard]] WeightFile embedding() { return open(heldLayers_ + 1); }
+  [[nodiscard]] WeightFile head() { return open(layers_); }
+  [[nodiscard]] WeightFile embedding() { return open(layers_ + 1); }
   // The image of the table the family adds after the embedding (Qwen3.8-
   // Flash-Next's PLE n-gram table), refused when its rows stream.
   [[nodiscard]] WeightFile table() {
     const gguf::Image *plan = tablePlan();
     if (!plan) throw WeightStoreError("the target has no table");
     if (plan->streamedRows) throw WeightStoreError("the target's table streams");
-    return open(heldLayers_ + 2);
+    return open(layers_ + 2);
   }
   // Whether the routed experts stream, then the store's options and every
-  // MoE layer's experts (a block each, those of the layers held here that
-  // have them), which read the source's open files. Block b is the MoE layer
-  // b of the held layers, from the first held MoE layer on.
+  // MoE layer's experts (a block each, those of the leading dense layers'
+  // none), which read the source's open files.
   [[nodiscard]] bool streamsExperts() const noexcept { return experts_.memoryBytes != 0; }
   [[nodiscard]] const ExpertStoreOptions &expertStoreOptions() const noexcept { return experts_; }
   [[nodiscard]] StreamedBlocks streamedExperts() const {
-    const std::span layers = std::span(*images_).first(heldLayers_);
-    // The first MoE block among the layers held: the trunk's first MoE layer,
-    // or the run's first when it begins past it.
-    const uint32_t firstMoe = std::max(firstMoeLayer_, layerBase_);
-    // A run of dense layers alone holds no MoE layer: no experts to stream.
-    return {gguf::streamedExperts(layers.subspan(std::min<size_t>(firstMoe - layerBase_, layers.size()))), images_,
-            {checkUnchanged_}};
-  }
-  // The block of the ExpertStore of trunk layer `layer` (streamedExperts):
-  // the held MoE layer's, the first held one block 0 (the leading dense
-  // layers have none).
-  [[nodiscard]] uint32_t expertBlock(uint32_t layer) const noexcept {
-    const uint32_t firstMoe = std::max(firstMoeLayer_, layerBase_);
-    return layer >= firstMoe ? layer - firstMoe : 0;
+    const std::span layers = std::span(*images_).first(layers_);
+    return {gguf::streamedExperts(layers.subspan(firstMoeLayer_)), images_, {checkUnchanged_}};
   }
 
 protected:
@@ -96,14 +79,13 @@ protected:
   // (table.cacheBytes), the rows of a table the family adds stream instead
   // of loading; with expert memory (experts.memoryBytes), a MoE target's
   // routed experts. 16-bit projections load as `weights` says. The images
-  // begin with the layer images of `layerWindow`, [lo, hi) of the trunk's,
-  // the first MoE layer's `firstMoeLayer` among them.
+  // begin with `layerImages` layer images, the first MoE layer's
+  // `firstMoeLayer`.
   TargetImages(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<std::vector<gguf::Image>> planned,
-               std::function<void()> checkUnchanged, std::pair<uint32_t, uint32_t> layerWindow, uint32_t firstMoeLayer,
+               std::function<void()> checkUnchanged, uint32_t layerImages, uint32_t firstMoeLayer,
                SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights)
       : backend_(backend), weightImages_(images), images_(std::move(planned)),
-        checkUnchanged_(std::move(checkUnchanged)), firstMoeLayer_(firstMoeLayer),
-        layerBase_(layerWindow.first), heldLayers_(layerWindow.second),
+        checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), firstMoeLayer_(firstMoeLayer),
         table_(std::move(table)), experts_(experts), weights_(weights) {}
   ~TargetImages() = default;
 
@@ -114,7 +96,7 @@ protected:
   }
   // The plan of the table's image, or null for a family without one.
   [[nodiscard]] const gguf::Image *tablePlan() const noexcept {
-    const size_t index = heldLayers_ + 2;
+    const size_t index = layers_ + 2;
     return index < images_->size() ? &(*images_)[index] : nullptr;
   }
   [[nodiscard]] const SparseRowStoreOptions &tableOptions() const noexcept { return table_; }
@@ -138,11 +120,8 @@ private:
   WeightImages &weightImages_;
   std::shared_ptr<std::vector<gguf::Image>> images_;
   std::function<void()> checkUnchanged_;
-  // The trunk's first MoE layer, and the layers this Mac holds: its first,
-  // `layerBase_`, and how many, `heldLayers_`.
   bool uniformQ4K_ = false;
-  uint32_t firstMoeLayer_ = 0;
-  uint32_t layerBase_ = 0, heldLayers_ = 0;
+  uint32_t layers_ = 0, firstMoeLayer_ = 0;
   SparseRowStoreOptions table_;
   ExpertStoreOptions experts_;
   gguf::Float16Weights weights_;

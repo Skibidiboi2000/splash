@@ -398,20 +398,49 @@ OPTIONS = {
         [["--strict-thinking=yes"], ["--strict-thinking="], ["--strict-thinking=2"]],
     ),
     # A split across Macs, which the server acts on rather than passing on.
+    "--advertise": ([(["--advertise"], True)], [["--advertise=yes"]]),
+    "--cluster-route": (
+        [(["--cluster-route"], True)],
+        [["--cluster-route=yes"]],
+    ),
+    "--peer": (
+        [
+            ([f"--peer={peer}", "--cluster-route"], [peer])
+            for peer in ("mac.local:9000", "10.0.0.2")
+        ],
+        [
+            ["--peer=10.0.0.2"],
+            *(
+                [f"--peer={peer}", "--cluster-route"]
+                for peer in ("", "a:", ":1", "a:99999")
+            ),
+        ],
+    ),
     "--split": values(
         "--split",
         {"10.55.0.2:9330": "10.55.0.2:9330"},
         ("10.55.0.2", "10.55.0.2:", ":9330", "10.55.0.2:0", "10.55.0.2:x"),
-        repeatable=True,
     ),
-    "--stage": values(
-        "--stage", {"10.55.0.1:9330": "10.55.0.1:9330"}, ("10.55.0.1", "host:port")
+    "--stage": ([(["--stage"], True)], [["--stage=yes"], ["--stage", "--split=a:1"]]),
+    "--stage-port": (
+        [(["--stage-port=9331", "--stage"], 9331)],
+        [
+            ["--stage-port=9331"],
+            *([f"--stage-port={p}", "--stage"] for p in ("0", "x")),
+        ],
     ),
-    "--stage-port": values("--stage-port", {"9330": 9330}, ("0", "-1", "many")),
-    "--split-layers": values(
-        "--split-layers",
-        {"10-30": "10-30", "0-0": "0-0"},
-        ("10", "30-10", "a-b", "-1-5"),
+    "--split-layers": (
+        [
+            ([f"--split-layers={run}", "--stage"], run)
+            for run in ("10-30", "0-0", "20-39")
+        ],
+        [
+            ["--split-layers=10-30"],
+            *(
+                [f"--split-layers={run}", "--stage"]
+                for run in ("10", "30-10", "a-b", "-1-5")
+            ),
+        ],
     ),
 }
 
@@ -665,10 +694,13 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but that options refused together each travel
         # without the other: the effort of every request and the default
-        # effort, and --recalibrate-ane and --disable-ane.
+        # effort, --recalibrate-ane and --disable-ane, and a split's head's
+        # option and its stage's, which routes no requests.
+        stage = ("--stage", "--stage-port", "--split-layers")
+        routing = ("--cluster-route", "--peer")
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--default-reasoning-effort", "--disable-ane", "--split", *routing),
+            ("--reasoning-effort", "--recalibrate-ane", *stage),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)

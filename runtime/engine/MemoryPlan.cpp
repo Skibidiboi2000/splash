@@ -507,6 +507,27 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
   return requests;
 }
 
+void EngineMemoryPlan::limitKv(uint32_t pages) noexcept {
+  EngineMemoryBreakdown &budget = breakdown_;
+  if (pages >= budget.kvCapacityPages) return;
+  const kv::Layout &layout = model_.targetKvLayout;
+  budget.kvCapacityPages = pages / budget.kvExtentPages * budget.kvExtentPages;
+  budget.kvCapacityBytes = kvPagesBytes(layout, budget.kvCapacityPages, budget.kvExtentPages);
+  budget.kvCapacityTokens =
+      uint64_t{budget.kvPageTokens} *
+      kvPageBlocks(layout, budget.kvCapacityPages, kvWindowFloorBlocks(layout, model_.commandPages));
+  budget.contextBounds.resident = static_cast<uint32_t>(std::min<uint64_t>(
+      budget.contextBounds.resident,
+      saturatingSubtract(budget.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens)));
+}
+
+uint32_t EngineMemoryPlan::pagesBesideLanes() const noexcept {
+  const uint64_t others = uint64_t{breakdown_.maximumBatchWidth - 1} * breakdown_.laneStateBytes;
+  const auto pages = static_cast<uint32_t>(
+      std::min<uint64_t>(breakdown_.kvCapacityPages, (others + breakdown_.kvPageBytes - 1) / breakdown_.kvPageBytes));
+  return breakdown_.kvCapacityPages - pages;
+}
+
 uint32_t EngineMemoryPlan::compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens) noexcept {
   const uint32_t tokens = defaultLanes.maximumContextTokens();
   return breakdown_.defaultLanesContextTokens = tokens > servedTokens ? tokens : 0;

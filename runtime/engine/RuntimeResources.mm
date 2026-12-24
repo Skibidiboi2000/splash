@@ -694,8 +694,7 @@ RuntimeResources::RuntimeResources(
     AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-    model::VerifyRows verifyRows, std::shared_ptr<model::Remote> splitRemote,
-    uint32_t splitLo, uint32_t splitHi)
+    model::VerifyRows verifyRows, std::shared_ptr<model::Remote> splitRemote)
     : persistentCache_(std::move(persistentCache)),
       backend_(std::move(backend)), readers_(std::move(readers)), model_(std::move(model)),
       operators_(std::move(operators)),
@@ -716,7 +715,7 @@ RuntimeResources::RuntimeResources(
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows),
-      splitRemote_(std::move(splitRemote)), splitLo_(splitLo), splitHi_(splitHi) {
+      splitRemote_(std::move(splitRemote)) {
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
 
@@ -806,21 +805,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // (ContextBounds::disk) with the room it leaves active KV, before the
   // weights load and again once the files open.
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
-  // A Mac of a layer split holds a run of layers (a head the first ones): its
-  // KV and state are the layouts of those layers alone, as a model of that
-  // many would plan them.
-  const auto heldLayout = [&](auto layout) {
-    layout.splitLo = config.splitLo;
-    layout.splitHi = config.splitHi;
-    return layout;
-  };
-  if (config.splitLo || config.splitHi)
-    std::visit([&](auto layout) { stateLayout.target = heldLayout(layout).gdnStateLayout(); }, config.model.target);
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
   const uint64_t stateBytes = stateLayout.cachedBytes();
   // A split's Macs keep the same pages in memory: neither has the other's K/V to write to its SSD.
-  const bool split = config.splitLo || config.splitHi;
+  const bool split = config.model.split();
   const bool automaticDisk = config.cacheDisk.automatic && !split;
   const uint64_t cacheDiskBytes = automaticDisk ? kAutomaticCacheDiskBytes : split ? 0 : config.cacheDisk.bytes;
   // A state's write to the disk tier stages through one buffer of a state's
@@ -853,8 +842,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // stores the plan gives. It rests too on the SSD cache's room for active KV
   // and whether its KV file opened.
   kv::Layout kvLayout = config.model.targetKvLayout;
-  if (config.splitLo || config.splitHi)
-    std::visit([&](auto layout) { kvLayout = heldLayout(layout).kvLayout(); }, config.model.target);
   kvLayout.format = config.kvFormat;
   // How the KV tier lays a block out in its slots, a file for each of its
   // components, and so the slots' size, the parts' together a block's.
@@ -1000,9 +987,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
                                    .weights = config.weights,
-                                   .adapter = streamable.adapter,
-                                   .splitLo = config.splitLo,
-                                   .splitHi = config.splitHi};
+                                   .adapter = streamable.adapter};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -1013,8 +998,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     streamable = model::streamableWeights(config.modelRoot, config.model,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                           .weights = config.weights}, device.isApple7Or8(),
-                                          config.splitLo, config.splitHi);
+                                           .weights = config.weights}, device.isApple7Or8());
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -1029,8 +1013,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // the target's files give its geometry.
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
-                                                 config.weights, streamable.adapter, config.splitLo,
-                                                 config.splitHi);
+                                                 config.weights, streamable.adapter);
     planArenas(plannedTarget);
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's
@@ -1260,12 +1243,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
-  // A Mac of a split holds a run of the layers: its state and KV are those
-  // of the run (the layouts the plan was made with).
-  const model::CompositeStateLayout states = stateLayout;
+  const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
   try {
     cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
-                                             config.buildId, kvLayout, loaded.descriptor.ropeScaling);
+                                             config.buildId, loaded.targetKvLayout(config.kvFormat),
+                                             loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
   } catch (const std::exception &error) {
@@ -1345,6 +1327,26 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
+    // A split's head connects to its stage, which serves the layers after this
+    // Mac's and keeps the pages of both: the smaller memory bounds the context.
+    std::shared_ptr<model::SocketRemote> remote;
+    if (!config.splitPeer.empty()) {
+      const size_t colon = config.splitPeer.rfind(':');
+      remote = std::make_shared<model::SocketRemote>();
+      const std::pair rest = std::visit(
+          [](const auto &layout) { return std::pair<uint32_t, uint32_t>(layout.heldHi(), layout.layers); },
+          config.model.target);
+      const std::string why = remote->open(config.splitPeer.substr(0, colon), config.splitPeer.substr(colon + 1),
+                                           {.model = config.model.contentIdentity,
+                                            .layers = rest,
+                                            .yarn = config.model.ropeScaling.stretchedContextTokens(),
+                                            .units = kvLayout.blockPages()});
+      if (!why.empty())
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why, {},
+                                    remote->refused() ? RuntimeResourceFailure::Other : RuntimeResourceFailure::Stage);
+      memoryPlan.limitKv(remote->pages());
+      aneFfn.outcome.context = std::min(aneFfn.outcome.context, memoryPlan.maximumContextTokens());
+    }
     // What this start serves (Bootstrap): a relaunch's or the asked
     // context where the plan holds it, else the automatic context.
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
@@ -1399,17 +1401,30 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // index. The governor, never the id range, limits the pool.
     const uint64_t idExtentBytes =
         spill.enabled ? uint64_t{budget.kvExtentPages} * budget.kvIndexPageBytes : budget.kvExtentBytes;
-    const uint64_t poolExtents = std::min<uint64_t>(
+    uint64_t poolExtents = std::min<uint64_t>(
         (budget.hardBudgetBytes + idExtentBytes - 1) / idExtentBytes,
         std::numeric_limits<uint32_t>::max() / budget.kvExtentPages);
+    const uint32_t runwayPages =
+        model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages());
+    // A split's stage takes whatever page its head names, whose pool ends where
+    // the stage's memory does.
+    if (config.model.split()) {
+      poolExtents = std::min<uint64_t>(poolExtents, (remote ? remote->pages() : memoryPlan.pagesBesideLanes()) /
+                                                        budget.kvExtentPages);
+      if (poolExtents * budget.kvExtentPages < runwayPages)
+        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
+                                    std::string(remote ? "split: the stage's" : "a split's stage: this Mac's") +
+                                        " memory holds too little KV beside the states of " +
+                                        std::to_string(budget.maximumBatchWidth) +
+                                        " requests: lower --max-concurrent-requests, or give it fewer layers");
+    }
     auto kvPages = std::make_unique<kv::PageStorage>(
         *backend, memoryGovernor->allocationAdmission(), kvLayout,
         static_cast<uint32_t>(poolExtents * budget.kvExtentPages), budget.kvExtentPages);
-    auto kvPool = std::make_unique<KvPool>(
-        *kvPages,
-        model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
+    auto kvPool = std::make_unique<KvPool>(*kvPages, runwayPages);
     auto stateStorage = std::make_unique<model::QwenStateStorage>(
-        *backend, memoryGovernor->allocationAdmission(), stateLayout, disk.states);
+        *backend, memoryGovernor->allocationAdmission(),
+        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
     std::unique_ptr<KvPageTier> kvTier;
     if (!disk.kv.empty())
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
@@ -1475,37 +1490,14 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           "base Metal allocation exceeds immutable hard budget");
     }
 
-    // A split's head: the connection to its first stage, opened here (the
-    // server starts the engine with no descriptor to hand over), and its
-    // hello, which assigns the layers: this Mac's [0, splitHi), then the
-    // stage's [splitHi, every layer). The stage answers with its record.
-    std::shared_ptr<model::SocketRemote> split_remote;
-    if (!config.splitPeer.empty()) {
-      const size_t colon = config.splitPeer.rfind(':');
-      split_remote = std::make_shared<model::SocketRemote>();
-      const std::string why = split_remote->connect(config.splitPeer.substr(0, colon),
-                                                   config.splitPeer.substr(colon + 1));
-      if (!why.empty())
-        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why);
-      // The layers this Mac runs, then the stage's, which runs the rest.
-      const uint32_t every = std::visit([](const auto &layout) { return layout.layers; }, config.model.target);
-      const std::pair<uint32_t, uint32_t> assignment[] = {{0, config.splitHi}, {config.splitHi, every}};
-      // The stage answers with its record as JSON (server/stage_server.py
-      // HeadSession), or an error with the failed flag; hello returns the
-      // error alone.
-      const std::string answer = split_remote->hello(config.model.sourceIdentity, assignment);
-      if (!answer.empty() && !answer.starts_with("{"))
-        throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + answer);
-      kvPages->mirror(split_remote);
-    }
+    if (remote) kvPages->mirror(remote);
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows, split_remote,
-        config.splitLo, config.splitHi));
+        std::move(historyStream), config.kvSpillAlways, config.verifyRows, std::move(remote)));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1668,7 +1660,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
-          splitLo_, splitHi_, splitRemote_};
+          splitRemote_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

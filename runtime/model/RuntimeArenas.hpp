@@ -84,7 +84,7 @@ struct RuntimeGeometry final {
   uint32_t prefillChunks = 1, prefillChunkRows = kPrefillRows;
   // Whether the target runs the first layers of a split, whose command's
   // chunks each run through them before the next.
-  [[nodiscard]] bool headsSplit() const noexcept { return !target.heldLo() && target.heldHi() != target.layers; }
+  [[nodiscard]] bool headsSplit() const noexcept { return !target.heldLo() && target.splitRun(); }
   // Whether the target's experts stream from the SSD.
   bool streamedExperts = false;
   // The bytes in a streamed table's row, zero where no table streams.
@@ -142,13 +142,8 @@ struct RuntimeGeometry final {
     target.shardedSelection = shardedSelection;
     result.draft = draft;
     result.target = std::move(target);
-    // A Mac of a layer split holds a run of the layers, whose KV and state
-    // layouts the target already has (QwenHybridLayout::splitLo/splitHi); the
-    // descriptor's describe every layer, and serve a Mac that runs alone.
-    if (!target.heldLo() && target.heldHi() == target.layers) {
-      result.target.kvLayout = descriptor.targetKvLayout;
-      result.target.stateLayout = descriptor.stateLayout.target;
-    }
+    result.target.kvLayout = descriptor.targetKvLayout;
+    result.target.stateLayout = descriptor.stateLayout.target;
     result.target.kvLayout.format = kvFormat;
     result.target.stateLayout.format = stateFormat;
     result.target.ropeScaling = descriptor.ropeScaling;
@@ -158,7 +153,7 @@ struct RuntimeGeometry final {
     // (MoE::addRouted), so a start that streams them takes no int8 passes:
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
-    if (result.target.heldLo() || result.target.heldHi() != result.target.layers) {
+    if (result.target.splitRun()) {
       // A split's chunk holds kPrefillRows rows, a stage's command one, a
       // head's one or up to four smaller (Runtime::Impl::preparePrefill),
       // which together hold what a draft reads of a prompt: its window before
@@ -225,9 +220,7 @@ struct RuntimeGeometry final {
           .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
           .lanesPastChunk = 1,
           .lanes = geometry.target.lanes,
-          .prefillLanes = geometry.target.heldLo() || geometry.target.heldHi() != geometry.target.layers
-                              ? 1u
-                              : std::numeric_limits<uint32_t>::max(),
+          .prefillLanes = geometry.target.splitRun() ? 1u : std::numeric_limits<uint32_t>::max(),
           .wholeAlone = geometry.headsSplit(),
           .lastRows = geometry.headsSplit() ? kPrefillRows + 4 * kTileRows : 0u,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,

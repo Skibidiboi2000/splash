@@ -89,7 +89,7 @@ void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn) {
 
 QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry,
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
-    : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators), hi_(geometry.layers) {
+    : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
 }
 
@@ -190,7 +190,7 @@ ops::AneFfn *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks,
   // A Mac of a split runs its chunks one after another, each a step of its own
   // (prefillStep).
   if (aneFfn && geometry_.splitRun()) {
-    if (layers.first != heldLo() || layers.end != geometry_.heldHi())
+    if (layers.first != heldLo() || layers.end != heldHi())
       throw std::invalid_argument("a prefill the Neural Engine splits runs every layer its Mac holds");
     return aneFfn;
   }

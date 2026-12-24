@@ -227,12 +227,16 @@ class ServerMainTests(unittest.TestCase):
                 server.server_close.assert_called_once()
                 runtime.kill.assert_not_called()
 
-    def test_the_private_flag_reaches_the_server(self):
-        """--private is the server's: a private server answers no /cluster
-        (FrontendServer.private), so main must hand it the flag."""
+    def test_whether_it_advertises_reaches_the_server(self):
+        """The server answers /cluster where it advertises alone
+        (FrontendServer.advertise), so main must tell it."""
         server = mock.Mock(server_port=8000)
         with (
-            mock.patch.object(api, "parse_args", return_value=main_args(private=True)),
+            mock.patch.object(
+                api,
+                "parse_args",
+                return_value=main_args(host="0.0.0.0", advertise=True),
+            ),
             mock.patch.object(
                 api, "FrontendServer", return_value=server
             ) as server_type,
@@ -244,7 +248,36 @@ class ServerMainTests(unittest.TestCase):
             self.assertRaises(SystemExit),
         ):
             api.main()
-        self.assertIs(server_type.call_args.kwargs["private"], True)
+        self.assertIs(server_type.call_args.kwargs["advertise"], True)
+
+    def test_a_split_heads_relaunches_wait_for_its_stage(self):
+        for address in (None, "10.55.0.2:9330"):
+            with self.subTest(split=address), contextlib.ExitStack() as stack:
+                keep_stop_signals(self)
+                runtime = mock.Mock()
+                runtime.capabilities = engine_ready(131072)
+                server = mock.Mock(server_port=8000)
+                server.serve_forever.side_effect = lambda: api._interrupt(
+                    signal.SIGTERM, None
+                )
+                backend = mock.Mock(stage_listens=None)
+                for patch in (
+                    *self.main_starting(main_args(split=address), runtime),
+                    mock.patch.object(api, "FrontendServer", return_value=server),
+                    mock.patch.object(api, "NativeBackend", return_value=backend),
+                    mock.patch.object(api, "check_capabilities"),
+                    mock.patch.object(api, "print_status"),
+                    mock.patch.object(api, "_split_run", return_value=None),
+                    mock.patch.object(api, "_start_cluster", return_value=(None, None)),
+                ):
+                    stack.enter_context(patch)
+                listens = stack.enter_context(mock.patch.object(api.stage, "listens"))
+                api.main()
+                if address is None:
+                    self.assertIsNone(backend.stage_listens)
+                else:
+                    backend.stage_listens()
+                    listens.assert_called_once_with(address)
 
     def test_router_and_advertiser_close_after_the_servers_workers_join(self):
         """A drain may still serve forwarded requests when main stops, and
@@ -364,6 +397,8 @@ class ServerMainTests(unittest.TestCase):
                 "FrontendServer",
                 return_value=server or mock.Mock(server_port=8000),
             ),
+            # A stand-in is nothing to advertise.
+            mock.patch.object(api, "_start_cluster", return_value=(None, None)),
             mock.patch.object(api.signal, "signal"),
             mock.patch.object(api.os, "getpid", return_value=4242),
         )

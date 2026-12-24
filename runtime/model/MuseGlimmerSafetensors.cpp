@@ -128,16 +128,18 @@ std::vector<SectionSource> sources(const Names &names, const gguf::Section &sect
 } // namespace
 
 SafetensorsTargetPlan safetensorsTargetPlan(const MuseGlimmerLayout &layout) {
-  return {.layerImages = layout.layers,
+  return {.layerImages = layout.heldLayers(),
           .firstMoeLayer = 0,
           .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             const Names names = checkpointNames(checkpoint);
             return SafetensorsTargetPlan::Images{
-                safetensors::planTargetImages(
-                    checkpoint, layout, layout.layers, options,
-                    [&](uint32_t index) { return muse_glimmer::layerSections(layout, index, {}); },
-                    muse_glimmer::headSections(layout),
-                    [&](const gguf::Section &section) { return sources(names, section); }),
+                gguf::heldImages(
+                    safetensors::planTargetImages(
+                        checkpoint, layout, layout.layers, options,
+                        [&](uint32_t index) { return muse_glimmer::layerSections(layout, index, {}); },
+                        muse_glimmer::headSections(layout),
+                        [&](const gguf::Section &section) { return sources(names, section); }),
+                    layout),
                 true};
           }};
 }

@@ -236,23 +236,19 @@ struct QwenTargetDimensions {
   isFullAttentionLayer(uint32_t layer) const noexcept {
     return fullAttentionPeriod && (layer + 1) % fullAttentionPeriod == 0;
   }
-  // A split across Macs (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md):
-  // this Mac holds trunk layers [splitLo, splitHi), and its KV and state
-  // layouts are those of the layers it holds alone, as a model of that many
-  // layers would lay them out (a model that runs alone holds every layer:
-  // splitLo 0, splitHi 0 or layers). Set from the start's arguments before
-  // the layouts are read.
+  // The trunk's layers [splitLo, splitHi) that a Mac of a split holds (heldBy),
+  // whose KV and state its layouts are those of; every layer, splitHi zero, on
+  // a Mac that runs alone.
   uint32_t splitLo = 0;
   uint32_t splitHi = 0;
-  // The trunk's layers, which the layout was built for (the layers field may
-  // be narrowed to a run, as a looped layout's weight layers are).
-  uint32_t splitLayers = 0;
   [[nodiscard]] constexpr uint32_t heldLo() const noexcept { return splitLo; }
   [[nodiscard]] constexpr uint32_t heldHi() const noexcept {
-    const uint32_t trunk = splitLayers ? splitLayers : layers;
-    return splitHi == 0 || splitHi > trunk ? trunk : splitHi;
+    return splitHi == 0 || splitHi > layers ? layers : splitHi;
   }
   [[nodiscard]] constexpr uint32_t heldLayers() const noexcept { return heldHi() - heldLo(); }
+  [[nodiscard]] constexpr uint32_t heldDenseLayers() const noexcept {
+    return std::clamp(leadingDenseLayers, heldLo(), heldHi()) - heldLo();
+  }
   [[nodiscard]] constexpr uint32_t heldAttentionLayers() const noexcept {
     if (heldLo() == 0 && heldHi() == layers) return attentionLayerCount();
     uint32_t count = 0;
@@ -421,6 +417,9 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // which its text rows' positions advance by the grid's longer side
   // (Runtime's ropePosition).
   static constexpr bool sequentialImagePositions = false;
+  // Whether its target runs a run of its layers, the rest on another Mac
+  // (heldBy, QwenTarget::splitRowBytes).
+  static constexpr bool splitsAcrossMacs = false;
 
   // The family's name, as the installer pairs its draft (install/families.py).
   std::string_view family;

@@ -1990,6 +1990,61 @@ class NativeBackendRetryTests(unittest.TestCase):
             self.assert_error(job, 503, "runtime_unavailable").retry_after, 1
         )
 
+    def test_a_split_heads_relaunch_waits_for_its_stage(self):
+        """A stage that is off is no failure of the engine: no start is tried
+        until it listens, the request waiting for its re-run ends after a while,
+        and the engine starts once the stage is back."""
+        looks = []
+
+        def listens():
+            looks.append(None)
+            return len(looks) > 2
+
+        self.transport.stage_listens = listens
+        job = make_job()
+        with (
+            mock.patch.object(backend_api, "STAGE_PATIENCE_SECONDS", 0.0),
+            mock.patch.object(self.native, "wait_ready") as start,
+        ):
+            call = self.submitted_and_failed(job)
+            self.assert_error(job, 503, "runtime_unavailable")
+            start.assert_not_called()
+            self.assertIsNone(self.transport.stop_reason)
+            # A late end of that run waits for no relaunch either.
+            self.assertEqual(
+                self.transport.last_abandoned_generation, self.native.restart_count
+            )
+            wait_until(lambda: self.transport.recovery is None, timeout=5)
+        start.assert_called_once()
+        self.assertEqual(len(looks), 3)
+        self.assertEqual(self.native.calls, [call])
+
+    def submitted_and_failed(self, job):
+        self.transport.submit(job)
+        call = self.native.calls[-1]
+        self.fail_call(call)
+        return call
+
+    def test_a_stop_during_a_look_at_the_stage_starts_nothing(self):
+        def listens():
+            self.transport.drain(0)
+            return True
+
+        self.transport.stage_listens = listens
+        with mock.patch.object(self.native, "wait_ready") as start:
+            self.native.fail()
+            wait_until(lambda: self.transport.recovery is None)
+        start.assert_not_called()
+
+    def test_a_stop_ends_the_wait_for_a_stage(self):
+        self.transport.stage_listens = lambda: False
+        with mock.patch.object(self.native, "wait_ready") as start:
+            self.native.fail()
+            wait_until(lambda: self.transport.recovery is not None)
+            self.transport.close()
+            wait_until(lambda: self.transport.recovery is None)
+        start.assert_not_called()
+
     def test_restarts_that_stop_end_a_request_waiting_for_its_rerun(self):
         """A failure with no request in service counts toward the failures in
         a row, as does one while a request only waits for its re-run: the one

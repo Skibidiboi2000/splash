@@ -1278,15 +1278,22 @@ public:
 };
 
 // Adds startup warmup and observability to the model interface.
+// A split's head whose stage went away: a Mac that was turned off, a cable that
+// came out, an engine that ended. Nothing the head or its requests did.
+struct SplitStageLost final : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 class RuntimeModel : public Model {
 public:
   ~RuntimeModel() override = default;
 
   // A stage of a layer split: serves the head's messages on `fd` through this
-  // Mac's layers (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md)
-  // until the head leaves or the link ends, and returns the process's exit
-  // status. The default refuses: not every runtime splits.
-  virtual int serveStage(int fd);
+  // Mac's layers (docs/server.md)
+  // until the head leaves or the link ends, one head after another. Each
+  // message runs holding `turn`, as whatever else reads the runtime meanwhile
+  // must. The default refuses: not every runtime splits.
+  virtual void serveStage(int fd, std::mutex &turn);
   // The fewest rows of each class of prefill chunk whose kernels the start
   // warms (ops::ExecutionPlans::prefillRowClasses, of the target's MoE
   // blocks and hyper-connection norms).
@@ -1321,8 +1328,7 @@ public:
   }
 };
 
-inline int RuntimeModel::serveStage(int fd) {
-  static_cast<void>(fd);
+inline void RuntimeModel::serveStage(int, std::mutex &) {
   throw std::runtime_error("this runtime has no layer split");
 }
 

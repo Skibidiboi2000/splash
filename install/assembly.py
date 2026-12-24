@@ -374,6 +374,16 @@ def vocabulary(path: Path) -> int:
     return size
 
 
+def layers(path: Path) -> int:
+    """The trunk's layers of the model the assembly path names, by its config."""
+    config = models.read_json(Path(path) / "config.json")
+    text = config.get("text_config")
+    count = (text if isinstance(text, dict) else config).get("num_hidden_layers")
+    if type(count) is not int or count <= 0:
+        raise models.ModelError(f"{path}/config.json names no number of layers")
+    return count
+
+
 def _metadata_inputs(files):
     """The assembly paths of the GGUF files the derived metadata comes from,
     in order: the target, then the vision projector."""

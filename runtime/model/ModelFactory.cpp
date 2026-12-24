@@ -25,16 +25,7 @@ void requireCompatibleModel(const LoadedModel &model) {
       model.descriptor.draft != model.draft.layout ||
       !std::visit(
           [&](const auto &target) {
-            // The descriptor names the whole model; a split's Mac loaded a run
-            // of it, so the two compare with the same window.
-            TargetLayout described = model.descriptor.target;
-            std::visit(
-                [&](auto &layout) {
-                  layout.splitLo = target.layout.splitLo;
-                  layout.splitHi = target.layout.splitHi;
-                },
-                described);
-            return described == TargetLayout{target.layout} &&
+            return model.descriptor.target == TargetLayout{target.layout} &&
                    target.layout.vocabularySize ==
                        model.draft.layout.vocabularySize;
           },
@@ -124,15 +115,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorChunkBytes = apple7or8 ? kExpertElasticChunkBytes : 0,
                                    .fileCache = options.expertFileCache};
   TargetWeights target = std::visit(
-      [&](const auto &given) -> TargetWeights {
-        // A split's Mac holds a run of the layers, and its family reads the
-        // same window the loader plans: the layer weights are indexed by it,
-        // and the KV and state layouts are those of its layers.
-        auto layout = given;
-        if (options.split()) {
-          layout.splitLo = options.splitLo;
-          layout.splitHi = options.splitHi;
-        }
+      [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
         // A streamed table's store: its memory and readers here, the rows a
         // step stages and prefetches from the family.
@@ -152,28 +135,14 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         };
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
-          // A split's Mac loads a run of the layers: a stage's, or a head's
-          // first ones, which runs the mix and head after them.
-          if (options.split()) {
-            plan.layerLo = options.splitLo;
-            plan.layerHi = options.splitHi ? options.splitHi : plan.layerImages;
-          }
+          const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
           SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
                                          descriptor.oqh);
           return read(loader);
         }
         case TargetSource::Gguf: {
-          GgufTargetPlan plan = ggufTargetPlan(layout);
-          // A split's Mac loads a run of the layers: a stage's, or a head's
-          // first ones, which runs the mix and head after them.
-          if (options.split()) {
-            plan.layerLo = options.splitLo;
-            plan.layerHi = options.splitHi ? options.splitHi : plan.layerImages;
-            plan.withTail = options.runsTail();
-          }
-          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), plan, table, experts,
-                                  options.weights);
+          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
+                                  experts, options.weights);
           return read(loader);
         }
         }
@@ -191,8 +160,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
                                          std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
-                                         std::optional<Inkling2LoopAdapter> adapter, uint32_t splitLo,
-                                         uint32_t splitHi) {
+                                         std::optional<Inkling2LoopAdapter> adapter) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
@@ -200,7 +168,7 @@ QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std
   const TargetWeights target =
       loadTarget(backend, images, root, descriptor,
                  {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights,
-                  .adapter = std::move(adapter), .splitLo = splitLo, .splitHi = splitHi});
+                  .adapter = std::move(adapter)});
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }

@@ -1572,6 +1572,8 @@ class MultiplexedRuntime:
             if not isinstance(error, EngineRuntimeError):
                 error = EngineUnhealthy(f"native reader failed: {error}")
             self._fail_generation(generation, error)
+        finally:
+            process.stdout.close()
 
     @classmethod
     def _output_end(cls, process: ProcessLike) -> str:

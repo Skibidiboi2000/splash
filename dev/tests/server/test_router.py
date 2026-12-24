@@ -1,9 +1,11 @@
 # dev/tests/server/test_router.py
+import dataclasses
 import json
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from server import cluster
 from server import router as router_mod
@@ -85,11 +87,11 @@ def peer_for(port):
 
 
 class RouterTests(unittest.TestCase):
-    def test_forwards_a_whole_reply_with_credentials(self):
+    def test_forwards_a_whole_reply(self):
         server, port = start_peer()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
         seen = {"body": b""}
 
         def on_chunk(chunk):
@@ -98,8 +100,10 @@ class RouterTests(unittest.TestCase):
         r.forward(
             "POST",
             "/v1/chat/completions",
-            {"Authorization": "Bearer k", "Content-Type": "application/json"},
-            b'{"model":"qwen3.8-27b:4bit","messages":[]}',
+            {"Origin": "http://this:8000", "Content-Type": "application/json"},
+            b'{"model":"an-alias","messages":[]}',
+            to=peer_for(port),
+            names=("an-alias",),
             on_headers=lambda s, h: seen.update(status=s, headers=h),
             on_chunk=on_chunk,
             on_done=lambda err: seen.update(err=err),
@@ -108,13 +112,58 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(seen["body"], b'{"ok":true}')
         self.assertIsNone(seen["err"])
         method, path, headers, body = PeerHandler.requests[-1]
-        self.assertEqual(headers.get("Authorization"), "Bearer k")
+        # The peer knows the model by its own name, and not this server's page.
+        self.assertEqual(
+            json.loads(body), {"model": "qwen3.8-27b:4bit", "messages": []}
+        )
+        self.assertNotIn("Origin", headers)
+
+    def test_credentials_go_to_a_peer_named_by_address_alone(self):
+        server, port = start_peer()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        secrets = {"authorization": "Bearer k", "X-API-Key": "k", "Cookie": "k"}
+        for named in (False, True):
+            peer = dataclasses.replace(peer_for(port), named=named)
+            r = router_mod.Router(FakeBrowser([peer]), "qwen3.8-27b:4bit")
+            r.forward(
+                "POST",
+                "/v1/chat/completions",
+                secrets,
+                b"{}",
+                to=peer,
+                on_headers=lambda s, h: None,
+                on_chunk=lambda b: None,
+                on_done=lambda e: None,
+            )
+            sent = {k.lower() for k in PeerHandler.requests[-1][2]}
+            self.assertEqual({k.lower() for k in secrets} <= sent, named)
+            self.assertEqual({k.lower() for k in secrets} & sent != set(), named)
+
+    def test_a_whole_reply_is_held_within_a_bound(self):
+        server, port = start_peer()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
+        ended = []
+        with mock.patch.object(router_mod, "WHOLE_REPLY_BYTES", 4):
+            r.forward(
+                "POST",
+                "/v1/chat/completions",
+                {},
+                b"{}",
+                to=peer_for(port),
+                on_headers=lambda s, h: None,
+                on_chunk=lambda b: None,
+                on_done=ended.append,
+            )
+        self.assertIn("larger than the relay holds", ended[0])
 
     def test_forwards_a_stream_chunk_by_chunk(self):
         server, port = start_peer()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
         chunks = []
         done = threading.Event()
         r.forward(
@@ -122,6 +171,7 @@ class RouterTests(unittest.TestCase):
             "/v1/chat/completions",
             {"Content-Type": "application/json"},
             b'{"stream":true}',
+            to=peer_for(port),
             on_headers=lambda s, h: None,
             on_chunk=chunks.append,
             on_done=lambda e: done.set(),
@@ -137,13 +187,14 @@ class RouterTests(unittest.TestCase):
         server, port = start_thinking_peer(4.0)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
         seen = {"body": b""}
         r.forward(
             "POST",
             "/v1/chat/completions",
             {"Content-Type": "application/json"},
             b'{"messages":[]}',
+            to=peer_for(port),
             on_headers=lambda s, h: seen.update(status=s),
             on_chunk=lambda chunk: seen.update(body=seen["body"] + chunk),
             on_done=lambda err: seen.update(err=err),
@@ -159,7 +210,7 @@ class RouterTests(unittest.TestCase):
         server, port = start_thinking_peer(4.0)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
         chunks = []
         result = {}
         r.forward(
@@ -167,6 +218,7 @@ class RouterTests(unittest.TestCase):
             "/v1/chat/completions",
             {"Content-Type": "application/json"},
             b'{"stream":true}',
+            to=peer_for(port),
             on_headers=lambda s, h: result.update(status=s),
             on_chunk=chunks.append,
             on_done=lambda e: result.update(err=e),
@@ -175,36 +227,187 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(chunks, [b"data: chunk1\n\n", b"data: chunk2\n\n"])
         self.assertIsNone(result["err"])
 
-    def test_no_peer_raises_503_with_api_error_shape(self):
-        r = router_mod.Router(FakeBrowser([]), "qwen3.8-27b:4bit", False)
+    def test_a_peer_that_is_gone_fails_the_forward_and_is_passed_over(self):
+        server, port = start_peer()
+        server.shutdown()
+        server.server_close()
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
+        with self.assertRaises(router_mod.PeerFailed):
+            r.forward(
+                "POST",
+                "/v1/chat/completions",
+                {},
+                b"{}",
+                to=r.peer(),
+                on_headers=lambda s, h: None,
+                on_chunk=lambda b: None,
+                on_done=lambda e: None,
+            )
+        self.assertIsNone(r.peer())
+
+    def test_a_reply_that_does_not_begin_by_the_deadline_is_a_504(self):
+        server, port = start_thinking_peer(2.0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        peer = peer_for(port)
+        r = router_mod.Router(FakeBrowser([peer]), "qwen3.8-27b:4bit")
+        started = time.monotonic()
         with self.assertRaises(APIError) as ctx:
             r.forward(
                 "POST",
                 "/v1/chat/completions",
                 {},
                 b"{}",
+                to=peer,
+                deadline=started + 0.3,
                 on_headers=lambda s, h: None,
                 on_chunk=lambda b: None,
                 on_done=lambda e: None,
             )
-        self.assertEqual(ctx.exception.status, 503)
-        self.assertEqual(ctx.exception.retry_after, 10)
+        self.assertEqual(ctx.exception.status, 504)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(r.peer(), peer)
 
-    def test_away_message_names_the_model_and_what_to_do(self):
-        r = router_mod.Router(FakeBrowser([]), "qwen3.8-27b:4bit", False)
-        self.assertIn("qwen3.8-27b", r.away())
-        self.assertIn("--local", r.away())
+    def test_a_stream_ends_at_the_deadline(self):
+        server, port = start_peer()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        PeerHandler.delay = 2.0
+        self.addCleanup(setattr, PeerHandler, "delay", 0.05)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
+        started = time.monotonic()
+        ended = []
+        r.forward(
+            "POST",
+            "/v1/chat/completions",
+            {},
+            b'{"stream":true}',
+            to=peer_for(port),
+            deadline=started + 0.4,
+            on_headers=lambda s, h: None,
+            on_chunk=lambda b: None,
+            on_done=ended.append,
+        )
+        self.assertEqual(ended, [router_mod.TIMED_OUT])
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_headers_that_trickle_in_end_at_the_deadline(self):
+        import socket
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def peer():
+            connection, _ = listener.accept()
+            connection.recv(65536)
+            try:
+                for byte in b"HTTP/1.1 200 OK\r\nX: " + b"x" * 60:
+                    connection.sendall(bytes([byte]))
+                    time.sleep(0.05)
+            except OSError:
+                pass
+            connection.close()
+
+        threading.Thread(target=peer, daemon=True).start()
+        slow = peer_for(listener.getsockname()[1])
+        r = router_mod.Router(FakeBrowser([slow]), "qwen3.8-27b:4bit")
+        started = time.monotonic()
+        with self.assertRaises(APIError) as ctx:
+            r.forward(
+                "POST",
+                "/v1/chat/completions",
+                {},
+                b"{}",
+                to=slow,
+                deadline=started + 0.4,
+                on_headers=lambda s, h: None,
+                on_chunk=lambda b: None,
+                on_done=lambda e: None,
+            )
+        self.assertEqual(ctx.exception.status, 504)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_a_steady_stream_ends_at_the_deadline_too(self):
+        import socket
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def peer():
+            connection, _ = listener.accept()
+            connection.recv(65536)
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+            )
+            try:
+                for _ in range(1500):
+                    connection.sendall(b"data: x\n\n")
+                    time.sleep(0.002)
+            except OSError:
+                pass
+            connection.close()
+
+        threading.Thread(target=peer, daemon=True).start()
+        steady = peer_for(listener.getsockname()[1])
+        r = router_mod.Router(FakeBrowser([steady]), "qwen3.8-27b:4bit")
+        started = time.monotonic()
+        ended = []
+        r.forward(
+            "POST",
+            "/v1/chat/completions",
+            {},
+            b"{}",
+            to=steady,
+            deadline=started + 0.4,
+            on_headers=lambda s, h: None,
+            on_chunk=lambda b: None,
+            on_done=ended.append,
+        )
+        self.assertEqual(ended, [router_mod.TIMED_OUT])
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_a_peer_that_never_answers_is_a_failed_one(self):
+        # With no deadline of the request's own, and as a dead Mac's connection
+        # ends, by its keepalives.
+        server, port = start_thinking_peer(2.0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        dead = OSError(60, "Operation timed out")
+        self.assertIsInstance(dead, TimeoutError)
+        for patch, deadline in (
+            (mock.patch.object(router_mod, "WHOLE_REPLY_SECONDS", 0.3), {}),
+            (
+                mock.patch.object(
+                    router_mod.http.client.HTTPConnection,
+                    "getresponse",
+                    side_effect=dead,
+                ),
+                {"deadline": time.monotonic() + 60},
+            ),
+        ):
+            r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
+            with patch, self.assertRaises(router_mod.PeerFailed) as ctx:
+                r.forward(
+                    "POST",
+                    "/v1/chat/completions",
+                    {},
+                    b"{}",
+                    to=peer_for(port),
+                    on_headers=lambda s, h: None,
+                    on_chunk=lambda b: None,
+                    on_done=lambda e: None,
+                    **deadline,
+                )
+            self.assertTrue(ctx.exception.fault)
+            self.assertIsNone(r.peer())
 
     def test_a_failing_peer_is_passed_over_until_its_backoff_ends(self):
         peer = peer_for(8000)
-        r = router_mod.Router(FakeBrowser([peer]), "qwen3.8-27b:4bit", False)
+        r = router_mod.Router(FakeBrowser([peer]), "qwen3.8-27b:4bit")
         self.assertEqual(r.peer(), peer)
         r._failed(peer)
-        # Passed over now, and the message says it answered lately and failed,
-        # not that it is asleep or off the network.
+        # Passed over now.
         self.assertIsNone(r.peer())
-        self.assertIn("retried shortly", r.away())
-        self.assertNotIn("asleep", r.away())
         # Its next wait doubles; an answer clears it.
         self.assertEqual(r._backoff[(peer.host, peer.port)][0], 1)
         r._failed(peer)
@@ -212,25 +415,26 @@ class RouterTests(unittest.TestCase):
         r._answered(peer)
         self.assertEqual(r.peer(), peer)
 
-    def test_cancel_closes_the_peer_stream(self):
+    def test_closing_cuts_the_peer_stream_and_says_so(self):
         server, port = start_peer()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         PeerHandler.delay = 1.0
         self.addCleanup(setattr, PeerHandler, "delay", 0.05)
-        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
         chunks = []
         result = {}
 
         def idle():
             if chunks:
-                r.cancel()
+                r.cancel()  # as close() does
 
         r.forward(
             "POST",
             "/v1/chat/completions",
             {"Content-Type": "application/json"},
             b'{"stream":true}',
+            to=peer_for(port),
             on_headers=lambda s, h: result.update(status=s),
             on_chunk=chunks.append,
             on_done=lambda e: result.update(err=e),
@@ -238,7 +442,7 @@ class RouterTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], 200)
         self.assertEqual(chunks, [b"data: chunk1\n\n"])
-        self.assertEqual(result["err"], "cancelled")
+        self.assertEqual(result["err"], router_mod.SHUTTING_DOWN)
 
     def test_concurrent_forwards_each_get_their_own_reply_and_cancel(self):
         # Two clients forward at once, as connection workers do: each reads
@@ -249,7 +453,7 @@ class RouterTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         PeerHandler.delay = 1.0
         self.addCleanup(setattr, PeerHandler, "delay", 0.05)
-        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit", False)
+        r = router_mod.Router(FakeBrowser([peer_for(port)]), "qwen3.8-27b:4bit")
         results = {}
 
         def run(name, leaves):
@@ -266,6 +470,7 @@ class RouterTests(unittest.TestCase):
                 "/v1/chat/completions",
                 {"Content-Type": "application/json"},
                 b'{"stream":true}',
+                to=peer_for(port),
                 on_headers=lambda s, h: outcome.update(status=s),
                 on_chunk=chunks.append,
                 on_done=lambda e: outcome.update(err=e),
@@ -290,17 +495,19 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(results["leaver"]["chunks"], [b"data: chunk1\n\n"])
         self.assertEqual(results["leaver"]["err"], "cancelled")
 
-    def test_a_closed_router_refuses_new_forwards(self):
-        r = router_mod.Router(FakeBrowser([]), "qwen3.8-27b:4bit", False)
-        r.close()
-        with self.assertRaises(APIError) as ctx:
-            r.forward(
-                "POST",
-                "/v1/chat/completions",
-                {},
-                b"{}",
-                on_headers=lambda s, h: None,
-                on_chunk=lambda b: None,
-                on_done=lambda e: None,
-            )
-        self.assertEqual(ctx.exception.code, "server_shutdown")
+    def test_a_stopping_router_refuses_new_forwards(self):
+        for stop in (lambda r: r.drain(0), lambda r: r.close()):
+            r = router_mod.Router(FakeBrowser([]), "qwen3.8-27b:4bit")
+            stop(r)
+            with self.assertRaises(APIError) as ctx:
+                r.forward(
+                    "POST",
+                    "/v1/chat/completions",
+                    {},
+                    b"{}",
+                    to=peer_for(8000),
+                    on_headers=lambda s, h: None,
+                    on_chunk=lambda b: None,
+                    on_done=lambda e: None,
+                )
+            self.assertEqual(ctx.exception.code, "server_shutdown")

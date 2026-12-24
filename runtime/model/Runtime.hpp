@@ -84,17 +84,18 @@ public:
   void runStagePass(int seq, int pos, uint32_t rows);
   // A stage's decode step over the lanes the wire carried (the tree rows and
   // each lane's sequence, position and rows), `rows` rows in all, each lane
-  // of at most `lane_cap`; then the head's commit of the lanes' accepted
-  // paths.
+  // of at most `lane_cap`.
   void runStageDecode(std::span<const split::StageLane> lanes, std::span<const SplashTreeRow> tree, uint32_t rows,
                       uint32_t lane_cap);
-  void commitStage(std::span<const uint32_t> retainedRows);
   // Puts the stage's part of a state the head restores into the sequence;
   // false where this Mac does not hold it.
   [[nodiscard]] bool restoreStage(int seq, uint32_t state, uint32_t tokens);
-  // The head's handshake and messages on `fd` (a stage's serveStage), and the
-  // rows one carries: the row size comes from the target.
-  int serveStage(int fd) override;
+  void serveStage(int fd, std::mutex &turn) override;
+  // A stage's answer to a head's hello, whether its passes follow; and one of
+  // those passes (serveStage).
+  bool answerHello(int fd);
+  void runStageMessage(const split::Header &h, std::span<const uint8_t> payload, std::vector<uint8_t> &answer,
+                       std::vector<uint8_t> &kept);
 
   [[nodiscard]] std::vector<uint32_t> prefillRowClasses() const override;
   [[nodiscard]] std::string activationsDescription(uint32_t contextTokens) const override;

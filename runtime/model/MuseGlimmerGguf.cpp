@@ -120,14 +120,16 @@ std::vector<gguf::Section> muse_glimmer::layerSections(const MuseGlimmerLayout &
 std::vector<gguf::Section> muse_glimmer::headSections(const MuseGlimmerLayout &layout) { return headImage(layout); }
 
 GgufTargetPlan ggufTargetPlan(const MuseGlimmerLayout &layout) {
-  return {.layerImages = layout.layers,
+  return {.layerImages = layout.heldLayers(),
           .firstMoeLayer = 0,
           .images = [layout](const GgufFile &file, gguf::PlanOptions options) {
             requireMetadata(file, layout);
             const gguf::RowOrder paired{.pairedHeadRows = layout.attentionHeadDimension};
-            return gguf::planTargetImages(
-                file, layout, layout.layers, options, [&](uint32_t index) { return layerImage(layout, index, paired); },
-                headImage(layout));
+            return gguf::heldImages(
+                gguf::planTargetImages(
+                    file, layout, layout.layers, options,
+                    [&](uint32_t index) { return layerImage(layout, index, paired); }, headImage(layout)),
+                layout);
           }};
 }
 

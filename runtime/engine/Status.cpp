@@ -759,9 +759,6 @@ void writeMetrics(json::Writer &w, const RuntimeMetricsSnapshot &metrics, const 
         .field("draft_acceptance_rate", metrics.draftAcceptanceRate)
         .field("capacity_failures", metrics.capacityFailures)
         .field("metal_failures", metrics.metalFailures)
-        .field("split_pass_ms", core.splitPassMilliseconds)
-        .field("split_stage_compute_ms", core.splitStageComputeMilliseconds)
-        .field("split_inflight_max", core.splitInflightMax)
         .key("current_prefill_batch");
     writeBatch(w, metrics.currentPrefillBatch);
     w.key("current_decode_batch");

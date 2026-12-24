@@ -95,7 +95,7 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
   ops::PostNorm ffnPostNorm{layer.ffnPostNorm, sublayerOutput};
   // The last layer of a split's run hands its stream on alone: the Mac that
   // reads it norms it.
-  if (index + 1 < geometry_.heldHi())
+  if (index + 1 < heldHi())
     ffnPostNorm.next = ops::NextNorm{
         weights_.layers[held + 1].inputNorm, b.normalized, b.linearScratch,
         step.decode ? linear.plan(weights_.layers[held + 1].mixer.inputProjection, step.rows).input()
@@ -110,8 +110,8 @@ void MuseGlimmerTarget::addPrefillExperts(PrefillStep &step, uint32_t index) con
   const QwenTargetPrefillBuffers &b = step.buffers;
   addReadRows(step, b.hidden[1], b.hidden[0]);
   addDraftCapture(step, index, b.hidden[0]);
-  if (remote_ && index + 1 == hi_) {
-    addHop(step, splitBuffers(step));
+  if (remote_ && index + 1 == heldHi()) {
+    addHop(step, splitStream(step));
     splitFinalHidden_ = b.hidden[0];
   }
 }

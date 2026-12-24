@@ -19,7 +19,13 @@ from . import runtime as engine_runtime
 from .chat_format import THINK_END, ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
-from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
+from .errors import (
+    QUARANTINED,
+    APIError,
+    CapacityError,
+    ConstraintError,
+    ContextLengthError,
+)
 from .latency import RequestLatency
 from .metrics import metrics_dict
 from .output import StopSearch, TagMarker, read_call
@@ -85,6 +91,10 @@ def _begun(tokens, opening):
         default=0,
     )
 
+
+# How long the requests of a split's head wait for a stage that does not listen,
+# before they end and only new ones are refused.
+STAGE_PATIENCE_SECONDS = 60.0
 
 # A start's state source as usage names it: null for none.
 _STATE_SOURCES = {
@@ -812,6 +822,9 @@ class NativeBackend:
         # exited and it is counted (_count_failure).
         self.quarantine = supervision.Quarantine()
         self.failure_to_count = None
+        # Of a split's head: whether its stage takes connections (stage.listens),
+        # which a relaunch waits for (_await_stage).
+        self.stage_listens: Callable[[], bool] | None = None
         # Set by close() to cut a relaunch's backoff short.
         self.wakeup = threading.Event()
         # Called once relaunching has stopped for good, with stop_reason,
@@ -1140,6 +1153,8 @@ class NativeBackend:
             # Backoff delays the next start, never the previous stop.
             if self.wakeup.wait(max(0.0, due - time.monotonic())):
                 return
+            if not self._await_stage():
+                return
             # It returns once the engine is Ready. The failure listener counts
             # a failure after Ready, even one before wait_ready returns.
             self.runtime.wait_ready()
@@ -1174,6 +1189,29 @@ class NativeBackend:
         # Told before the re-runs are written: a write may wait on the engine.
         self._tell()
         self._rerun(reruns, unfit)
+
+    def _await_stage(self):
+        """Whether a relaunch may start: at once, or for a split's head once its
+        stage listens; False once the server stops. A Mac that is off or
+        restarts is no failure of the engine, which would only load its weights
+        again and again."""
+        if self.stage_listens is None:
+            return True
+        patience = time.monotonic() + STAGE_PATIENCE_SECONDS
+        while not self.wakeup.is_set() and not self.stage_listens():
+            if time.monotonic() >= patience:
+                patience = math.inf
+                with self.lock:
+                    self.last_abandoned_generation = self.runtime.restart_count
+                    stranded = self._drain_parked_locked()
+                    error = self._recovery_error_locked(admitted=True)
+                print_status(
+                    "Engine recovery waits · the split's stage does not answer",
+                    error=True,
+                )
+                self._end_parked(stranded, error)
+            self.wakeup.wait(1.0)
+        return not self.wakeup.is_set()
 
     def _claim_parked_locked(self):
         """Take the parked requests for their re-runs on the engine that
@@ -1583,9 +1621,8 @@ class NativeBackend:
                 trace = self.runtime.last_crash_trace
                 refusal = APIError(
                     400,
-                    "this request was in flight at two engine failures in a "
-                    "row; Splash refuses it for an hour after the second failure"
-                    + (f" (crash trace: {trace})" if trace else ""),
+                    f"{QUARANTINED}; Splash refuses it for an hour after the "
+                    "second failure" + (f" (crash trace: {trace})" if trace else ""),
                     "request_quarantined",
                 )
             else:

@@ -94,6 +94,21 @@ MEMORY_START_FAILURES = frozenset(
     }
 )
 
+# A split's stage, another Mac, that cannot be reached or went away, as a start
+# failure and as a served engine's (NativeRuntime.cpp): a relaunch waits for it
+# as for memory, and neither the engine nor a request caused it.
+STAGE_LOST = "split_stage_lost"
+
+
+def _outside(failure) -> bool:
+    """Whether `failure` came from outside the engine: a start's want of memory,
+    or a split's stage that went away."""
+    if failure.start is None:
+        return failure.code == STAGE_LOST
+    kind = failure.start.kind
+    return kind in MEMORY_START_FAILURES or kind is wire.StartFailureKind.STAGE
+
+
 # How often the relaunch backoff doubles from BACKOFF_BASE_SECONDS before it
 # reaches its cap.
 BACKOFF_DOUBLINGS = math.ceil(math.log2(THRESHOLDS.backoff_cap / BACKOFF_BASE_SECONDS))
@@ -170,17 +185,16 @@ class RestartPolicy:
     a full probation of service, then after a backoff that doubles with each
     short-lived failure in a row, up to the cap. Never after a permanent
     failure, nor at the CRASH_LOOP_FAILURES-th short-lived failure in a row.
-    A start that failed for want of memory (MEMORY_START_FAILURES) backs off
-    as any, and is relaunched for as long as it fails, but neither adds to
-    the failures in a row nor clears them."""
+    A failure from outside the engine (_outside) backs off as any, and is
+    relaunched for as long as it lasts, but neither adds to the failures in a
+    row nor clears them."""
 
     def __init__(self):
         self.thresholds = THRESHOLDS
         # Failures in a row since a full probation of service, which the
         # backoff doubles by.
         self.streak = 0
-        # Of those, the short-lived ones a start's want of memory did not
-        # cause.
+        # Of those, the short-lived ones nothing outside the engine caused.
         self.short_lived_failures = 0
 
     def after(self, failure: EngineFailure) -> float | None:
@@ -190,7 +204,7 @@ class RestartPolicy:
         if failure.served_seconds >= self.thresholds.short_lived:
             self.streak = 0
             self.short_lived_failures = 0
-        elif failure.start is None or failure.start.kind not in MEMORY_START_FAILURES:
+        elif not _outside(failure):
             self.short_lived_failures += 1
             if self.short_lived_failures == CRASH_LOOP_FAILURES:
                 return None

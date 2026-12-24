@@ -1307,7 +1307,7 @@ void testFailureTaxonomy() {
   expectEventIssue(test, ReadyEvent{4, 4096, false, 64, {1}, 0},
                    IssueCode::InvalidCount);
   StartFailedEvent unknownKind;
-  unknownKind.kind = static_cast<StartFailureKind>(9);
+  unknownKind.kind = static_cast<StartFailureKind>(10);
   expectEventIssue(test, unknownKind, IssueCode::InvalidEnumValue);
   StartFailedEvent unknownBound;
   unknownBound.shortfall.bound = static_cast<ShortfallBound>(3);

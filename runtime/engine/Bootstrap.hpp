@@ -163,10 +163,9 @@ public:
         WarmupProgress progress,
         ActualMemoryReporter memoryReporter,
         const std::function<uint32_t(double gpuMilliseconds)> &setUp = {},
-        // A stage of a split runs no warmup: its passes are its head's rows.
-        bool stage = false,
-        // A split serves one request at a time: no wider decode batches.
-        bool split = false);
+        // A split's stage, whose decode steps and restores its head's warmup
+        // runs: its own is the prefill of the most rows alone.
+        bool stage = false);
 
     ServingRuntime(const ServingRuntime &) = delete;
     ServingRuntime &operator=(const ServingRuntime &) = delete;

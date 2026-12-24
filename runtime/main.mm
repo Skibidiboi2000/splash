@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <csignal>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,7 @@
 #include <iostream>
 #include <limits.h>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -265,8 +267,6 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
   config.resources.lanes = arguments.lanes;
-  config.resources.splitLo = arguments.splitLo;
-  config.resources.splitHi = arguments.splitHi;
   config.resources.splitPeer = arguments.splitPeer;
   // Each state inside a prompt makes a split's head wait for its stage: it
   // keeps those a later prompt resumes from, not the recovery points between.
@@ -547,7 +547,7 @@ int printFamilies(int argc) {
   return 0;
 }
 
-// A stage of a layer split (docs/superpowers/plans/2026-12-20-two-mac-layer-split.md):
+// A stage of a layer split (docs/server.md):
 // stage-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto HOST:PORT
 // [MAX_CACHE_DISK_BYTES] [native options], its own address last (where its head
 // reaches it). It starts the engine of its run of layers, listens for its
@@ -580,7 +580,7 @@ int serveStage(int argc, char **argv) {
     if (candidate < 0) continue;
     const int one = 1;
     ::setsockopt(candidate, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    if (::bind(candidate, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(candidate, 1) == 0) {
+    if (::bind(candidate, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(candidate, 8) == 0) {
       listener = candidate;
     } else {
       why = "cannot listen on " + mine + " (" + std::strerror(errno) + ")";
@@ -590,6 +590,8 @@ int serveStage(int argc, char **argv) {
   ::freeaddrinfo(found);
   if (listener < 0) throw engine::UsageError(why);
 
+  // A head that leaves while its answer is written ends its session alone.
+  ::signal(SIGPIPE, SIG_IGN);
   engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
   // The stage's Python server waits for Ready as any engine's does and probes
   // /status on stdin. The stage's own listener is on the head's port, so this
@@ -615,33 +617,63 @@ int serveStage(int argc, char **argv) {
   auto &governor = runtime->resources().memoryGovernor();
   const auto claim = governor.ledger().open({.cls = engine::ClaimClass::InService});
   engine::MemoryGovernor::Scope servingScope(governor, claim);
-  // One head at a time: the first connection the head makes.
-  const int fd = ::accept(listener, nullptr, nullptr);
-  ::close(listener);
-  if (fd < 0) throw engine::UsageError(std::string("no head connected (") + std::strerror(errno) + ")");
-  std::thread head([&] { static_cast<void>(runtime->modelRuntime().serveStage(fd)); });
-  // Run the engine's protocol loop on this thread between passes so the
-  // server's status probes are answered. The engine holds no requests through
-  // this loop, so receive() only handles status/release frames and no Metal
-  // command or memory claim is made. The head's passes run on the other
-  // thread through Runtime::serveStage.
+  // One head at a time, each served on a thread of its own until it leaves,
+  // while this one answers the server's status probes between its passes
+  // (`turn`) and ends with the server's end of the input. The engine holds no
+  // requests of its own: receive() handles status and release frames alone.
+  std::mutex turn;
+  std::atomic<bool> serving{false};
+  std::thread head;
+  int fd = -1;
+  const auto endHead = [&] {
+    if (fd < 0) return;
+    // The pass loop waits on the head's next message: end the connection first.
+    ::shutdown(fd, SHUT_RDWR);
+    head.join();
+    ::close(std::exchange(fd, -1));
+  };
+  // A head waits for this Mac at any moment: it stays awake for one.
+  IdleSleepAssertion awake;
   while (!runtime->nativeLoop().connectionMustClose()) {
-    pollfd input{STDIN_FILENO, POLLIN, 0};
-    int ready = ::poll(&input, 1, 50);
-    if (ready > 0 && (input.revents & POLLIN)) {
+    // Its GPU does not come back: the server starts the engine again. Teardown
+    // would wait for a command that may never end (serveNative).
+    if (!runtime->resources().backend().healthy()) {
+      // The head hears why from the pass that failed, and leaves.
+      for (int wait = 0; serving && wait < 40; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      writeStderrLine("error: the stage's Metal backend is unhealthy; exiting without teardown");
+      _exit(static_cast<int>(engine::NativeProcessExit::EngineFailure));
+    }
+    if (fd >= 0 && !serving) endHead();
+    awake.hold(fd >= 0 && arguments.preventIdleSleep);
+    pollfd waits[]{{STDIN_FILENO, POLLIN, 0}, {fd < 0 ? listener : -1, POLLIN, 0}};
+    if (::poll(waits, 2, 50) <= 0) continue;
+    if (waits[0].revents) {
       std::array<uint8_t, 65536> bytes{};
       const ssize_t count = ::read(STDIN_FILENO, bytes.data(), bytes.size());
-      if (count > 0)
-        static_cast<void>(runtime->nativeLoop().receive(std::span<const uint8_t>(bytes.data(), size_t(count))));
-      else if (count == 0)
+      if (count < 0 && errno == EINTR) continue;
+      const std::lock_guard lock(turn);
+      if (count <= 0) {
         static_cast<void>(runtime->nativeLoop().finishInput());
+        break;
+      }
+      static_cast<void>(runtime->nativeLoop().receive(std::span<const uint8_t>(bytes.data(), size_t(count))));
+    }
+    if (waits[1].revents) {
+      fd = ::accept(listener, nullptr, nullptr);
+      if (fd < 0) continue;
+      serving = true;
+      head = std::thread([&runtime, &turn, &serving, fd] {
+        try {
+          runtime->modelRuntime().serveStage(fd, turn);
+        } catch (const std::exception &error) {
+          logWarning("The split's head was dropped: ", error.what());
+        }
+        serving = false;
+      });
     }
   }
-  // The pass loop waits on the head's next message: end the connection, or a
-  // shutdown that comes while the head is idle waits for the head to speak.
-  ::shutdown(fd, SHUT_RDWR);
-  head.join();
-  ::close(fd);
+  endHead();
+  ::close(listener);
   return 0;
 }
 

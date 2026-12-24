@@ -234,9 +234,9 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
         // The PLE hash first, from the GGUF's metadata or the checkpoint's
         // buffers, before any image loads.
         result.pleHash = readPleHash(loader, layout);
-        // A stage loads only the layers it holds (QwenHybridLayout::splitLo/
-        // splitHi); the loader's images begin at that run.
-        const uint32_t first = layout.heldLo(), last = layout.heldHi();
+        // The loader's images are those of the layers this Mac holds
+        // (gguf::heldImages).
+        const uint32_t first = weightLayout.heldLo(), last = weightLayout.heldHi();
         result.layers.reserve(last - first);
         const uint32_t streams = layout.streamWidth();
         for (uint32_t index = first; index < last; ++index) {
@@ -247,7 +247,7 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           layer.mixer = readQwenMixer(file, format, layout, fullAttention);
           if (fullAttention) layer.indexer = readIndexer(file, format, layout);
           layer.ffnHyper = readHyper(file, format, layout, true, "ffn-hyper");
-          layer.ffn = readMoeBlock(file, layout, experts, loader.expertBlock(index));
+          layer.ffn = readMoeBlock(file, layout, experts, index - first);
           if (index == layout.pleLayer) {
             Qwen4PleWeights ple;
             ple.key = format.projection(file, streams, layout.pleWidth(), "ple-key");
@@ -262,9 +262,8 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           file.finish();
           result.files.push_back(file.record());
         }
-        // The head's images only on the Mac that runs the head: a stage after
-        // it holds no mix, head or embedding (its head runs them after the hop).
-        if (first == 0) {
+        // A split's stage runs none of what the images after its layers hold.
+        if (!first) {
           WeightFile file = loader.head();
           result.finalHyper = readHyper(file, format, layout, false, "final-hyper");
           result.logitsProjection = format.projection(file, layout.vocabularySize, layout.hiddenSize, "logits");
@@ -272,15 +271,13 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           file.finish();
           result.files.push_back(file.record());
         }
-        if (first == 0) {
+        if (!first) {
           WeightFile file = loader.embedding();
           result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
           file.finish();
           result.files.push_back(file.record());
         }
-        // The PLE table only where the PLE block is held: a stage after it
-        // holds neither (the head reads the tokens).
-        if (layout.pleLayer >= first && layout.pleLayer < last) {
+        if (!first) {
           if (std::optional<TargetImages::StreamedTable> table = loader.streamTable()) {
             if (table->store->table().rows != result.pleHash.tableRows)
               throw WeightStoreError("the PLE table does not match its hash");

@@ -657,7 +657,7 @@ validateStartFailed(const StartFailedEvent &event,
   if (!validEnum(static_cast<uint8_t>(event.kind),
                  {Kind::Internal, Kind::HostMemory, Kind::DriverAllocation,
                   Kind::MemoryBudget, Kind::ContextBudget, Kind::Configuration,
-                  Kind::Model, Kind::Device, Kind::CommandMemory}) ||
+                  Kind::Model, Kind::Device, Kind::CommandMemory, Kind::Stage}) ||
       !validEnum(static_cast<uint8_t>(event.shortfall.bound),
                  {Bound::DeviceMemory, Bound::MaxMemory, Bound::Disk})) {
     return invalidEvent(IssueCode::InvalidEnumValue, 0,

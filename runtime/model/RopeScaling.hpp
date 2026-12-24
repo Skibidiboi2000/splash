@@ -30,6 +30,10 @@ struct RopeScaling final {
   uint32_t originalContextTokens = 0;
 
   [[nodiscard]] bool yarn() const noexcept { return factor != 1.0; }
+  // The window it is stretched to; zero without YaRN.
+  [[nodiscard]] uint32_t stretchedContextTokens() const noexcept {
+    return yarn() ? static_cast<uint32_t>(std::lround(factor * originalContextTokens)) : 0;
+  }
   [[nodiscard]] float attentionFactor() const noexcept {
     return yarn() ? static_cast<float>(0.1 * std::log(factor) + 1.0) : 1.0F;
   }

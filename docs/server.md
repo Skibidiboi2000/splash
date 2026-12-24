@@ -221,6 +221,13 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--allowed-origin` | No other origin | Origin whose pages may call the API from a browser or webview, e.g. `tauri://localhost`; `'*'` for any; repeatable. |
 | `--api-key` | `SPLASH_API_KEY` or none | Require this key, as a bearer token or `x-api-key`, on every route but the chat page, `/health` and `/ready`. |
 | `--no-webui` | Off | Disable the chat page. |
+| `--advertise` | Off, but on a split's Macs | Tell the Macs on the network which model this server runs, over Bonjour and at `/cluster`, without an API key. See [several Macs](#several-macs). |
+| `--cluster-route` | `SPLASH_CLUSTER_ROUTE=1` or off | Send `/v1` requests to a Mac that advertises the same model held whole, while one answers. See [several Macs](#several-macs). |
+| `--peer` | `SPLASH_PEERS` and `~/.splash/peers` | A server for `--cluster-route` to reach by address, `HOST[:PORT]`; repeatable. |
+| `--split` | None | Run the model across this Mac and the stage at `HOST:PORT`. See [a model across Macs](#a-model-across-macs). |
+| `--stage` | Off | Hold the last layers of a split's model, as `splash stage` does. |
+| `--stage-port` | `9330` | The port a stage listens on for its head. |
+| `--split-layers` | The model's second half | The layers a stage holds, `A-B`, 0-based and inclusive. |
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
@@ -427,8 +434,8 @@ that includes loopback when launching agents locally.
 
 ### Several Macs
 
-Every `splash serve --host 0.0.0.0` (or another address peers can reach)
-registers itself over Bonjour as `_splash._tcp`, with its model, whether it
+`splash serve --host 0.0.0.0 --advertise` (or another address peers can reach)
+registers the server over Bonjour as `_splash._tcp`, with its model, whether it
 holds it whole in memory, its decode speed and this Mac's name, chip and
 memory, and answers `GET /cluster` with the same record as JSON:
 `proto`, `id`, `name`, `chip`, `ram_gb`, `budget_gb`, `free_gb`, `model`,
@@ -442,25 +449,28 @@ Thunderbolt, network) with the median round trip of three. `--json` prints
 the same as JSON, `--watch` keeps it up to date until Ctrl+C, and `--peer
 HOST[:PORT]` adds a server by address.
 
-A Mac that would not hold the model it is asked for whole sends its `/v1`
-requests to a Mac on the network that does, and relays the reply as it
-streams back; "whole" means in memory, with no routed experts and no PLE
-table streaming from the SSD. It looks for one that serves the same model
-base name, preferring the same variant, then the most precise one, then the
-shortest round trip, then the fastest, and if it finds one nothing downloads
-or loads locally. While that Mac does not answer (asleep, stopped, off the
-network), requests get a 503 with `Retry-After` in the API's own error shape,
-and the server keeps looking. `--local` runs the model on this Mac anyway;
-`--cluster-route` (or `SPLASH_CLUSTER_ROUTE=1`) routes whenever another server
-runs the model whole, even if this Mac could. `--private` keeps a server out
-of all of it: it advertises nothing, answers no `GET /cluster` (404) and
-sends no request elsewhere. A loopback `--host` (the default) still answers
-`GET /cluster`, but is not advertised, so the other Macs neither list it nor
-route requests to it.
+With `--cluster-route` (or `SPLASH_CLUSTER_ROUTE=1`) a server sends its `/v1`
+requests to a Mac on the network that advertises the same model held whole, and
+relays the reply as it streams back; "whole" means in memory, with no routed
+experts and no PLE table streaming from the SSD. It prefers the same variant,
+then the most precise one, then the shortest round trip, then the fastest. It
+loads the model too, and serves requests itself while no such Mac answers
+(asleep, stopped, off the network), and those a Mac refuses: for its API key, a
+failed engine, a context shorter than this server's, or a stored response it does
+not have. A response is stored on the Mac that made it: continued while requests go
+elsewhere, it answers 404 `previous_response_not_found`, as an expired one does.
+`/v1/models`, `/v1/gpu-share` and `/v1/memory/release` are always its own. Any Mac on the network
+may say that it serves a model, and requests cross it unencrypted: route only on a
+network you trust. A client's API key goes along only to a server you named by
+address (below), never to one Bonjour found.
+
+Without `--advertise` a server tells other Macs nothing: it registers no name and
+answers `GET /cluster` with 404. With it, that record needs no API key. The two
+Macs of a split advertise themselves on any address that peers reach.
 
 Many Wi-Fi networks do not pass Bonjour between computers. Name the other
 Macs by address instead: `--peer HOST[:PORT]` (port 8000 unless given) on
-`splash serve` or `splash cluster`, `SPLASH_PEERS=host[:port],...` for any
+`splash serve --cluster-route` or `splash cluster`, `SPLASH_PEERS=host[:port],...` for any
 command, or one per line in `~/.splash/peers` (`#` starts a comment). A
 server found both ways counts once. The wiring is in `server/cluster.py`
 (the peer record and selection), `server/discovery.py` (Bonjour and named
@@ -473,37 +483,48 @@ allow incoming connections to it too.
 
 ### A model across Macs
 
-A model too large for one Mac can run across two whose memory holds it
-together, each holding a run of its layers: the head keeps the first layers,
-with the embedding, the PLE block, the final mix and the LM head, and a stage
-keeps a run after them. Both Macs need the same prepared model files.
+Two Macs can run one Qwen4 or Muse Glimmer model together, each holding a run of
+its layers: more memory for weights and context than either has, and faster
+prompts, as one Mac reads a prompt's next part while the other finishes the last.
 
 ```
-splash stage --model owner/repo            # on the second Mac
-splash serve --model owner/repo --split 10.55.0.2:9330   # on the head
+splash stage --model owner/repo                         # on the second Mac
+splash serve --model owner/repo --split 10.55.0.2:9330  # on the first, the head
 ```
 
-A stage listens on port 9330 (`--stage-port`, on every network unless `--host`
-narrows it) and answers its head's handshake with the layers it holds. The head
-asks it first, places the layers by each Mac's memory and bandwidth, and starts
-its engine for its own share. `--layers A-B` on a stage keeps those layers
-instead (0-based, inclusive); without one, the head assigns them. A pass runs
-the head's layers, crosses the link once to the stage, and comes back for the
-head's mix and head, so a decode step costs one hand-off of its rows whatever
-its layers. The rows cross as the fp32 state the layers read and write, so a
-split's outputs are the same as the whole model's on one Mac.
+Give both the same model, variant and options (`--max-context`, `--kv-format`,
+`--state-format` and the like). The head serves every request; it keeps the
+first layers with the embedding, the PLE table, the final norm and the LM head.
+The stage holds the last layers and serves no request: one sent to it gets a
+421. Its `/status` and `/cluster` answer as any server's.
 
-Two Macs that stream the same model from the SSD and are within a few
-milliseconds pair on their own when neither is told `--local` or `--private`:
-the one that started first is the head. `--split HOST:PORT` names a stage
-instead, and `--stage HOST:PORT` makes a server a stage of a named head. A
-stage advertises `stage_port` and `stage_of` (its head's id) as it serves one,
-which `splash cluster` shows. A prefill's rows are large (a 2048-row chunk of a
-35B is hundreds of MB), so Thunderbolt is the link for it. The code is in
-`server/stage_wire.py` (the wire), `server/stage_link.py` (the head's link),
-`server/stage_server.py` (the stage), `server/stage_place.py` (placement) and
-`runtime/model/Qwen4ExpTarget.cpp` with `runtime/model/Runtime.cpp` (the
-engine's layers and hand-off).
+- **Layers.** The stage takes the model's second half. `--layers A-B` (0-based,
+  inclusive, B the last layer) on the stage gives it another run, such as fewer
+  on a slower Mac.
+- **Connection.** The stage listens on port 9330 (`--stage-port`) for one head at
+  a time. Connect the Macs by Thunderbolt and name the stage's address on that
+  bridge: a prompt's rows cross once each way at up to 32 KB a token, too much
+  for Wi-Fi. The port takes any head without a key, so keep it on a network you
+  trust.
+- **Start order.** Any. A stage waits for its head, and a head looks for its stage
+  for a minute. The stage refuses a head of another Splash version, of other
+  model files or of another `--max-context` that scales the model's RoPE.
+- **Recovery.** A head that loses its stage restarts its engine and connects again
+  as soon as the stage listens, however long that takes; meanwhile it answers 503.
+  A request that had no output yet runs again if the stage is back within a minute,
+  and the others fail. A stage whose head left serves the next one. A request that
+  crashes the stage's engine looks like a stage that went away: it is not refused
+  after two failures, as one that crashes the head's is. Nor is one the stage has
+  no memory for while other programs hold it: give a stage's Mac little else to do. A Mac that loses its power or cable is noticed in about ten seconds.
+- **Memory.** Each Mac plans its own layers, and the smaller room for KV of the
+  two bounds the context. The SSD cache is off, so an idle Mac keeps its memory and
+  its cached prompts unless `--idle-release` says otherwise, and a stage with a
+  head connected does not sleep by itself.
+
+Its outputs are those of one Mac: rows cross as the 32-bit values the layers
+hand on. The code is in `server/stage.py` (the servers' agreement on the
+layers), `runtime/model/SplitWire.hpp` and `Remote.cpp` (the connection),
+`QwenTargetSplit.cpp` (the head's hand-off) and `Runtime::serveStage`.
 
 ### Memory and context
 

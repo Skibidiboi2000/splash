@@ -142,6 +142,9 @@ void NativeRuntime::executionFailed(std::exception_ptr failure) {
     // (server/supervision.py Quarantine counts the other failures).
     engineError(error.outOfMemory() ? "metal_out_of_memory" : "metal_execution_failed",
                 error.what());
+  } catch (const model::SplitStageLost &error) {
+    // Nor does a stage that went away (server/supervision.py).
+    engineError("split_stage_lost", error.what());
   } catch (const std::exception &error) {
     engineError("engine_execution_failed", error.what());
   } catch (...) {

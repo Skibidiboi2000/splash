@@ -1665,8 +1665,10 @@ void testASplitHeadsLastCommandHoldsWhatItsDraftReads() {
           const uint32_t last = plan.items.front().tokenCount;
           require(last <= (contended ? kChunk : kLast), "a split head's command is past its limit");
           require(last <= kChunk || plan.passes == 1, "a command past a chunk runs in passes");
-          require(contended || left <= kLast || left - last >= kLast - 8, "a split head's last command is short");
           left -= last;
+          // Its odd rows go before it, to whole tiles.
+          require(contended || left || last + kTileRows > std::min(prompt, kLast),
+                  "a split head's last command does not hold what its draft reads");
           for (sim.run(plan); sim.passes;) sim.run(sim.passes->plan);
         }
       }

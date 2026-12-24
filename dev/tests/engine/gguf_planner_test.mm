@@ -1377,6 +1377,20 @@ void checkMuseGlimmer(const std::filesystem::path &directory) {
   check(!muse.error && muse.images.size() == g.layers + 2,
         "planner plans the Muse Glimmer target" + (muse.error ? ": " + *muse.error : ""));
   if (muse.error) return;
+  // The Macs of a layer split plan the images they load: a head its layers'
+  // and those after the layers, a stage its layers' alone.
+  for (const auto &[first, end] : {std::pair{0U, 1U}, std::pair{1U, g.layers}}) {
+    model::MuseGlimmerLayout held = g;
+    held.splitLo = first, held.splitHi = end;
+    const model::GgufTargetPlan plan = model::ggufTargetPlan(held);
+    const std::vector<model::gguf::Image> images = plan.images(model::GgufFile(*source), {});
+    std::vector<std::string> names, expected;
+    for (const model::gguf::Image &image : images) names.push_back(image.name);
+    for (uint32_t layer = first; layer < end; ++layer) expected.push_back(muse.images[layer].name);
+    if (!first) expected.insert(expected.end(), {muse.images[g.layers].name, muse.images[g.layers + 1].name});
+    check(names == expected && plan.layerImages == end - first,
+          "planner plans the images of a split's layers from " + std::to_string(first));
+  }
   // The source row an image row of heads whose pairs the GGUF stores
   // adjacent is read from: a head's pairs' firsts, its even rows, then their
   // seconds, its odd ones.

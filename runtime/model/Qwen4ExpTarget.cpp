@@ -105,35 +105,21 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
   static_assert(Qwen4ExpLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   const LayerLoop loop = weights.layout.loop();
-  // A stage holds a run of the layers: its vector begins at that run's first
-  // (the loader's images), and an application of another layer is none (the
-  // stage runs none of them).
-  // The applications of the layers this Mac holds: from its run's first to
-  // the model's last (a head holds the first ones and runs the rest over the
-  // stages).
-  const uint32_t first = weights.layout.heldLo(), last = weights.layout.heldHi();
-  const uint32_t own = [&] {
-    uint32_t count = 0;
-    for (uint32_t application = 0; application < loop.applications(); ++application) {
-      const uint32_t layer = loop.weightLayer(application);
-      count += layer >= first && layer < last ? 1 : 0;
-    }
-    return count;
-  }();
-  if (weights.layers.size() != own || weights.loop.has_value() != weights.layout.looped())
+  // The weight layers this Mac holds, its vector's from the first on; an
+  // application of another Mac's is none.
+  const Qwen4ExpLayout held = weights.layout.weightLayout();
+  const uint32_t first = held.heldLo(), last = held.heldHi();
+  if (weights.layers.size() != last - first || weights.loop.has_value() != weights.layout.looped())
     throw std::invalid_argument("Qwen4 weights do not match their layout's loop");
-  applications_.resize(loop.applications());
+  size_t layers = 0, attention = 0;
   for (uint32_t application = 0; application < loop.applications(); ++application) {
     const uint32_t layer = loop.weightLayer(application);
-    if (layer >= first && layer < last) applications_[application] = &weights.layers[layer - first];
+    const Qwen4ExpLayerWeights *own = layer >= first && layer < last ? &weights.layers[layer - first] : nullptr;
+    applications_.push_back(own);
+    layers += own != nullptr;
+    attention += own && std::holds_alternative<QwenAttentionWeights>(own->mixer);
   }
-  // The applications this Mac holds, and the attention layers among them.
-  requireLayers(last - first,
-                static_cast<size_t>(std::ranges::count_if(applications_.begin() + first, applications_.begin() + last,
-                                                         [](const Qwen4ExpLayerWeights *layer) {
-                                                           return std::holds_alternative<QwenAttentionWeights>(
-                                                               layer->mixer);
-                                                         })));
+  requireLayers(layers, attention);
   requireSharedAttention();
   requireDraftRows(false, false);
 }
@@ -252,21 +238,19 @@ void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
 }
 
 bool Qwen4ExpTarget::attends(uint32_t index) const {
-  return index >= lo_ && std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
+  return index >= heldLo() && std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
-  if (!step.decode && (!step.singleStep || index < step.rangeFirst ||
+  if (!step.decode && ((!step.singleStep && !step.stepMajor) || index < step.rangeFirst ||
                        (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
     return false;
-  // A head hands its rows off after this layer: they are complete before the
-  // hop, so the combine runs here (Remote::pass reads them). A layer with no
-  // next layer held here (a head's last, a stage's last) combines here too:
-  // no later layer's mix combines its branch.
-  const bool next = index + 1 < hi_;
+  // A split's hand-off carries the streams alone: the last layer before one
+  // combines into them.
+  if (geometry_.splitRun() && index + 1 == heldHi()) return false;
+  const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
-  return next && step.decode && !readsStreams &&
-         (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
+  return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
@@ -312,7 +296,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                                         tree);
     // A stage's rows arrive with their history, and it captures no state at
     // the pass's end: its history out is its scratch.
-    if (!lo_)
+    if (!heldLo())
       for (const QwenTargetPrefillSequence &sequence : step.sequences)
         for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
           addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
@@ -321,7 +305,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       [&](const auto &mixer) {
         // The mix before this layer's is a held layer's: the layer before index
         // is index - 1, unless the stage's run begins here.
-        const bool before = index > lo_ && defersCombine(step, index - 1);
+        const bool before = index > heldLo() && defersCombine(step, index - 1);
         const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized, before,
                                                 linear(step).plan(mixer.inputProjection, step.rows).input());
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
@@ -330,7 +314,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
         // A stage's run begins at its own first layer, whose capture is the row
         // before it (the head's last layer's): it writes it too, from the rows
         // it was sent.
-        if (geometry_.draftReadsNextMix && (index > lo_ || lo_ > 0)) addDraftCapture(step, index - 1, b.normalized);
+        if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
         else
@@ -347,7 +331,6 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
 }
 
 bool Qwen4ExpTarget::loops(uint32_t index) const {
-  index -= lo_;
   if (!weights_.loop) return false;
   const LayerLoop loop = weights_.layout.loop();
   const uint32_t layer = loop.weightLayer(index);
@@ -357,9 +340,8 @@ bool Qwen4ExpTarget::loops(uint32_t index) const {
           (loop.pass(index) && std::ranges::find(mixers, layer, &Qwen4LoopMixer::layer) != mixers.end()));
 }
 
-void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t application) const {
-  if (!loops(application)) return;
-  const uint32_t index = application - lo_;
+void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
+  if (!loops(index)) return;
   const LayerLoop loop = weights_.layout.loop();
   const uint32_t layer = loop.weightLayer(index), pass = loop.pass(index), rows = step.rows;
   const Qwen4Scratch &h = step.scratch;
@@ -427,19 +409,19 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   // layer reads the streams before its norm, combines here.
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+  addDraftCaptures(step, index);
   // The head's last layer: the rows go to the Macs that run the rest, and
-  // come back after their layers; then its own final mix, which the runtime
-  // reads instead of addPrefillEnd's. The GPU signals the event once this
-  // command's work is done; the hop runs on the CPU while the GPU waits,
-  // never inside a GPU wait a slow network could time out.
-  if (remote_ && index + 1 == hi_) {
-    addHop(step, splitBuffers(step));
-    // The final mix of the rows the hop brought back, into the streams, of
-    // which the hidden rows are the head's final hidden (addPrefillEnd's
-    // mix, which the runtime skips for a split).
-    splitFinalHidden_ = step.scratch.streams;
-    addMix(step, weights_.finalHyper, splitFinalHidden_, false);
+  // come back after their layers; then its own final mix of those that did,
+  // into the streams, of which the hidden rows are the head's final hidden: the
+  // runtime reads it instead of addPrefillEnd's.
+  if (remote_ && index + 1 == heldHi()) {
+    splitFinalHidden_ = h.streams;
+    if (addHop(step, splitStream(step))) addMix(step, weights_.finalHyper, splitFinalHidden_, false);
   }
+}
+
+void Qwen4ExpTarget::addDraftCaptures(PrefillStep &step, uint32_t index) const {
+  const Qwen4Scratch &h = step.scratch;
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
@@ -460,7 +442,7 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
   // A stage holds the model's last layers but not its mix and head, which the
   // head runs after its rows come back (addHop): its pass ends with its rows out.
-  if (lo_ > 0) return {};
+  if (heldLo()) return {};
   // A split head's final mix ran after the hop (addPrefillExperts) into its
   // final hidden: a decode step's head reads those rows, a prompt's returns them.
   if (remote_) {

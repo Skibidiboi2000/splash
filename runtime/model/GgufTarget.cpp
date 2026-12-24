@@ -2,7 +2,6 @@
 #include "model/GgufPreparation.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <regex>
 #include <set>
 #include <string>
@@ -58,24 +57,11 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
                                    gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
-                   [planned] { planned->source.checkUnchanged(); },
-                   {plan.layerLo, (plan.layerHi ? plan.layerHi : plan.layerImages) - plan.layerLo}, plan.firstMoeLayer,
+                   [planned] { planned->source.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
                    std::move(table), experts, weights),
-      planned_(std::move(planned)), layerLo_(plan.layerLo), layerHi_(plan.layerHi ? plan.layerHi : plan.layerImages) {
+      planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());
-  std::vector<gguf::Image> every = plan.images(planned_->source.file(), options);
-  if (layerLo_ == 0 && layerHi_ == plan.layerImages) {
-    planned_->images = std::move(every);
-    return;
-  }
-  // A stage holds layers [layerLo, layerHi): its own layer images, then (a
-  // head's) the head's, the embedding's and the table's as they are.
-  const size_t tail = plan.withTail ? every.size() - plan.layerImages : 0;
-  planned_->images.reserve(size_t(layerHi_ - layerLo_) + tail);
-  for (uint32_t index = layerLo_; index < layerHi_; ++index)
-    planned_->images.push_back(std::move(every[index]));
-  for (size_t index = plan.layerImages; index < plan.layerImages + tail; ++index)
-    planned_->images.push_back(std::move(every[index]));
+  planned_->images = plan.images(planned_->source.file(), options);
 }
 
 std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const {

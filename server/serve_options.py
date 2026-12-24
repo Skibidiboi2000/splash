@@ -561,6 +561,16 @@ def parse_address(value):
     return value
 
 
+def parse_peer(value):
+    """HOST[:PORT] of another server, port 8000 unless given."""
+    host, colon, port = value.partition(":")
+    if value.count(":") == 1:
+        parse_address(value)
+    elif not host and not colon:
+        raise argparse.ArgumentTypeError("a peer is HOST[:PORT]")
+    return value
+
+
 def parse_layer_run(value):
     """A-B, layers 0-based and inclusive, A at most B (the launcher passes
     the parsed run on again, so a run parses to its text)."""
@@ -1499,29 +1509,63 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--idle-sleep", text=_spelled("allow")),
     ),
-    # A split across Macs: the head's stages, or this Mac as a stage. Neither
-    # is a serve-native option: the server starts the engine with the split's
-    # own arguments (the layers each Mac holds, the head's address).
+    # Several Macs (docs/server.md): no other Mac hears of a server, or is sent
+    # its requests, unless asked to.
+    ServeOption(
+        "--advertise",
+        "network",
+        dict(
+            action="store_true",
+            default=False,
+            help="tell the Macs on the network, over Bonjour and at /cluster, "
+            "which model this server runs, for `splash cluster` and "
+            "--cluster-route; asks for no API key (a split's Macs always do)",
+        ),
+    ),
+    ServeOption(
+        "--cluster-route",
+        "network",
+        dict(
+            action="store_true",
+            default=os.environ.get("SPLASH_CLUSTER_ROUTE") == "1",
+            help="send /v1 requests to a Mac on the network that runs the model "
+            "whole and advertises it, while one answers (default: "
+            "SPLASH_CLUSTER_ROUTE=1)",
+        ),
+    ),
+    ServeOption(
+        "--peer",
+        "network",
+        dict(
+            type=parse_peer,
+            action="append",
+            default=[],
+            metavar="HOST[:PORT]",
+            help="a server for --cluster-route to reach by address, when Bonjour "
+            "does not find it (repeatable; the port defaults to 8000)",
+        ),
+    ),
+    # A model split across two Macs by its layers, which the server starts the
+    # engine with once the Macs agreed on them (server/stage.py).
     ServeOption(
         "--split",
         "network",
         dict(
-            action="append",
             type=parse_address,
-            default=[],
+            default=None,
             metavar="HOST:PORT",
-            help="run the model's layers across Macs: the stage at HOST:PORT "
-            "(repeatable, in layer order; a stage runs `splash stage`)",
+            help="run the model across this Mac, its head, and the one at "
+            "HOST:PORT, which runs `splash stage` with the same model",
         ),
     ),
     ServeOption(
         "--stage",
         "network",
         dict(
-            type=parse_address,
-            metavar="HOST:PORT",
-            help="hold a run of the model's layers for the head at HOST:PORT "
-            "(what `splash stage` starts)",
+            action="store_true",
+            default=False,
+            help="hold the last layers of the model for the Mac that heads its "
+            "split, and serve no requests (`splash stage` sets it)",
         ),
     ),
     ServeOption(
@@ -1529,9 +1573,9 @@ SERVE_OPTIONS = (
         "network",
         dict(
             type=parse_port,
-            default=0,
+            default=None,
             metavar="PORT",
-            help="the port this stage listens on for its head (default: 9330)",
+            help="the port a stage listens on for its head (default: 9330)",
         ),
     ),
     ServeOption(
@@ -1539,9 +1583,10 @@ SERVE_OPTIONS = (
         "network",
         dict(
             type=parse_layer_run,
+            default=None,
             metavar="A-B",
-            help="the layers this Mac holds, 0-based and inclusive (default: "
-            "the head places them by memory and bandwidth)",
+            help="the layers a stage holds, 0-based and inclusive, B the model's "
+            "last (default: its second half)",
         ),
     ),
 )
@@ -1597,6 +1642,16 @@ def check_serve_arguments(parser, args):
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
         )
+    if args.split and args.stage:
+        parser.error("--split names a head's stage, and --stage makes this Mac one")
+    if args.stage:
+        # Its head sends it layers' rows, and nobody requests.
+        args.cluster_route = False
+    if args.peer and not args.cluster_route:
+        parser.error("--peer names a server for --cluster-route")
+    for option in ("stage_port", "split_layers"):
+        if getattr(args, option) is not None and not args.stage:
+            parser.error(f"--{option.replace('_', '-')} is a stage's (splash stage)")
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "

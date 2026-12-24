@@ -314,10 +314,8 @@ std::vector<Qwen4Blocks> Qwen4Steps::prefillBlocks(uint32_t index, const QwenTar
         written + bytes > chunkBlockBytes(geometry_))
       throw std::invalid_argument("invalid Qwen4 prefill sequence");
     blocks.push_back(count ? Qwen4Blocks{backend_.view(records, written, bytes), count} : Qwen4Blocks{});
-    // The blocks the sequence's rows complete, their first positions and RoPE
-    // positions (the stage's chunks write them too: its rows begin past the
-    // head's).
-    if (count)
+    // A split's stage begins no chunk (preparePrefill), and writes its records here.
+    if (count && geometry_.heldLo())
       writeBlocks(sequence.chunk.committed_tokens, sequence.rows, sequence.request,
                   contents<BlockIndexerBlock>(blocks.back().records));
     written += bytes;

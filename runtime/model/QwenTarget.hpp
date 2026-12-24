@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -138,7 +139,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // The groups of lanes that may each have a decode step under way: a split's
   // head runs one group's layers while the stage runs the other's.
   [[nodiscard]] constexpr uint32_t decodeGroups() const noexcept {
-    return lanes > 1 && heldLo() == 0 && heldHi() < layers ? 2 : 1;
+    return lanes > 1 && !heldLo() && heldHi() < layers ? 2 : 1;
   }
   // The largest rank of the LoRA adapter its weights carry, zero without one:
   // a family that applies adapters plans its fp32 low-rank scratch rows by it.
@@ -185,7 +186,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> gateUpProjections;
 
   // Whether this Mac holds a run of the layers, not all of them.
-  [[nodiscard]] bool splitRun() const noexcept { return heldLo() || heldHi() != layers; }
+  [[nodiscard]] bool splitRun() const noexcept { return heldLayers() != layers; }
 
   // A Mac of a split holds no head image, nor a weight outside its run: an
   // empty projection is nothing a plan can size, and is not included. A model
@@ -257,15 +258,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
-    // A Mac of a split holds a run of the layers: its state and KV layers are
-    // those it holds (QwenHybridLayout::heldLayers); a Mac that runs alone
-    // holds every one, as its layouts describe.
-    const bool split = splitRun();
-    const uint32_t held = split ? heldHi() - heldLo() : layers;
     // The head's projections are checked where the head runs: a stage past it
     // runs none of them.
-    const bool headHere = !split || !heldLo();
-    return captured() && stateLayout.layers + kvLayout.attentionLayers == held &&
+    const bool headHere = !heldLo();
+    return captured() && stateLayout.layers + kvLayout.attentionLayers == heldLayers() &&
            (!stateLayout.layers || gdnShape().valid()) &&
            kvLayout.kvHeads == attentionKvHeads &&
            kvLayout.headDimension == attentionHeadDimension &&
@@ -331,11 +327,12 @@ struct QwenTargetPrefillSequence final {
   uint32_t stage = 0;
   // A split head's: the sequence's physical pages, its blocks' base pages and
   // window pages (ModelBatchItem::windowTables), which the stages keep its K/V
-  // under too, whether they check what they hold of them (not a warmup's),
-  // and the states they save in these rows.
+  // under too, whether they check what they hold of them (not a warmup's), the
+  // images that place its rows, and the states they save in these rows.
   std::span<const uint32_t> stagePages;
   std::span<const std::vector<uint32_t>> stageWindows;
   bool stageChecked = true;
+  std::span<const split::ImageRows> stageImages;
   std::vector<QwenTargetStageSave> stageSaves;
   uint32_t rowBegin = 0;
   uint32_t rows = 0;
@@ -701,46 +698,25 @@ public:
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 
   // ---- a model split across Macs by layers (model/QwenTargetSplit.cpp) ----
-  // This Mac holds trunk layers [lo, hi); the head (lo 0) keeps the
-  // embedding, what its family runs after its layers and the head, and sends
-  // the rows' state to the other Macs at the end of its layers, where they run
-  // theirs and send it back (remote, null on a stage and on a Mac that runs
-  // alone).
-  void setSplit(uint32_t lo, uint32_t hi, std::shared_ptr<Remote> remote);
-  // The bytes of one row the split's wire carries: the residual stream, and
-  // the block output and injection weights of a family whose next layer adds
-  // them. Zero for a family that does not split.
-  struct SplitRowBytes final {
-    size_t stream = 0, hidden = 0, injection = 0;
-    [[nodiscard]] size_t total() const noexcept { return stream + hidden + injection; }
-  };
-  [[nodiscard]] virtual SplitRowBytes splitRowBytes() const noexcept { return {}; }
+  // The trunk's layers this Mac holds (heldBy): all of them on a Mac alone. A
+  // head holds the first, the embedding, and what its family runs after the
+  // layers; it sends its last layer's rows to the Mac of the others, which
+  // runs those and sends the rows back.
+  [[nodiscard]] uint32_t heldLo() const noexcept { return geometry_.heldLo(); }
+  [[nodiscard]] uint32_t heldHi() const noexcept { return geometry_.heldHi(); }
+  void setRemote(std::shared_ptr<Remote> remote) { remote_ = std::move(remote); }
+  // The bytes of a row between two layers, its residual stream, which is all the
+  // wire carries of it: the last layer before a hand-off adds everything to it.
+  // Zero for a family that does not split.
+  [[nodiscard]] virtual size_t splitRowBytes() const noexcept { return 0; }
   // The stages a head sends its rows to: none on a stage or a Mac alone.
   [[nodiscard]] const std::shared_ptr<Remote> &splitRemote() const noexcept { return remote_; }
-  // A stage's draft captures of the layers it runs, which its head's draft
-  // reads: the rows after them go back to the head after the pass's state,
-  // one slot's rows per capture layer, in capture slot order.
-  void setStageCaptures(std::span<const uint32_t> layers, std::span<const uint32_t> slots) {
-    stageCaptureLayers_.assign(layers.begin(), layers.end());
-    stageCaptureSlots_.assign(slots.begin(), slots.end());
-  }
-  // The spans of a stage's pass whose rows are captured and sent back.
-  void setStageCaptureSpans(std::span<const split::CaptureSpan> spans) {
-    stageCaptureSpans_.assign(spans.begin(), spans.end());
-  }
-  // The trunk's layer ids the draft reads, its capture slots' (the draft
-  // layout's, DFlashDraftLayout::targetLayers), which the hop sends the
-  // stages past this Mac's run.
-  void setStageCaptureIds(std::span<const uint32_t> ids) { stageCaptureIds_.assign(ids.begin(), ids.end()); }
-  // The trunk layers whose mixes this Mac captures for the draft: a
-  // draftReadsNextMix family's draft reads the mix of the layer after an id,
-  // so id `d` is captured by layer `d + 1` (the head's layer 19's mix by
-  // layer 20, on a stage); any other family's by the id's own layer.
+  // The trunk layer that captures what the draft reads of the layer `id`: the
+  // one after it where the draft reads the next layer's mix
+  // (draftReadsNextMix), so that a stage's first layer captures the head's last.
   [[nodiscard]] uint32_t captureLayer(uint32_t id) const noexcept {
     return geometry_.draftReadsNextMix ? id + 1 : id;
   }
-  [[nodiscard]] uint32_t layerLo() const noexcept { return lo_; }
-  [[nodiscard]] uint32_t layerHi() const noexcept { return hi_; }
   // A head's hand-off in a decode graph that runs as two commands: where the
   // graph is cut, and the exchange with the stage between the two, which
   // blocks until the stage's rows are in the step's buffers and may run on
@@ -756,44 +732,28 @@ public:
   // A head's final hidden of its last pass, which its family wrote after the
   // hop: rows of the hidden size.
   [[nodiscard]] metal::MetalBuffer splitFinalHidden() const { return splitFinalHidden_; }
-  // A stage's next pass: where its rows come from and where they go, the
-  // wire's buffers (set by the stage's runtime before it encodes the pass).
-  struct StageRows {
-    const void *x = nullptr;
-    const void *y = nullptr;
-    const void *inj = nullptr;
-  };
-  struct StageResult {
-    void *x = nullptr;
-    void *y = nullptr;
-    void *inj = nullptr;
-    // The rows of the draft's captures of this run's layers (a row of every
-    // capture's hidden values), one capture layer a slot, in order.
+  // A stage's next pass, set before it is encoded: its rows in, the stream of
+  // its last `back` rows out, and the rows the head's draft reads of the layers
+  // held here, a capture slot after the other in `slots`, each its `spans`.
+  struct StagePass final {
+    const void *in = nullptr;
+    void *out = nullptr;
+    uint32_t back = 0;
     void *captures = nullptr;
+    std::vector<uint32_t> slots;
+    std::vector<split::CaptureSpan> spans;
   };
-  // A stage's decode step captures into the decode arena's rows, which it
-  // holds for its pass's end (setStageRows' out.captures reads them).
-  void setStageDecodeCaptured(metal::MetalBuffer rows) { stageDecodeCaptured_ = std::move(rows); }
-  void setStageRows(StageRows in, StageResult out) {
-    stageIn_ = in;
-    stageOut_ = out;
-  }
+  void setStagePass(StagePass pass) { stagePass_ = std::move(pass); }
+  [[nodiscard]] const StagePass &stagePass() const noexcept { return stagePass_; }
+  // Copies that pass's rows out once its command completed.
+  void takeStageRows() const { takeStageRows_(); }
+  // Whether a decode step's layers may be added range by range, as a prompt's
+  // passes are: what a layer leaves the next lies in the step's scratch.
+  [[nodiscard]] virtual bool decodesInRanges() const noexcept { return false; }
 
 protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              const ops::ExecutionPlans &operators);
-
-  // The first trunk layer this Mac holds: a stage of a split holds a run of
-  // the model's layers and numbers them from its first, so its weights and its
-  // per-layer counters begin there; 0 for a Mac that holds every layer (or
-  // the first ones).
-  [[nodiscard]] uint32_t heldLo() const noexcept { return lo_; }
-
-  // A step's rows between two layers, as a split's wire carries them
-  // (splitRowBytes): empty buffers for what a family has none of.
-  struct SplitBuffers final {
-    metal::MetalBuffer stream, hidden, injection;
-  };
 
   // The state a prefill command's layers share for one of its chunks: its
   // rows, their buffers and plans, the K/V they attend and the command's
@@ -854,8 +814,9 @@ protected:
     // A decode step's own buffers; none for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
     // Whether the command's steps each run through the range's layers before
-    // the next begins (a split head's), and whether this is the last.
-    bool stepMajor = false, last = true;
+    // the next begins (a split head's), whether this is the last, and whether
+    // the draft reads rows of any of them.
+    bool stepMajor = false, last = true, captures = false;
     [[nodiscard]] uint32_t outputRows() const noexcept {
       return readRows.empty() ? rows : static_cast<uint32_t>(readRows.size());
     }
@@ -905,23 +866,20 @@ protected:
   template <class Step, class Layers>
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefillLayers(std::span<Step> steps, const Layers &layers,
                                                                  QwenPrefillLayers range) const {
-    // The range is of the model's trunk layers; a family that holds a run of
-    // them (a split's stage) numbers the layers it holds from the run's first
-    // (heldLo), which its weights and counters are indexed by.
-    const uint32_t base = layers.heldLo();
-    // Only a range of the model's layers from its first begins the steps: a
-    // stage's rows come from its head, their inputs already written.
-    if (!range.first && base == 0)
+    if (!range.first)
       for (Step &step : steps) layers.addPrefillBegin(step);
-    // The layers between this Mac's run's first and this pass's, by the
-    // trunk's kinds: the step's counters already begin at the run's first
-    // (QwenTarget::prefillStep).
-    for (uint32_t index = base; index < range.first; ++index)
-      for (Step &step : steps) ++(geometry_.isFullAttentionLayer(index) ? step.attentionLayer : step.gdnLayer);
+    // The steps' counters begin at this Mac's first layer (prefillStep).
+    for (uint32_t index = heldLo(); index < range.first; ++index)
+      for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
     const bool stepMajor = steps.front().stepMajor;
+    // The layers between two breaks of a command. A split's decode step, whose
+    // layers take about 1 ms each, pays more for its buffers than it leaves the
+    // display: two M1 Pros ran a cycle in 63.4 ms with one a layer, 61.2 ms with
+    // one every five.
+    const uint32_t together = steps.front().decode && geometry_.splitRun() ? 5 : 1;
     for (size_t at = 0; stepMajor && at < steps.size(); ++at)
       for (uint32_t index = range.first; index < range.end; ++index) {
         Step &step = steps[at];
@@ -935,11 +893,6 @@ protected:
       }
     for (uint32_t index = range.first; !stepMajor && index < range.end; ++index) {
       const uint32_t attentionLayer = steps.front().attentionLayer;
-      // The attention layers before this layer, by the trunk's numbering (a
-      // stage's spilled history is its own layers' KV pool).
-      uint32_t trunkAttentionLayers = 0;
-      for (uint32_t before = 0; before < index; ++before) trunkAttentionLayers += geometry_.isFullAttentionLayer(before);
-      // The family's layers are the trunk's: it translates to its own run.
       for (Step &step : steps) layers.addPrefillLayer(step, index);
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
@@ -949,7 +902,7 @@ protected:
           split && (steps.size() == 1 || index + 1 == range.end || geometry_.captureSlot(index)))
         split->join(steps.front().graph);
       if (steps.front().attentionLayer != attentionLayer)
-        steps.front().spilled.layerEnd(steps.front().graph, trunkAttentionLayers);
+        steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
       const ops::BlockMoeWeights *ffn = layers.moe(index);
       const bool streams = ffn && ffn->stream;
       if (streams)
@@ -961,12 +914,12 @@ protected:
         layers.addPrefillExperts(steps[at], index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      if (operators_.calibration().simdgroupMma && index + 1 < range.end && (index + 1 - range.first) % together == 0)
+        steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
-    // Only the head's range ends the rows: at its last held layer (a Mac that
-    // runs alone holds every layer). A stage past it never ends them.
-    if (base != 0 || range.end != geometry_.heldHi()) return outputs;
+    // A split's stage runs nothing after its layers.
+    if (heldLo() || range.end != heldHi()) return outputs;
     outputs.reserve(steps.size());
     for (Step &step : steps) {
       requireLayerPartition(step.gdnLayer, step.attentionLayer);
@@ -976,26 +929,33 @@ protected:
   }
   // A prefill's layers on a Mac of a split, and as they are on a Mac alone:
   // a head's chunks run one after another, each handed to the stage at the
-  // head's last layer (its family's addHop); a stage's rows come in before its layers and go out
-  // after them (splitBuffers).
+  // head's last layer (its family's addHop); a stage's rows come in before its
+  // layers and go out after them (its family's splitStream).
   template <class Step, class Layers>
   [[nodiscard]] std::vector<metal::MetalBuffer> addSplitLayers(std::span<Step> steps, const Layers &layers,
                                                                QwenPrefillLayers range) const {
+    const bool captures = std::ranges::any_of(steps, [](const Step &step) {
+      return std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &sequence) {
+        return sequence.captureCount != 0;
+      });
+    });
     for (Step &step : steps) {
       step.stepMajor = remote_ && steps.size() > 1 && !step.decode;
       step.last = &step == &steps.back();
+      step.captures = captures;
     }
-    if (!lo_) return addPrefillLayers(steps, layers, range);
-    const SplitBuffers rows = layers.splitBuffers(steps.front());
-    addStageRowsIn(steps.front(), rows);
-    std::vector<metal::MetalBuffer> outputs = addPrefillLayers(steps, layers, range);
-    addStageRowsOut(steps.front(), rows);
-    return outputs;
+    if (!heldLo()) return addPrefillLayers(steps, layers, range);
+    // The stage runs one command at a time: its rows are the CPU's to write
+    // before it and to read after it.
+    const metal::MetalBuffer stream = layers.splitStream(steps.front());
+    if (range.first == heldLo()) std::memcpy(stream.contents(), stagePass_.in, steps.front().rows * splitRowBytes());
+    if (range.end == heldHi()) leaveStageRows(steps.front(), stream);
+    return addPrefillLayers(steps, layers, range);
   }
-  void addStageRowsIn(const PrefillStep &step, const SplitBuffers &rows) const;
-  void addStageRowsOut(const PrefillStep &step, const SplitBuffers &rows) const;
-  // A head's hand-off after its last layer.
-  void addHop(PrefillStep &step, const SplitBuffers &rows) const;
+  void leaveStageRows(const PrefillStep &step, const metal::MetalBuffer &stream) const;
+  // A head's hand-off of a step's rows after its last layer; whether any come
+  // back, which the family's end of the model then reads.
+  bool addHop(PrefillStep &step, const metal::MetalBuffer &stream) const;
   // Throws unless the shared attention (ops::PagedAttention) compiles the
   // geometry's heads, KV layout, output gate and RoPE: the check of a target
   // whose layers attend through it (addPrefillMixer).
@@ -1143,32 +1103,15 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
-  // The split (setSplit): the layers held here, and the other Macs of a head.
-  uint32_t lo_ = 0;
-  uint32_t hi_ = 0;
+  // The Mac that runs the layers after a split head's; null on any other.
   std::shared_ptr<Remote> remote_;
   // A head's final hidden of its last pass (splitFinalHidden).
   mutable metal::MetalBuffer splitFinalHidden_{};
 
 private:
   DecodeHop *decodeHop_ = nullptr;
-  // A stage's capture layers of its run (setStageCaptures), ascending, with
-  // each one's capture slot among the trunk's, and the decode arena's captured
-  // hidden rows of a stage's decode step.
-  std::vector<uint32_t> stageCaptureLayers_;
-  std::vector<uint32_t> stageCaptureSlots_;
-  std::vector<uint32_t> stageCaptureIds_;
-  // The rows a stage's pass captures and sends back: its chunks' rows at
-  // their source rows, each landing at the head's destination row.
-  std::vector<split::CaptureSpan> stageCaptureSpans_;
-  metal::MetalBuffer stageDecodeCaptured_;
-  // The hop's event, which the GPU signals and the host step waits for, and
-  // its last value (mutable: the hop runs inside a const layer step).
-  mutable metal::SharedEvent hopEvent_{};
-  mutable uint64_t hopValue_ = 0;
-  // A stage's rows of the next pass (setStageRows).
-  StageRows stageIn_{};
-  StageResult stageOut_{};
+  StagePass stagePass_{};
+  mutable std::function<void()> takeStageRows_;
 
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
                       QwenPrefillLayers layers) const;

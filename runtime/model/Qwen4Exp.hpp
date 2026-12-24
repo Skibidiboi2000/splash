@@ -51,6 +51,7 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   static constexpr std::string_view modelType = "qwen4_exp_text";
   static constexpr std::array<std::string_view, 1> otherModelTypes{"qwen4_moe_text"};
   static constexpr std::string_view ggufArchitecture = "qwen4exp";
+  static constexpr bool splitsAcrossMacs = true;
   // The PLE n-gram hash's end-of-sequence token, the first stop token, which
   // cuts an n-gram short; and the token it reads at every position of an
   // image, which a prompt holds there (<|image_pad|>, server/frontend.py). A

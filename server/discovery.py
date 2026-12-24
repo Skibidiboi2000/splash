@@ -11,10 +11,10 @@ Standard library only.
 
 import ctypes
 import dataclasses
+import functools
 import http.client
 import ipaddress
 import os
-import secrets
 import select
 import socket
 import statistics
@@ -86,18 +86,29 @@ def _interface_for(ipv4):
     return _route_get(ipv4).get("interface", "")
 
 
+@functools.cache
+def _hardware_ports():
+    """This Mac's network ports, their names by BSD interface."""
+    ports, name = {}, ""
+    for line in (_run(["networksetup", "-listallhardwareports"]) or "").splitlines():
+        key, _, value = line.partition(": ")
+        if key == "Hardware Port":
+            name = value
+        elif key == "Device":
+            ports[value] = name
+    return ports
+
+
 def _interface_kind(bsd):
-    """What a BSD interface name says about the link: this Mac, Wi-Fi,
-    Ethernet, Thunderbolt or just network."""
+    """What a BSD interface is: this Mac, Wi-Fi, Ethernet, Thunderbolt or
+    just network."""
     if bsd.startswith("lo"):
         return "this Mac"
-    if bsd == "en0":
-        return "Wi-Fi"
-    if bsd == "en1":
-        return "Ethernet"
-    if bsd.startswith("bridge") or "thunderbolt" in bsd.lower():
-        return "Thunderbolt"
-    return "network"
+    port = _hardware_ports().get(bsd, "")
+    for kind in ("Wi-Fi", "Thunderbolt", "Ethernet"):
+        if kind in port:
+            return kind
+    return "Ethernet" if "LAN" in port else "network"
 
 
 def bonjour_error(code):
@@ -131,14 +142,14 @@ def this_mac():
     )
 
 
-def new_id() -> str:
-    """A fresh random ID for this server, 16 hex digits."""
-    return secrets.token_hex(8)
-
-
 def lan_address():
-    """The IPv4 address of the default route's interface, or "" when
-    this Mac is not on a network."""
+    """The IPv4 address of the default route's interface, or "" when this Mac
+    is not on a network, read twice a minute: each record holds it."""
+    return _lan_address(time.monotonic() // 30)
+
+
+@functools.lru_cache(maxsize=1)
+def _lan_address(_):
     iface = _route_get("default").get("interface", "")
     if iface and not iface.startswith(("lo", "utun")):
         addr = _ipconfig(iface)
@@ -300,9 +311,12 @@ class Advertiser:
     under the computer's own name, with its peer record as the TXT
     record, refreshed as the record changes."""
 
-    def __init__(self, port, info, service=SERVICE_TYPE):
+    def __init__(self, port, info, on_error=None, service=SERVICE_TYPE):
+        """`on_error` is told why advertising stopped working, each time it
+        does."""
         self._port = port
         self._info = info
+        self._on_error = on_error
         self._service = service
         self._lock = threading.Lock()
         self._error = ""
@@ -314,16 +328,20 @@ class Advertiser:
         )
         self._thread.start()
 
-    def _registered(self, ref, flags, err, name, regtype, domain, context):
+    def _failed(self, reason):
         with self._lock:
-            self._error = "" if err == kDNSServiceErr_NoError else bonjour_error(err)
+            known, self._error = self._error, reason
+        if reason and reason != known and self._on_error is not None:
+            self._on_error(reason)
+
+    def _registered(self, ref, flags, err, name, regtype, domain, context):
+        self._failed("" if err == kDNSServiceErr_NoError else bonjour_error(err))
 
     def _run(self):
         try:
             lib = _dns_sd()
         except (OSError, AttributeError) as e:
-            with self._lock:
-                self._error = f"Bonjour is not available: {e}"
+            self._failed(f"Bonjour is not available: {e}")
             return
         while not self._closed.is_set():
             txt = cluster.encode_txt(self._info())
@@ -345,8 +363,7 @@ class Advertiser:
                 None,
             )
             if err != kDNSServiceErr_NoError:
-                with self._lock:
-                    self._error = bonjour_error(err)
+                self._failed(bonjour_error(err))
                 self._closed.wait(5.0)
                 continue
             with self._lock:
@@ -374,8 +391,7 @@ class Advertiser:
             if ready:
                 err = lib.DNSServiceProcessResult(ref)
                 if err != kDNSServiceErr_NoError:
-                    with self._lock:
-                        self._error = bonjour_error(err)
+                    self._failed(bonjour_error(err))
                     break
             now = time.monotonic()
             if now >= next_txt:
@@ -415,6 +431,31 @@ class Advertiser:
         self.close()
 
 
+def _get(conn, path, most, deadline):
+    """The body of a 200 of at most `most` bytes, read by `deadline`
+    (time.perf_counter); None for another answer."""
+    conn.request("GET", path)
+    response = conn.getresponse()
+    body = b""
+    while piece := response.read1(most + 1 - len(body)):
+        body += piece
+        if len(body) > most or time.perf_counter() > deadline:
+            conn.close()
+            return None
+    return body if response.status == 200 else None
+
+
+def _cut(conn):
+    """Ends a read under way on the connection `conn` has, and any after it."""
+    conn.timeout = 0.001
+    sock = conn.sock
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
 class _Entry:
     """One server the browser knows of, by Bonjour name or by address."""
 
@@ -445,9 +486,7 @@ class Browser:
     def __init__(self, service=SERVICE_TYPE, peers=()):
         self._service = service
         self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
         self._entries = {}
-        self._changes = 0
         self._error = ""
         self._closed = False
         self._threads = []
@@ -469,8 +508,10 @@ class Browser:
         with self._lock:
             if self._closed:
                 return None
+            # A finished thread, as each read of a server is one, goes.
+            self._threads = [one for one in self._threads if one.is_alive()]
+            t.start()
             self._threads.append(t)
-        t.start()
         return t
 
     # -- Bonjour browsing -------------------------------------------------
@@ -479,7 +520,6 @@ class Browser:
         if err != kDNSServiceErr_NoError:
             with self._lock:
                 self._error = bonjour_error(err)
-                self._changes += 1
             return
         if not name:
             return
@@ -492,7 +532,6 @@ class Browser:
                 if entry is None:
                     entry = _Entry(sname)
                     self._entries[sname] = entry
-                    self._changes += 1
                 entry.ifaces.add(ifindex)
                 entry.domain = dom
                 if not entry.resolved and not entry.resolving:
@@ -504,7 +543,6 @@ class Browser:
                 if entry.ifaces:
                     return
                 del self._entries[sname]
-                self._changes += 1
         if start:
             self._start_resolve(sname)
 
@@ -636,7 +674,6 @@ class Browser:
                 entry.resolving = False
                 if not entry.resolved:
                     entry.retry_at = time.monotonic() + 3.0
-                self._changes += 1
                 if entry.resolved and not entry.reading and entry.addrs:
                     entry.reading = True
                     job = (sorted(entry.addrs), entry.port)
@@ -730,19 +767,19 @@ class Browser:
                 return
             target = entry.target
             named = entry.named
+        # By its number: a server answers another Mac's requests that name it
+        # by address, and one by host name where it allows the name alone.
         hosts = list(addrs)
-        if not named and target:
-            found = self._addr_info(target)
-            if found:
-                hosts = found
-            else:
-                try:
-                    infos = socket.getaddrinfo(
-                        target, port, socket.AF_INET, socket.SOCK_STREAM
-                    )
-                    hosts = [ai[4][0] for ai in infos]
-                except OSError:
-                    pass
+        found = self._addr_info(target) if target and not named else []
+        if not found:
+            try:
+                infos = socket.getaddrinfo(
+                    target or hosts[0], port, socket.AF_INET, socket.SOCK_STREAM
+                )
+                found = [ai[4][0] for ai in infos]
+            except OSError:
+                pass
+        hosts = found or hosts
         if any(link_to(h) == "this Mac" for h in hosts):
             hosts = ["127.0.0.1"] + [h for h in hosts if h != "127.0.0.1"]
         m = self._read_server(hosts, port)
@@ -761,20 +798,21 @@ class Browser:
                 entry.fails = 0
             else:
                 entry.fails += 1
-            self._changes += 1
 
     def _read_server(self, hosts, port):
         """The peer record of the first host that answers /cluster and
         /health, with its round trip and link; None when none does."""
         for host in hosts:
-            conn = None
+            conn = cut = None
             try:
                 conn = http.client.HTTPConnection(host, port, timeout=1.0)
+                # Whatever it sends a byte at a time, its headers too.
+                cut = threading.Timer(kReadLimit, _cut, (conn,))
+                cut.daemon = True
+                cut.start()
                 deadline = time.perf_counter() + kReadLimit
-                conn.request("GET", "/cluster")
-                resp = conn.getresponse()
-                body = resp.read(cluster.kMaxClusterBody + 1)
-                if resp.status != 200 or len(body) > cluster.kMaxClusterBody:
+                body = _get(conn, "/cluster", cluster.kMaxClusterBody, deadline)
+                if body is None:
                     continue
                 m = cluster.parse_cluster(body)
                 if m is None or m.proto != cluster.PROTO:
@@ -784,10 +822,7 @@ class Browser:
                     if time.perf_counter() >= deadline:
                         break
                     t = time.perf_counter()
-                    conn.request("GET", "/health")
-                    r = conn.getresponse()
-                    data = r.read(4097)
-                    if r.status == 200 and len(data) <= 4096:
+                    if _get(conn, "/health", 4096, deadline) is not None:
                         times.append((time.perf_counter() - t) * 1000)
                 if not times:
                     continue
@@ -799,6 +834,8 @@ class Browser:
             except (OSError, TimeoutError, ValueError, http.client.HTTPException):
                 pass
             finally:
+                if cut is not None:
+                    cut.cancel()
                 if conn is not None:
                     try:
                         conn.close()
@@ -826,7 +863,10 @@ class Browser:
                     rtt_ms=-1,
                 )
             m = dataclasses.replace(entry.txt) if entry.txt else cluster.PeerInfo()
-            m.name = m.name or entry.name
+            # Any host names itself, and the name reaches a terminal.
+            m.name = m.name or "".join(
+                c if c.isprintable() else "?" for c in entry.name
+            )
             m.host = host
             m.port = entry.port
             m.rtt_ms = -1
@@ -837,19 +877,19 @@ class Browser:
         """The peers found so far: answered servers with their round
         trip, ones that have gone quiet marked rtt_ms -1, and ones that
         never answered as far as they are known."""
-        out = []
-        seen = set()
+        out = {}
         with self._lock:
-            for entry in self._entries.values():
+            for key, entry in self._entries.items():
                 m = self._peer_for(entry)
                 if m is None:
                     continue
-                if m.id:
-                    if m.id in seen:
-                        continue
-                    seen.add(m.id)
-                out.append(m)
-        return out
+                m = dataclasses.replace(m, named=entry.named)
+                # A server found by name and by address is one, which answers
+                # where either does.
+                known = out.get(m.id or key)
+                if known is None or known.rtt_ms < 0 <= m.rtt_ms:
+                    out[m.id or key] = m
+        return list(out.values())
 
     def wait(self, seconds):
         """Waits until seconds after the browser started, then up to a
@@ -871,11 +911,6 @@ class Browser:
                 break
             time.sleep(0.05)
 
-    def changes(self):
-        """How many times the peers or their state changed."""
-        with self._lock:
-            return self._changes
-
     def error(self):
         """Why Bonjour browsing is not working, or "" while it is."""
         with self._lock:
@@ -896,7 +931,6 @@ class Browser:
             if self._closed:
                 return
             self._closed = True
-            self._cond.notify_all()
             threads = list(self._threads)
         deadline = time.monotonic() + 2.0
         me = threading.current_thread()

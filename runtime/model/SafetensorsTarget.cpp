@@ -136,26 +136,13 @@ SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, W
                                                  SparseRowStoreOptions table, ExpertStoreOptions experts,
                                                  gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
-                   [planned] { planned->checkpoint.checkUnchanged(); },
-                   {plan.layerLo, (plan.layerHi ? plan.layerHi : plan.layerImages) - plan.layerLo}, plan.firstMoeLayer,
+                   [planned] { planned->checkpoint.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
                    std::move(table), experts, weights),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());
   SafetensorsTargetPlan::Images plannedImages = plan.images(planned_->checkpoint, options);
   planned_->images = std::move(plannedImages.images);
   float32Norms_ = plannedImages.float32Norms;
-  // A split's Mac holds a run of the layers: [layerLo, layerHi) of them, the
-  // images after them as they are (a head's, as GgufTargetLoader keeps them).
-  const uint32_t lo = plan.layerLo, hi = plan.layerHi ? plan.layerHi : plan.layerImages;
-  if (lo != 0 || hi != plan.layerImages) {
-    const size_t tail = planned_->images.size() - plan.layerImages;
-    std::vector<gguf::Image> held;
-    held.reserve(size_t(hi - lo) + tail);
-    for (uint32_t index = lo; index < hi; ++index) held.push_back(std::move(planned_->images[index]));
-    for (size_t index = plan.layerImages; index < plan.layerImages + tail; ++index)
-      held.push_back(std::move(planned_->images[index]));
-    planned_->images = std::move(held);
-  }
 }
 
 std::optional<TargetImages::StreamedTable> SafetensorsTargetLoader::streamTable() const {

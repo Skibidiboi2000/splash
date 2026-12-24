@@ -476,6 +476,8 @@ enum class StartFailureKind : uint8_t {
   // (MTLCommandBufferErrorOutOfMemory): another process holds what the
   // model's commands need; a retry would take it from that process.
   CommandMemory = 8,
+  // A split's stage, another Mac, cannot be reached or went away.
+  Stage = 9,
 };
 
 // What bounds a shortfall: the Metal budget this Mac gives, the one

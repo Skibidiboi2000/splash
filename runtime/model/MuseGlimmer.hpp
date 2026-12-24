@@ -78,6 +78,7 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
   // implementation rotates every row of a prompt at its index, an image's
   // too, and its RoPE has no axes of an image's grid.
   static constexpr bool sequentialImagePositions = true;
+  static constexpr bool splitsAcrossMacs = true;
   // The scale its queries take after their norm (a config's qk_scale_factor),
   // which is every weight of the q norm its GGUFs hold (attn_q_norm), beside
   // a k norm of 1s: no kernel takes it apart.

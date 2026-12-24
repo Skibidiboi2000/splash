@@ -30,23 +30,14 @@ namespace splash::model {
 struct GgufTargetPlan final {
   uint32_t layerImages = 0;
   uint32_t firstMoeLayer = 0;
-  // The layers planned, [layerLo, layerHi): a stage of a split plans only its
-  // run; a Mac that runs alone plans every one. `withTail` keeps the images
-  // after the layers (the head's, the embedding's and the table's), which a
-  // head of a split runs but a stage does not.
-  uint32_t layerLo = 0;
-  uint32_t layerHi = 0;
-  bool withTail = true;
   std::function<std::vector<gguf::Image>(const GgufFile &, gguf::PlanOptions)> images;
 };
 // A family whose GGUFs gguf::planImages plans as its layout's
 // ggufArchitecture, an image a layer; a family that plans its own declares
 // its overload beside its layout.
 template <class Layout> [[nodiscard]] GgufTargetPlan ggufTargetPlan(const Layout &layout) {
-  return {.layerImages = layout.layers,
-          .firstMoeLayer = layout.leadingDenseLayers,
-          .images = [layout](const GgufFile &file, gguf::PlanOptions options) {
-            return gguf::planImages(file, Layout::ggufArchitecture, layout, options);
+  return {layout.heldLayers(), layout.heldDenseLayers(), [layout](const GgufFile &file, gguf::PlanOptions options) {
+            return gguf::heldImages(gguf::planImages(file, Layout::ggufArchitecture, layout, options), layout);
           }};
 }
 
@@ -86,7 +77,6 @@ private:
                    gguf::Float16Weights weights);
 
   std::shared_ptr<Planned> planned_;
-  uint32_t layerLo_ = 0, layerHi_ = 0;
 };
 
 } // namespace splash::model

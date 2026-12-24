@@ -21,7 +21,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -37,8 +39,7 @@ from . import (
     json_codec,
     serve_options,
     serve_record,
-    stage_server,
-    stage_wire,
+    stage,
     unix_socket,
 )
 from . import router as routing
@@ -121,12 +122,7 @@ SSE_KEEPALIVE_SECONDS = 2.0
 # A client gone without a FIN or RST (a Mac asleep, off its network) sends
 # nothing a non-streaming request reads; keepalive probes the idle connection
 # and drops it once its peer stops answering, 60 s after its last data.
-TCP_KEEPALIVE_OPTIONS = (
-    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-    (socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30),
-    (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
-    (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
-)
+TCP_KEEPALIVE_OPTIONS = routing.KEEPALIVE_OPTIONS
 # A stream writes each event as the engine produces it, and Nagle's algorithm
 # holds a small write until the client has acknowledged the one before, a
 # round trip or longer: a stream's connection sends each write as it is made.
@@ -471,8 +467,18 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # Inactivity allowed at any point, plus the body at the upload rate.
         return HTTP_IO_TIMEOUT + length / HTTP_UPLOAD_BYTES_PER_SECOND
 
+    # A body read for a peer that did not serve its request (_relayed).
+    _held_body = None
+
     def _read_body(self, deadline):
         """The request's raw body bytes, read by `deadline`."""
+        if self._held_body is not None:
+            # Checked as it was read (_relayed).
+            payload, self._held_body = self._held_body, None
+            self._body_reservation = RequestBodyReservation(
+                self.server.request_bodies, len(payload)
+            )
+            return payload
         if self.headers.get_all("Transfer-Encoding"):
             raise APIError(400, "transfer encoding is not supported")
         encodings = self.headers.get_all("Content-Encoding", [])
@@ -524,13 +530,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         finally:
             self._unread_body = length - len(payload)
             self.connection.settimeout(HTTP_IO_TIMEOUT)
-        return bytes(payload)
+        return payload
 
     def _read_json_body(self, deadline):
         """The request's body, a JSON object, read by `deadline`."""
         payload = self._read_body(deadline)
         try:
             text = payload.decode(json.detect_encoding(payload), "surrogatepass")
+            payload.clear()
             body = json_codec.loads(text)
         except ValueError:
             # Text that is not JSON, or JSON nested past json_codec.MAX_DEPTH.
@@ -573,21 +580,28 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._dispatch("DELETE")
 
-    def _forwardable(self):
-        """Whether the request is a /v1 one a peer serves: this server routes,
-        and the path is an API's, not this Mac's memory release."""
-        return (
-            self.server.router is not None
-            and self.route.startswith("/v1/")
-            and self.route != "/v1/memory/release"
-        )
+    def _routed_to(self):
+        """The peer that serves the request in this Mac's place, if any: of a
+        server that routes, and an API's path, but what is this Mac's own: its
+        memory, its GPU's share and the names its clients use."""
+        if (
+            self.server.router is None
+            or not self.route.startswith("/v1/")
+            or self.route.startswith(("/v1/memory/", "/v1/gpu-share", "/v1/models"))
+        ):
+            return None
+        return self.server.router.peer()
 
     def _dispatch(self, method):
         """Serve a request of `method`, which carries no body, by its route."""
         route, captured = find_route(self.route, method)
-        if route is not None and self._forwardable():
-            self._forward(self.command, None)
-        elif route is None:
+        if (
+            route is not None
+            and (peer := self._routed_to()) is not None
+            and self._forward(peer, self.command, None, math.inf)
+        ):
+            return
+        if route is None:
             # A read of a path no route serves is a client probing for an API
             # it might speak (Hermes tries five at each start): it is
             # answered 404 without a console line. A DELETE, or a read of a
@@ -628,15 +642,22 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.response_started = True
 
-    def _forward(self, method, body):
-        """Relay the request to a peer that serves it, writing its answer
-        back: headers, then the body as it arrives, an event stream flushed
-        chunk by chunk with a keepalive while the peer is silent. A client
-        that leaves cancels the peer's request."""
+    def _forward(self, peer, method, body, deadline):
+        """Relay the request to `peer`, writing its answer back: headers, then
+        the body as it arrives, an event stream flushed chunk by chunk with a
+        keepalive while the peer is silent. A client that leaves cancels the
+        peer's request. False where the peer did not serve it, which this
+        server then does."""
         if self.command == "HEAD":
             # A HEAD is read as GET, whose body is sent but never written.
             method = "GET"
-        started = {"stream": False, "status": 0, "headers": {}, "chunks": []}
+        started = {
+            "stream": False,
+            "status": 0,
+            "headers": {},
+            "chunks": [],
+            "end": b"",
+        }
         last = [time.monotonic()]
         try:
             self.server.router.forward(
@@ -644,6 +665,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 self.path,
                 dict(self.headers.items()),
                 body,
+                to=peer,
+                names=self.app.model_names,
+                deadline=deadline,
                 on_headers=lambda status, headers: self._forward_headers(
                     started, status, headers
                 ),
@@ -651,12 +675,17 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 on_done=lambda err: self._forward_done(started, last, err),
                 on_idle=lambda: self._forward_idle(started, last),
             )
+        except routing.PeerFailed as failure:
+            if failure.fault:
+                print_status(f"Cluster · {failure}; it is served here")
+            return False
         except APIError as error:
             self.safe_error(error, log=error.status >= 500)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             # The client is gone: nothing to write, and the router has
             # cancelled the peer's request.
             pass
+        return True
 
     def _forward_headers(self, started, status, headers):
         started["status"], started["headers"] = status, headers
@@ -672,6 +701,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if started["stream"]:
             self.wfile.write(chunk)
             self.wfile.flush()
+            started["end"] = (started["end"] + chunk)[-2:]
             last[0] = time.monotonic()
             self._last_sse_write = last[0]
         else:
@@ -680,7 +710,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def _forward_idle(self, started, last):
         if self.client_disconnected():
             raise ConnectionResetError
-        if started["stream"] and time.monotonic() - last[0] >= SSE_KEEPALIVE_SECONDS:
+        # Between events alone: a chunk may end inside one.
+        if (
+            started["stream"]
+            and started["end"] in (b"", b"\n\n")
+            and time.monotonic() - last[0] >= SSE_KEEPALIVE_SECONDS
+        ):
             self.wfile.write(b": splash-keepalive\n\n")
             self.wfile.flush()
             last[0] = time.monotonic()
@@ -688,6 +723,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def _forward_done(self, started, last, err):
         if started["stream"]:
+            # "cancelled" is the client's leaving.
             if err is not None and err != "cancelled":
                 self.wfile.write(self._stream_error(err))
                 self.wfile.flush()
@@ -697,7 +733,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 self.abort_connection()
             return
         if err is not None:
-            self.safe_error(APIError(502, self._peer_error(err), "server_error"))
+            self.safe_error(self._relay_error(err))
             return
         payload = b"".join(started["chunks"])
         self._relay_headers(started["status"], started["headers"], length=len(payload))
@@ -721,17 +757,24 @@ class FrontendHandler(BaseHTTPRequestHandler):
             # Already closed by the client: it cannot read the reply anyway.
             pass
 
-    def _peer_error(self, err):
+    def _relay_error(self, err):
+        """The error of a relayed reply that ended early (Router.forward)."""
+        if err == routing.TIMED_OUT:
+            return APIError(504, err, "request_timeout")
+        if err == routing.SHUTTING_DOWN:
+            return APIError(503, err, "server_shutdown")
         model = cluster.model_base(self.server.router.model)
-        return (
+        return APIError(
+            502,
             f"The Mac running {model} stopped answering in the middle of the "
-            f"reply ({err})."
+            f"reply ({err}).",
+            "server_error",
         )
 
     def _stream_error(self, err):
         """The error event a stream that ended early sends, in its API's
         dialect."""
-        error = APIError(502, self._peer_error(err), "server_error")
+        error = self._relay_error(err)
         if self.route == "/v1/messages":
             return (
                 b"event: error\ndata: "
@@ -742,7 +785,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             return (
                 b"event: error\ndata: "
                 + json_codec.encode(
-                    {"type": "error", "code": "server_error", "message": error.message}
+                    {"type": "error", "code": error.code, "message": error.message}
                 )
                 + b"\n\n"
             )
@@ -771,7 +814,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"status": "ok"})
 
     def _get_cluster(self):
-        if self.server.private:
+        if not self.server.advertise:
             self.safe_error(APIError(404, "not found", "not_found"))
         else:
             self.send_json(200, cluster.to_json(self.server.cluster_info()))
@@ -855,23 +898,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if route is None:
             self.safe_error(APIError(404, "not found", "not_found"))
             return
-        if self._forwardable():
-            # The peer does its own admission and refuses what it cannot serve.
-            self._body_reservation = None
-            try:
-                with self.app.latencies.measure("upload"):
-                    body = self._read_body(started_at + self.app.request_timeout)
-                self._forward("POST", body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except TimeoutError:
-                self.safe_error(APIError(408, "HTTP I/O timed out", "request_timeout"))
-            except APIError as error:
-                self.safe_error(error, log=error.status >= 500)
-            finally:
-                if self._body_reservation is not None:
-                    self._body_reservation.release()
-                    self._body_reservation = None
+        if (peer := self._routed_to()) is not None and self._relayed(peer, started_at):
             return
         refusal = None if route.prompt_only else self.app.backend.refusal()
         if refusal is not None:
@@ -925,6 +952,31 @@ class FrontendHandler(BaseHTTPRequestHandler):
             admission.release()
             self.app.latencies.observe("http_request", time.monotonic() - started_at)
 
+    def _relayed(self, peer, started_at):
+        """Whether the POST was answered without this server's engine: `peer`
+        does its own admission. Where it did not serve the request, the body
+        read for it waits for _read_body."""
+        self._body_reservation = None
+        deadline = started_at + self.app.request_timeout
+        try:
+            with self.app.latencies.measure("upload"):
+                body = self._read_body(deadline)
+            if not self._forward(peer, "POST", body, deadline):
+                self._held_body = body
+                return False
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except TimeoutError:
+            self.safe_error(APIError(408, "HTTP I/O timed out", "request_timeout"))
+        except APIError as error:
+            self.safe_error(error, log=error.status >= 500)
+        finally:
+            if self._body_reservation is not None:
+                self._body_reservation.release()
+                self._body_reservation = None
+        self.app.latencies.observe("http_request", time.monotonic() - started_at)
+        return True
+
     def _serve(self, route, started_at):
         """Read the request and serve it: answer it, or prepare the
         generation it asks for and return its job and the function that
@@ -932,7 +984,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if route.fieldless and not self._unread_body:
             body = {}
         else:
-            with self.app.latencies.measure("upload"):
+            # A body held for a peer was measured as it was read.
+            held = self._held_body is not None
+            with nullcontext() if held else self.app.latencies.measure("upload"):
                 body = self._read_json_body(started_at + self.app.request_timeout)
             # A field set to null is one left out, as clients that write every
             # field they do not set as null mean it.
@@ -953,6 +1007,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def submit(self, job):
         """Submit `job` unless its deadline has passed or its client has
         left; from then on a failure cancels it."""
+        if self.server.stage_port:
+            raise APIError(
+                421,
+                "this Mac runs some layers of a model split across Macs: send "
+                "requests to the Mac that heads the split",
+                "split_stage",
+            )
         remaining_request_time(job.deadline)
         if self.client_disconnected():
             raise ConnectionResetError("client disconnected before submission")
@@ -977,6 +1038,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
         )
 
     def _post_memory_release(self, body, deadline):
+        if self.server.stage_port:
+            raise APIError(
+                409,
+                "this Mac's layers serve the head of a split, which may need them "
+                "at any moment",
+                "split_stage",
+            )
         weights = self.app.backend.release_weights().get("weights") or {}
         # A restore leaves the weights released until its last image is back.
         if weights.get("released") is True and weights.get("restoring") is False:
@@ -1396,7 +1464,7 @@ class FrontendServer(HTTPServer):
         webui=True,
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         allowed_origins=(),
-        private=False,
+        advertise=False,
     ):
         if (
             isinstance(max_request_bytes, bool)
@@ -1410,18 +1478,14 @@ class FrontendServer(HTTPServer):
         )
         self.api_key = api_key
         self.webui = webui
-        # A private server answers no cluster question about itself.
-        self.private = bool(private)
+        # Whether it tells other Macs, which name no API key, what it runs.
+        self.advertise = bool(advertise)
         # What routes requests to peers, which a clustered server sets.
         self.router = None
-        # A layer split: the port this Mac's stage listens on (0 otherwise)
-        # and the id of the head whose layers it holds, which cluster_info
-        # reports.
+        # On a split's stage, the port its head reaches it on and that head's id
+        # (cluster_info); 0 on any other Mac.
         self.stage_port = 0
-        # The head this Mac's stage holds layers for (its id and name), which
-        # the split's link names.
         self.stage_of = ""
-        self.split_stage = None
         path = unix_socket.path(address[0])
         if path is not None:
             self.address_family = socket.AF_UNIX
@@ -1478,7 +1542,7 @@ class FrontendServer(HTTPServer):
         }
         status["console"] = console_stats()
         status["cluster"] = {
-            "private": self.private,
+            "advertised": self.advertise,
             "peer": cluster.to_json(self.cluster_info(status)),
         }
         return status
@@ -1504,8 +1568,11 @@ class FrontendServer(HTTPServer):
         (fetched when not given)."""
         if status is None:
             status = self.app.status()
+        # A server that routes serves no other's requests, so that none is
+        # sent around.
         whole = (
-            not status.get("streamed_experts")
+            self.router is None
+            and not status.get("streamed_experts")
             and not status.get("streamed_table")
             and status.get("ready") is True
         )
@@ -1543,22 +1610,14 @@ class FrontendServer(HTTPServer):
             tok_s = 0.0
         routes_to = ""
         if self.router is not None:
-            # A server that routes serves no model itself: peers see where
-            # its requests go, and how fast the Mac there decodes.
-            whole = False
+            # Peers see where its requests go, and how fast the Mac there
+            # decodes.
             last = self.router.last()
             if last is not None:
                 routes_to = last.name or last.host
                 tok_s = last.tok_s
             else:
                 tok_s = 0.0
-        # A stage's record: the port it listens on, and the head it holds
-        # layers for, once one has said hello (its id, else its name).
-        stage = self.split_stage
-        stage_of = ""
-        if stage is not None:
-            head = getattr(stage, "head", None) or {}
-            stage_of = str(head.get("id") or head.get("name") or "")
         return cluster.PeerInfo(
             proto=cluster.PROTO,
             id=self.instance_id,
@@ -1577,7 +1636,7 @@ class FrontendServer(HTTPServer):
             link="",
             since=self.started_at,
             stage_port=self.stage_port,
-            stage_of=stage_of,
+            stage_of=self.stage_of,
         )
 
     @property
@@ -1695,38 +1754,15 @@ def parse_args(argv=None):
     # The launcher's, not a serve option: where the app follows a start and
     # reads why one failed (serve_record).
     parser.add_argument("--serve-record", type=Path, metavar="PATH")
-    # The cluster options, which the launcher passes on and the app does not
-    # offer (launcher-only, like --model): nothing listens for peers unless
-    # asked to.
-    parser.add_argument(
-        "--private",
-        action="store_true",
-        default=False,
-        help="answer no cluster question and advertise nothing",
-    )
-    parser.add_argument(
-        "--peer",
-        action="append",
-        default=[],
-        metavar="HOST[:PORT]",
-        help="another Splash server to reach by address (repeatable)",
-    )
-    parser.add_argument(
-        "--local",
-        action="store_true",
-        default=False,
-        help="run the model here and route nothing to peers",
-    )
-    parser.add_argument(
-        "--cluster-route",
-        action="store_true",
-        default=os.environ.get("SPLASH_CLUSTER_ROUTE") == "1",
-        help="route /v1 requests to a peer even when this Mac runs the model "
-        "whole (default: SPLASH_CLUSTER_ROUTE=1)",
-    )
     serve_options.add_serve_arguments(parser)
     args = parser.parse_args(argv)
     serve_options.check_serve_arguments(parser, args)
+    # The layers a split gives this Mac, once its Macs agreed (_split_run).
+    args.split_run = None
+    if (args.split or args.stage) and args.idle_release is None:
+        # An idle Mac's memory goes back because the SSD cache keeps its
+        # prompts, which a split has none of.
+        args.idle_release = math.inf
     if not 0 <= args.port <= 65535:
         parser.error("--port must be in [0, 65535]")
     return args
@@ -1769,14 +1805,6 @@ def _prefill_bound_scope(args):
     return args.prefill_bound_scope or "buffer"
 
 
-def _layer_run(text):
-    """A --split-layers run, A-B, as (first, last); (0, 0) for none."""
-    if not text:
-        return (0, 0)
-    first, _, last = text.partition("-")
-    return (int(first), int(last))
-
-
 def _native_command(
     args,
     model_root,
@@ -1802,45 +1830,19 @@ def _native_command(
         prefill_bound_ms = _prefill_bound(args)
     if prefill_bound_scope is None:
         prefill_bound_scope = _prefill_bound_scope(args)
-    # A Mac of a layer split runs its own run of the layers: the head's engine
-    # serves as usual, with its first stage's address (--split), and a stage's
-    # engine serves the head's passes (stage-native) after its model's
-    # arguments and before the head's address.
-    # A stage's run is --split-layers' or the head's assignment (main starts
-    # its engine for it before the head's passes: args.split_lo/split_hi); a
-    # head's is from layer 0 to its first stage's first layer, which the
-    # stage answered (args.split_hi).
-    split_lo = args.split_lo if args.stage else 0
-    if (args.stage or args.split) and getattr(args, "ple_memory", None) == "off":
-        # The PLE table, 14 GB of Qwen4-35B-A3B's Q5_K_M, held whole takes the
-        # memory the split's routed experts need: they then stream from the SSD.
-        print_status(
-            "Split · --ple-memory off keeps the PLE table in memory, which can leave "
-            "this Mac's routed experts streaming from the SSD; auto streams the table instead"
-        )
     command = [
         args.binary,
         "stage-native" if args.stage else "serve-native",
         str(model_root),
         *serve_options.engine_argv(args),
     ]
-    if args.stage:
-        command.extend(("--split-lo", str(split_lo), "--split-hi", str(args.split_hi)))
-        # The engine listens for the head at this Mac's address of the stage
-        # (args.split, set as the stage's listener takes the head's
-        # connection), not at the head's own.
-        command.append(args.split[0] if args.split else args.stage)
-    elif args.split:
-        command.extend(
-            (
-                "--split-lo",
-                "0",
-                "--split-hi",
-                str(args.split_hi),
-                "--split-peer",
-                args.split[0],
-            )
-        )
+    # A Mac of a split runs its run of the layers: a head's engine connects to
+    # the stage's, which listens where its head reached this server.
+    if args.split_run is not None:
+        first, end = args.split_run
+        command.extend(("--split-lo", str(first), "--split-hi", str(end)))
+        if not args.stage:
+            command.extend(("--split-peer", args.split))
     if video_format is not None:
         command.extend(("--max-video-bytes", str(video_format.max_pixel_bytes)))
     if relaunch_context is not None:
@@ -1857,6 +1859,9 @@ def _native_command(
         command.extend(("--prefill-bound-ms", str(prefill_bound_ms)))
     if args.prefill_mode == "bounded" and prefill_bound_scope == "command":
         command.extend(("--prefill-bound-scope", "command"))
+    if args.stage:
+        # Where a stage's engine listens, its last argument.
+        command.append(args.stage_address)
     return command
 
 
@@ -1969,8 +1974,9 @@ def _drain(server, backend, seconds):
     answering, each new request with the 503 server_shutdown that waiting
     ones get, while those the engine runs get `seconds` to finish
     (NativeBackend.drain); then serving ends, and main stops as before,
-    ending what is left as it did. A second signal interrupts this serving
-    and stops at once."""
+    ending what is left as it did. A request a peer serves (server.router) is
+    given the same time, and none is sent on. A second signal interrupts this
+    serving and stops at once."""
     print_status(
         f"Stopping · running requests get up to {seconds:g} s to finish; "
         "a second stop signal ends them now"
@@ -1978,7 +1984,12 @@ def _drain(server, backend, seconds):
 
     def finish():
         try:
+            deadline = time.monotonic() + seconds
+            if server.router is not None:
+                server.router.drain(0)
             left = backend.drain(seconds)
+            if server.router is not None:
+                left += server.router.drain(max(0.0, deadline - time.monotonic()))
             if left:
                 print_status(
                     f"Stopping · {left} request{'s' if left != 1 else ''} still "
@@ -1991,271 +2002,65 @@ def _drain(server, backend, seconds):
     server.serve_forever()
 
 
-def _advertises(host, private):
-    """Whether this server advertises itself over Bonjour: not when it is
-    private, listens on loopback or a UNIX socket, or nowhere peers reach."""
-    if private:
-        return False
-    if host in ("127.0.0.1", "localhost", "::1") or host.startswith("127."):
-        return False
-    return unix_socket.path(host) is None
-
-
-# The port a stage listens on for its head (--stage-port).
-STAGE_PORT = 9330
-# The most a split's link may take to answer and still pair (a Thunderbolt
-# link takes about a millisecond).
-PAIR_RTT_MS = 15.0
-
-
-# The layers of a stage's answer: {"stages": [{"lo": a, "hi": b, ...}], "first": a},
-# or a query's {"lo": a, "hi": b, ...}.
-def _assigned_layers(answer, lo, hi):
-    """The stage's run from the head's hello (`lo`, `hi`), or from its answer
-    when it keeps its own (--split-layers): the first stage's `lo` and `hi`,
-    or a query's top-level ones."""
-    if not answer.get("stages") and "first" not in answer:
-        return (int(answer.get("lo") or lo), int(answer.get("hi") or hi))
-    first = answer.get("stages") or [{}]
-    stage = first[0] if isinstance(first[0], dict) else {}
-    first_layer = answer.get("first")
-    return (
-        int(first_layer if isinstance(first_layer, int) else stage.get("lo") or lo),
-        int(stage.get("hi") or hi),
-    )
-
-
-def _start_stage(args, server, model_root, on_warming=None):
-    """This Mac as a stage of a head: listens on its stage port first (the head
-    reads the layers assigned from the answer), then serves it, the engine of
-    the layers it holds started once the head's hello names them (an engine
-    plans its memory before it loads, so it starts after the assignment).
-    Returns the listener, which main keeps until the server ends; its
-    `runtime_ready` event is set once the engine is started (its `runtime`)."""
+def _advertises(args):
+    """Whether other Macs hear of this server: where it is asked to, or runs a
+    model split with one, and listens where they reach it."""
     host = args.host
-    # This listener answers the head's queries before its engine starts: on
-    # the stage port until then (the engine takes the port over once it
-    # starts, for the head's connection and passes).
-    port = args.stage_port or STAGE_PORT
-    info = stage_server.StageInfo(
-        name=socket.gethostname().removesuffix(".local"), lo=0, hi=0, rows=2048
+    if host in ("localhost", "::1") or host.startswith("127."):
+        return False
+    return unix_socket.path(host) is None and bool(
+        args.advertise or args.split or args.stage
     )
-    started = {}
 
-    def start_engine(lo, hi):
-        # The engine connects back to this listener, which the head's engine
-        # reached, and finds the same assignment at its handshake. It holds the
-        # model's files at the assembly the server holds (--model-dir is the
-        # GGUF the assembly was made of, not its model root).
-        if started:
-            return
-        args.split_lo, args.split_hi = int(lo), int(hi)
-        # The engine listens for the head on this Mac's address of the stage
-        # port, where the head reached the listener (the head's connection
-        # names it), else on the local network's address. The address is read
-        # before the listener gives the port up.
-        host = listener.local_address() or discovery.lan_address() or "127.0.0.1"
-        listener.release_port()
-        args.split = [f"{host}:{listener.bound_port}"]
-        running = engine_runtime.MultiplexedRuntime(
-            _native_command(args, model_root),
-            relaunch_command=lambda first: _native_command(
-                args, model_root, first.max_context_tokens
-            ),
-            pending_limit=serve_options.queue_size(args),
-        )
-        if on_warming is not None:
-            running.on_warming = on_warming
-        running.command_after_failure = _shorter_prefill_after_display_stall(
-            args, model_root
-        )
-        started["runtime"] = running
-        listener.runtime = running
-        running.start()
-        listener.runtime_ready.set()
-        print_status(f"Stage · layers {lo}-{hi - 1} · port {listener.bound_port}")
 
-    def layers(assign):
-        # What the head assigns to this stage (the last pair: the head keeps
-        # the first run), or the run --split-layers keeps; the engine starts
-        # for it before the head's passes come.
-        lo, hi = (assign[-1][0], assign[-1][1]) if assign else (0, 0)
+def _split_run(args, server, model_root):
+    """The layers [first, end) this Mac holds of a model split across two, or
+    None: a stage's as its head assigns them, whose address of this Mac the
+    engine then listens on (args.stage_address), a head's up to its stage's."""
+    if args.stage:
+        kept = None
         if args.split_layers:
-            first, last = (int(part) for part in args.split_layers.split("-"))
-            lo, hi = first, last + 1
-        if hi <= lo:
-            raise stage_server.StageError("the head assigned no layers")
-        start_engine(lo, hi)
-        return lo, hi
-
-    listener = stage_server.StageServer(
-        host, port, info, layers, on_status=lambda line: print_status(f"Stage · {line}")
-    )
-    # A kept run is known before the head asks for it; the engine listens on
-    # the stage's port itself.
-    if args.split_layers:
-        first, last = (int(part) for part in args.split_layers.split("-"))
-        listener.info_layers = (first, last + 1)
-    # The head this stage serves, as it said hello (the session reads it).
-    listener.head = None
-    # The engine, once the head's assignment names this stage's layers.
-    listener.runtime = None
-    listener.runtime_ready = threading.Event()
-    threading.Thread(
-        target=listener.serve_forever, name="splash-stage", daemon=True
-    ).start()
-    while not listener.bound_port and not listener.error:
-        time.sleep(0.01)
-    if listener.error:
-        raise ListenError(listener.error)
-    server.stage_port = listener.bound_port
-    server.split_stage = listener
-    return listener
-
-
-def _pairing_peer(args, started_at):
-    """The peer this Mac pairs with as a split's head, if any: the earliest
-    Mac that streams the same model over a fast link, when this one started
-    first (the later Mac asks to be its stage instead, which this serves a
-    later start). None when no peer qualifies."""
-    browser = discovery.Browser(peers=discovery.named_peers())
-    browser.wait(1.5)
-    try:
-        peers = [p for p in browser.peers() if p.host]
-    finally:
-        browser.close()
-    peer = cluster.pick_pair(peers, args.model, PAIR_RTT_MS)
-    if peer is None or peer.since < started_at:
-        return None
-    return peer
-
-
-def _connect_stage(addr, attempts=12):
-    """Connect to a stage's address, giving a just-started Thunderbolt bridge
-    a moment to publish its route. A first connect can fail with EHOSTUNREACH
-    even after ping and a direct socket from another process succeeded."""
-    host, _, port = addr.rpartition(":")
-    last = None
-    for _ in range(attempts):
+            first, _, last = args.split_layers.partition("-")
+            kept = (int(first), int(last) + 1)
+        listener = stage.Listener(args.host, args.stage_port or stage.PORT, kept)
         try:
-            return socket.create_connection((host, int(port)), timeout=10.0)
-        except (OSError, ValueError) as error:
-            last = error
-            time.sleep(0.5)
-    raise ListenError(f"cannot reach the stage at {addr}: {last}") from None
-
-
-def _assign_stage(args):
-    """The first stage's first layer, the head's `hi`: the stage at --split's
-    first address answers a query with its run, and a hello that assigns it
-    the head's layers and its own, on a new connection (it ends after a
-    query)."""
-    addr = args.split[0]
-    conn = _connect_stage(addr)
-    try:
-        # The hello names no assignment: the stage answers where its run
-        # begins (its --split-layers', or nothing yet).
-        body = json.dumps(
-            {
-                "proto": stage_wire.WIRE_PROTO,
-                "digest": "",
-                "chain": args.split[1:],
-                "query": True,
-            }
-        ).encode()
-        if not stage_wire.write_all(
-            conn,
-            stage_wire.encode(stage_wire.HELLO, id=1, payload=body),
-        ):
-            raise ListenError(f"the stage at {addr} stopped answering")
-        message = stage_wire.read_message(conn, timeout=30.0)
-        if message is None:
-            raise ListenError(f"the stage at {addr} answered nothing")
-        header, payload = message
-        answer = json.loads(payload.decode("utf-8", "replace") or "{}")
-        if header.failed or answer.get("error"):
-            raise ListenError(
-                f"the stage at {addr}: {answer.get('error') or 'refused the split'}"
-            )
-        lo, hi = _assigned_layers(answer, 0, 0)
-        if lo <= 0:
-            raise ListenError(
-                f"the stage at {addr} holds no layers after the head's (start it with --layers A-B)"
-            )
-        if hi <= lo:
-            raise ListenError(f"the stage at {addr} holds no layers after the head's")
-    finally:
-        conn.close()
-    # The assignment: this Mac keeps [0, lo), the stage [lo, hi). The stage
-    # starts its engine for it, which takes its port over, so it is asked on
-    # a connection of its own.
-    conn = _connect_stage(addr)
-    try:
-        body = json.dumps(
-            {
-                "proto": stage_wire.WIRE_PROTO,
-                "digest": "",
-                "chain": args.split[1:],
-                "query": False,
-                "assign": [[0, lo], [lo, hi]],
-            }
-        ).encode()
-        if not stage_wire.write_all(
-            conn,
-            stage_wire.encode(stage_wire.HELLO, id=2, payload=body),
-        ):
-            raise ListenError(f"the stage at {addr} stopped answering")
-        message = stage_wire.read_message(conn, timeout=30.0)
-        if message is None:
-            raise ListenError(f"the stage at {addr} answered nothing")
-        header, payload = message
-        answer = json.loads(payload.decode("utf-8", "replace") or "{}")
-        if header.failed or answer.get("error"):
-            raise ListenError(
-                f"the stage at {addr}: {answer.get('error') or 'refused the split'}"
-            )
-        held_lo, held_hi = _assigned_layers(answer, lo, hi)
-        if (held_lo, held_hi) != (lo, hi):
-            raise ListenError(
-                f"the stage at {addr} holds layers {held_lo}-{held_hi - 1}, "
-                f"not the assigned {lo}-{hi - 1}"
-            )
-        return lo
-    finally:
-        conn.close()
+            print_status(f"Stage · waiting for its head on port {listener.port}")
+            run, address = listener.assigned()
+        finally:
+            listener.close()
+        args.stage_address = f"{address}:{listener.port}"
+        server.stage_port, server.stage_of = listener.port, listener.head
+        print_status(f"Stage · layers {run[0]}-{run[1] - 1}")
+        return run
+    if args.split:
+        layers = assembly.layers(model_root)
+        print_status(f"Split · asking the stage at {args.split} for its layers")
+        end = stage.assign(args.split, layers, server.instance_id)
+        print_status(
+            f"Split · layers 0-{end - 1} here, {end}-{layers - 1} on {args.split}"
+        )
+        return 0, end
+    return None
 
 
 def _start_cluster(args, server):
     """Start this server's part in the cluster, once it listens and its engine
-    is ready: the peers named on the command line, the router that sends /v1
-    requests to a Mac that serves the model whole when this one does not
-    (unless --local or --private), and the Bonjour advertisement when the
-    address is one peers reach. Returns (advertiser, router), either None."""
-    for p in args.peer:
-        discovery.add_peer(p)
-    whole = server.cluster_info().whole
-    # A split's Macs run the model together: neither routes to another, and a
-    # stage serves no HTTP of its own but its record.
-    split = bool(getattr(args, "split", ()) or getattr(args, "stage", None))
-    routes = (
-        not split
-        and not args.private
-        and not args.local
-        and (getattr(args, "cluster_route", False) or not whole)
-    )
+    is ready: with --cluster-route the router that sends /v1 requests to a Mac
+    that serves the model whole while one answers, and the Bonjour advertisement
+    (_advertises). Returns (advertiser, router), either None."""
     router = None
-    if routes:
-        browser = discovery.Browser(peers=discovery.named_peers())
-        browser.wait(1.5)
-        candidate = routing.Router(browser, args.model, False)
-        if candidate.peer() is None:
-            candidate.close()
-        else:
-            router = candidate
+    if args.cluster_route:
+        for p in args.peer:
+            discovery.add_peer(p)
+        router = routing.Router(discovery.Browser(), args.model)
     server.router = router
     advertiser = (
-        discovery.Advertiser(server.server_port, server.cluster_info)
-        if _advertises(args.host, args.private)
+        discovery.Advertiser(
+            server.server_port,
+            server.cluster_info,
+            lambda reason: print_status(f"Cluster · not advertised: {reason}"),
+        )
+        if _advertises(args)
         else None
     )
     return advertiser, router
@@ -2324,7 +2129,7 @@ def main():
             webui=not args.no_webui,
             max_request_bytes=args.max_request_size,
             allowed_origins=args.allowed_origin,
-            private=args.private,
+            advertise=_advertises(args),
         )
         try:
             server.server_bind()
@@ -2414,52 +2219,26 @@ def main():
         # the 27B and the 35B, they take 1.2-1.3 s of a 12.2 s start. A
         # failure here closes the engine (finally, below); one of the
         # engine's is raised by wait_ready.
-        # A split: the layers this Mac holds, known before the engine starts.
-        # A stage's are --split-layers' or, with no run kept, the head's
-        # assignment, which this Mac's stage listener reads from the head's
-        # hello as it serves it; a head's are its first ones, up to its first
-        # stage's first layer, which the stage answers. Neither is known,
-        # neither is given: this listen, then start.
-        args.split_lo, args.split_hi = 0, 0
-        stage = (
-            _start_stage(args, server, model_root, on_warming=warming)
-            if args.stage
-            else None
+        # A split's Macs agree on their layers first, which an engine plans its
+        # memory by.
+        args.split_run = _split_run(args, server, model_root)
+        runtime = engine_runtime.MultiplexedRuntime(
+            _native_command(args, model_root, video_format=video_format),
+            relaunch_command=lambda first: _native_command(
+                args,
+                model_root,
+                first.max_context_tokens,
+                runtime.gpu_share,
+                video_format,
+            ),
+            pending_limit=admitted,
         )
-        if args.split and stage is None:
-            args.split_hi = _assign_stage(args)
-        elif not args.stage and not args.private and not args.local:
-            # No stages named: two Macs that each stream the model pair on their
-            # own, the earlier one the head (the later asks to be its stage).
-            peer = _pairing_peer(args, server.started_at)
-            if peer is not None:
-                # The peer's stage port, which it listens for a head on.
-                args.split.append(f"{peer.host}:{STAGE_PORT}")
-                args.split_hi = _assign_stage(args)
-        if stage is not None:
-            # A stage's engine starts when the head's assignment names its
-            # layers (the stage listener's start_engine): wait for it.
-            while not stage.runtime_ready.wait(0.5):
-                pass
-            runtime = stage.runtime
-        else:
-            runtime = engine_runtime.MultiplexedRuntime(
-                _native_command(args, model_root, video_format=video_format),
-                relaunch_command=lambda first: _native_command(
-                    args,
-                    model_root,
-                    first.max_context_tokens,
-                    runtime.gpu_share,
-                    video_format,
-                ),
-                pending_limit=admitted,
+        runtime.on_warming = warming
+        if serve_options.apple7_or_8():
+            runtime.command_after_failure = _shorter_prefill_after_display_stall(
+                args, model_root, lambda: runtime.gpu_share, video_format
             )
-            runtime.on_warming = warming
-            if serve_options.apple7_or_8():
-                runtime.command_after_failure = _shorter_prefill_after_display_stall(
-                    args, model_root, lambda: runtime.gpu_share, video_format
-                )
-            runtime.start()
+        runtime.start()
         # Loaded here, while the engine loads: importing transformers takes
         # 0.35-0.75 s. A tokenizer the loader cannot read fails with whatever
         # its parsers raise, such as a KeyError for a tokenizer.json without
@@ -2513,6 +2292,8 @@ def main():
             request_logger=print_request,
             thinking_end=thinking_end,
         )
+        if args.split:
+            backend.stage_listens = partial(stage.listens, args.split)
         # A server that serves nothing more stops as on SIGTERM and exits
         # ENGINE_STOPPED_STATUS below.
         backend.on_stopped = stop_serving
@@ -2576,7 +2357,7 @@ def main():
     except engine_runtime.EngineStartFailed as error:
         failure = serve_record.engine_failure(error.event, str(error))
         _start_failed(error)
-    except ListenError as error:
+    except (ListenError, stage.StageError) as error:
         failure = serve_record.failure(serve_record.PORT, str(error))
         _start_failed(error)
     except OptionError as error:

@@ -350,11 +350,6 @@ def _printable(value):
     return isinstance(value, str) and value != "" and value.isprintable()
 
 
-# The port a stage listens on for its head (server.server STAGE_PORT), which a
-# stage's HTTP port default shares.
-STAGE_PORT = 9330
-
-
 def _add_model_source_options(group):
     """The options after --model and --model-dir that name how the model is
     prepared and started, which serve and stage share."""
@@ -526,13 +521,9 @@ def _prepare_start(args, locks):
     """The model directory to serve, once the port is free and the model
     prepared."""
     # Fail before downloads/builds if another service owns the selected port.
-    # The HTTP server also binds before loading weights, closing the race. A
-    # stage listens on its stage port, and serves no HTTP.
+    # The HTTP server also binds before loading weights, closing the race.
     try:
-        if args.command == "stage":
-            _check_port(args.host, args.stage_port or STAGE_PORT)
-        else:
-            _check_port(args.host, args.port)
+        _check_port(args.host, args.port)
     except OSError as error:
         # A UNIX socket has no port: --host names all of where it listens.
         address = (
@@ -606,20 +597,6 @@ def _server(args, model_dir, record):
         str(record),
         *serve_options.serve_argv(args),
     ]
-    # A stage serves its head on its stage port: the server starts its stage
-    # listener for --stage (the head reaches it there).
-    if args.command == "stage" and not args.stage:
-        command.append(f"--stage=0.0.0.0:{args.stage_port or STAGE_PORT}")
-    # The cluster flags belong to serve alone; a stage holds layers for its
-    # head and pairs with nobody.
-    if getattr(args, "private", False):
-        command.append("--private")
-    for addr in getattr(args, "peer", ()):
-        command.append(f"--peer={addr}")
-    if getattr(args, "local", False):
-        command.append("--local")
-    if getattr(args, "cluster_route", False):
-        command.append("--cluster-route")
     environment = dict(
         os.environ,
         PYTHONUNBUFFERED="1",
@@ -683,13 +660,9 @@ def serve(args):
         os.environ["PYTHONNOUSERSITE"] = "1"
     # Keep both locks across exec until the foreground server exits.
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    record = _serve_record(
-        args.port if args.command != "stage" else args.stage_port or STAGE_PORT
-    )
+    record = _serve_record(args.port)
     with (
-        _serve_lock(
-            args.port if args.command != "stage" else args.stage_port or STAGE_PORT
-        ).open("a+") as lock,
+        _serve_lock(args.port).open("a+") as lock,
         (RUNTIME_DIR / "serve.lock").open("a+") as installation,
         contextlib.ExitStack() as locks,
     ):
@@ -710,9 +683,7 @@ def serve(args):
             {
                 "pid": os.getpid(),
                 "model": args.model,
-                "port": args.port
-                if args.command != "stage"
-                else args.stage_port or STAGE_PORT,
+                "port": args.port,
                 "host": args.host,
             },
             lock,
@@ -1005,32 +976,6 @@ def parse_args(argv=None):
         groups["network"],
         f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
-    groups["network"].add_argument(
-        "--private",
-        action="store_true",
-        help="answer no cluster question about this server and advertise nothing: "
-        "no Bonjour record and no /cluster, as a lone Mac",
-    )
-    groups["network"].add_argument(
-        "--peer",
-        action="append",
-        default=[],
-        metavar="HOST[:PORT]",
-        help="another Splash server to reach by address, when Bonjour does not "
-        "find it (repeatable; the port defaults to 8000)",
-    )
-    groups["network"].add_argument(
-        "--local",
-        action="store_true",
-        help="run the model on this Mac even when it does not run whole here, "
-        "and route nothing to peers",
-    )
-    groups["network"].add_argument(
-        "--cluster-route",
-        action="store_true",
-        help="send /v1 requests to a peer that runs the model whole even when "
-        "this Mac runs it whole too (default: SPLASH_CLUSTER_ROUTE=1)",
-    )
     serve_options.add_serve_arguments(server, groups)
     cluster_command = commands.add_parser(
         "cluster",
@@ -1059,6 +1004,7 @@ def parse_args(argv=None):
     )
     cluster_command.add_argument(
         "--peer",
+        type=serve_options.parse_peer,
         action="append",
         default=[],
         metavar="HOST[:PORT]",
@@ -1067,16 +1013,16 @@ def parse_args(argv=None):
     )
     stage_command = commands.add_parser(
         "stage",
-        help="hold a run of the model's layers for a head on another Mac",
-        description="Hold a run of the model's layers for another Mac's split, which runs the "
-        "model across both. The head runs `serve --split HOST:PORT` with this Mac's address; this "
-        "Mac answers its passes on the stage port.",
+        help="hold the last layers of a model that another Mac heads",
+        description="Hold the last layers of a model split across two Macs. The other one, the "
+        "head, runs `splash serve` with the same model and options and --split HOST:9330, this "
+        "Mac's address, and serves the requests.",
         epilog=(
             "Examples:\n"
-            "  splash stage --model owner/repo --layers 10-30\n"
-            "  splash stage --model owner/repo --port 9330 --mem-budget 24G\n\n"
-            "Both Macs need the same prepared model files. Thunderbolt between them keeps a "
-            "prefill's rows fast to send."
+            "  splash stage --model owner/repo\n"
+            "  splash stage --model owner/repo --layers 24-39 --max-memory 27G\n\n"
+            "Both Macs need the same model and variant. Connect them by Thunderbolt: a prompt's "
+            "rows are too large for Wi-Fi."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
@@ -1087,7 +1033,7 @@ def parse_args(argv=None):
         type=serve_options.parse_model_id,
         required=True,
         metavar="OWNER/REPO[:VARIANT]",
-        help="the model to hold a run of (the head's)",
+        help="the head's model",
     )
     stage_groups["model"].add_argument(
         "--model-dir",
@@ -1101,30 +1047,15 @@ def parse_args(argv=None):
         dest="split_layers",
         type=serve_options.parse_layer_run,
         metavar="A-B",
-        help="the layers to hold, 0-based and inclusive (default: what the head assigns)",
+        help="the same as --split-layers",
     )
-    stage_groups["network"].add_argument(
-        "--port",
-        type=serve_options.parse_port,
-        default=serve_options.DEFAULT_PORT,
-        metavar="PORT",
-        help=f"HTTP port the head reaches this stage's record on (default: {serve_options.DEFAULT_PORT})",
-    )
-    stage_groups["network"].add_argument(
-        "--mem-budget",
-        type=serve_options.parse_max_memory,
-        metavar="SIZE",
-        help="the GPU memory this stage may use (default: Metal's working set less a margin)",
+    _add_port(
+        stage_groups["network"],
+        f"HTTP port of this Mac's /status and /cluster (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
     serve_options.add_serve_arguments(stage_command, stage_groups)
-    # A stage listens on every network by default (its head reaches it over
-    # Thunderbolt), unlike a server, which serves this Mac alone.
-    for action in stage_command._actions:
-        if "--host" in action.option_strings:
-            action.default = "0.0.0.0"
-            action.help = (
-                "the address both ports listen on (default: 0.0.0.0, every network)"
-            )
+    # Its head reaches it from another Mac, where a server serves its own.
+    stage_command.set_defaults(stage=True, host="0.0.0.0")
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -1155,7 +1086,7 @@ def parse_args(argv=None):
             args.port = _environment_port()
         except argparse.ArgumentTypeError as error:
             parser.error(f"SPLASH_PORT: {error}")
-    if args.command == "serve":
+    if args.command in ("serve", "stage"):
         if args.model_dir is not None:
             for flag, value in (
                 ("--revision", args.revision),
@@ -1176,7 +1107,7 @@ def parse_args(argv=None):
         if args.mmproj is not None and args.language_only:
             parser.error("--mmproj cannot be used with --language-only")
         serve_options.check_serve_arguments(parser, args)
-    if client_args and args.command == "serve":
+    if client_args and args.command in ("serve", "stage"):
         parser.error("arguments after -- are only supported for coding clients")
     args.client_args = client_args
     return args
@@ -1193,10 +1124,10 @@ def _environment_port():
 
 
 def _serve_port(argv):
-    """The port a serve command line names, read alone, so that a refusal of
+    """The port a serve or stage command line names, read alone, so that a refusal of
     its other arguments still reaches the record there; None for another
     command, or a port that does not parse."""
-    if argv[:1] != ["serve"]:
+    if argv[:1] not in (["serve"], ["stage"]):
         return None
     # As serve's parser: no abbreviations.
     probe = argparse.ArgumentParser(
