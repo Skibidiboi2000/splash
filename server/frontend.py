@@ -19,7 +19,7 @@ from . import protocol as wire
 from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS, named_effort
+from .chat_format import REASONING_EFFORTS, TEKKEN, ChatFormat, named_effort
 from .chat_messages import media_urls, normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
@@ -221,6 +221,9 @@ class RenderedPrompt:
     # Whether the generation prompt opened the model's answer
     # (ChatFormat.answer_opening).
     answering: bool = False
+    # Tekken may leave the opening to the model after a tool result. Use
+    # the same per-turn format for grammar, budget, and response parsing.
+    output_format: ChatFormat | None = None
 
 
 @dataclass(frozen=True)
@@ -559,8 +562,14 @@ class Frontend:
         set between the format's tokens, and each video's to the tokens
         `widened` holds of it (_video_tokens)."""
         around = sum(map(len, self._image_tags()))
+        markers = (
+            sum(image.grid_height // 2 for image in prepared)
+            if self.chat_format == TEKKEN
+            else 0
+        )
         return (
             len(prompt_tokens)
+            + markers
             + sum(image.tokens - 1 + around for image in prepared)
             + sum(len(tokens) - 1 for tokens in widened)
         )
@@ -613,9 +622,17 @@ class Frontend:
             expanded.extend(prompt_tokens[cursor:position])
             if video is None:
                 expanded.extend(opening)
-                spans.append(self._span(len(expanded), prepared[image]))
+                prepared_image = prepared[image]
+                spans.append(self._span(len(expanded), prepared_image))
                 sources.append((image,))
-                expanded.extend([pad_id] * prepared[image].tokens)
+                if self.chat_format == TEKKEN:
+                    row = [pad_id] * (prepared_image.grid_width // 2) + [
+                        self.tokenizer.convert_tokens_to_ids("[IMG_BREAK]")
+                    ]
+                    expanded.extend(row * (prepared_image.grid_height // 2))
+                    expanded[-1] = self.tokenizer.convert_tokens_to_ids("[IMG_END]")
+                else:
+                    expanded.extend([pad_id] * prepared_image.tokens)
                 expanded.extend(closing)
             else:
                 tokens, starts = widened[video]
@@ -956,9 +973,11 @@ class Frontend:
         )
         # PDFs render only once the whole request is checked: a render holds
         # the one PDF worker for up to 30 s.
-        messages = template_messages(
-            render_files(messages, deadline=deadline, without_slot=without_slot)
-        )
+        messages = render_files(messages, deadline=deadline, without_slot=without_slot)
+        # Mistral's encoder takes a call's arguments as text too, and refuses
+        # a tool result whose call is gone.
+        if self.chat_format != TEKKEN:
+            messages = template_messages(messages)
         return Prompt(
             messages,
             tools,
@@ -1067,6 +1086,25 @@ class Frontend:
         `decode_videos`, for its text alone; its generation prompt opens the
         model's answer where the request turns its reasoning off and is
         served so (`reasoning_off`, _reasoning_off)."""
+        if self.chat_format == TEKKEN:
+            images = self._prepare_images(
+                prompt.messages, deadline, check_context=check_context
+            )
+            self._prepare_videos(
+                prompt.messages,
+                deadline,
+                without_slot,
+                images,
+                check_context=check_context,
+                decode=decode_videos,
+            )
+            return self.chat_templates.render(
+                prompt,
+                deadline,
+                self.turn_openings,
+                add_generation_prompt,
+                images,
+            )
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
         # A later declaration is no system message the template must accept.
@@ -1341,6 +1379,7 @@ class Frontend:
         )
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
+        chat_format = rendered.output_format or self.chat_format
         constraint = None
         remaining_request_time(deadline)
         if constrained:
@@ -1351,7 +1390,7 @@ class Frontend:
                             tool_policy,
                             thinking,
                             response_schema,
-                            chat_format=self.chat_format,
+                            chat_format=chat_format,
                             reasoning=reasoning,
                         ),
                         timeout=remaining_request_time(deadline),
@@ -1362,14 +1401,14 @@ class Frontend:
                         json_grammar(
                             response_schema,
                             thinking,
-                            chat_format=self.chat_format,
+                            chat_format=chat_format,
                             reasoning=reasoning,
                         ),
                         timeout=remaining_request_time(deadline),
                     )
             # A grammar reads each of the model's messages whole, and the
             # generation prompt wrote the start of the first.
-            begun = "" if thinking else self.chat_format.prompt_opens
+            begun = "" if thinking else chat_format.prompt_opens
             if constraint is not None and begun:
                 constraint.commit(self._tokenize(begun))
         remaining_request_time(deadline)
@@ -1404,7 +1443,7 @@ class Frontend:
         # budget's end does, in a format that takes one.
         if (
             thinking
-            and self.chat_format.takes_thinking_budget
+            and chat_format.takes_thinking_budget
             and constraint is None
             and not options.ignore_eos
             and (
@@ -1428,15 +1467,15 @@ class Frontend:
                 prompt.enable_thinking,
                 prompt.template_effort,
             ),
-            chat_format=self.chat_format,
+            chat_format=chat_format,
             # A generation prompt that opens the reasoning (thinking) or a
             # model that opens it itself (budget_start_ids) is a budget's,
             # where the format takes one: a request's budget is dropped
             # otherwise, and its output is not capped.
             thinking_token_budget=(
                 options.thinking_token_budget
-                if self.chat_format.takes_thinking_budget
-                and (thinking or self.chat_format.budget_start_ids)
+                if chat_format.takes_thinking_budget
+                and (thinking or chat_format.budget_start_ids)
                 else None
             ),
             tool_policy=tool_policy,
@@ -1473,13 +1512,19 @@ class Frontend:
         there."""
         chat_format = self.chat_format
         reasoning = [chat_format.think_end_id] if thinking else []
+        syntax = chat_format.call_syntax
+
+        def opening(name):
+            if syntax.name_close_id is not None:
+                ids = self._tokenize(name)
+                return [chat_format.call_open_id, *ids, syntax.name_close_id]
+            return self._tokenize(
+                syntax.call_tag + syntax.function_opening(name),
+            )
+
         return [
             (
-                reasoning
-                + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
-                ),
+                reasoning + opening(name),
                 f"tool {name} has too many parameters to constrain",
             )
             for name in policy.schemas

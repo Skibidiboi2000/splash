@@ -262,6 +262,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
 	runtime/ops/DenseAttention.cpp \
+	runtime/ops/DeltaProduct.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \
 	runtime/ops/DraftSelector.cpp \
@@ -277,6 +278,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
+	runtime/ops/HybridText.cpp \
+	runtime/ops/Pixtral.cpp \
 	runtime/ops/HyperConnection.cpp \
 	runtime/ops/NgramEmbedding.cpp \
 	runtime/ops/ShortConvolution.cpp \
@@ -292,6 +295,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/RowCopy.cpp \
 	runtime/ops/RowExchange.cpp \
 	runtime/ops/Sampling.cpp \
+	runtime/ops/SparseSelect.cpp \
 	runtime/ops/StateCodec.cpp \
 	runtime/ops/Vision.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
@@ -323,6 +327,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/Status.cpp \
 	runtime/model/WeightStore.cpp \
 	runtime/model/GgufFile.cpp \
+	runtime/model/GgufLowBit.cpp \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
 	runtime/model/SafetensorsImage.cpp \
@@ -367,6 +372,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/QwenTargetSplit.cpp \
 	runtime/model/QwenTargetLoader.cpp \
 	runtime/model/DFlashDraft.cpp \
+	runtime/model/ResidentDecoder.cpp \
+	runtime/model/LatentExpertStore.cpp \
 	runtime/model/ModelFactory.cpp \
 	runtime/model/LoraAdapter.cpp \
 	runtime/model/ModelSizing.cpp \
@@ -381,6 +388,7 @@ ENGINE_CPP_SOURCES := \
 ENGINE_MM_SOURCES := \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
+	runtime/model/NemoChonk.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
 	runtime/engine/ThermalState.mm \

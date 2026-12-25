@@ -259,7 +259,9 @@ constexpr uint32_t kDraftAttentionSplits = 4;
 
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
                                                  uint32_t lanes) const {
-  const auto tile = calibration().simdgroupMma ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
+  // The register tile runs blocks of eight rows alone.
+  const bool eightRows = shape.queryRows == SPLASH_DRAFT_QUERY_ROWS;
+  const auto tile = calibration().simdgroupMma && eightRows ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
   uint32_t splits = kDraftAttentionSplits;
   // On Apple7/8 (128-thread register-MMA tile), double a single request's
   // splits when the default grid (groups x 4) would under-fill a wide GPU
