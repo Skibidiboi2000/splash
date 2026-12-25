@@ -2,6 +2,7 @@
 // does: a pass's rows go out and the stage's come back into the same buffer,
 // and a stage that goes away loses the link.
 
+#include "model/NemoSplit.hpp"
 #include "model/Remote.hpp"
 #include "model/SplitWire.hpp"
 #include "model/StagePages.hpp"
@@ -223,10 +224,10 @@ void opens() {
   expect(!SocketRemote{}.open("127.0.0.1", port, {"d2", {1, 2}}).empty(), "a stage that names no pages is refused");
   ::close(listener);
   server.join();
-  expect(asked == std::vector<std::string>{"{\"proto\":9,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}",
-                                           "{\"proto\":9,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}",
-                                           "{\"proto\":9,\"model\":\"d2\",\"yarn\":524288,\"units\":18,\"share\":0,\"layers\":[1,2]}",
-                                           "{\"proto\":9,\"model\":\"d2\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}"},
+  expect(asked == std::vector<std::string>{"{\"proto\":10,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}",
+                                           "{\"proto\":10,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}",
+                                           "{\"proto\":10,\"model\":\"d2\",\"yarn\":524288,\"units\":18,\"share\":0,\"layers\":[1,2]}",
+                                           "{\"proto\":10,\"model\":\"d2\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}"},
          "a hello names the wire's version, the model, its RoPE and the stage's layers");
 }
 
@@ -596,6 +597,74 @@ void stagePages() {
   expect(refused, "a page past the stage's pool is refused");
 }
 
+// A NemoChonk's head: its notes go out before the next plan in the order left,
+// a plan names the pages that changed since the lane's last, and its rows bring
+// back the last readouts.
+void nemoLink() {
+  using splash::model::NemoStageLink;
+  std::array<int, 2> fds{};
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) != 0) throw std::runtime_error("no socket pair");
+  std::vector<Message> seen;
+  std::thread stage([&seen, fd = fds[1]] {
+    for (Message m; receive(fd, &m);) {
+      seen.push_back(m);
+      if (m.header.op == split::kNemoRows) answer(fd, m, bytesOf(std::string(size_t(m.header.back) * 4, 'r')));
+      if (m.header.op == split::kNemoImage) refuse(fd, m, "no tower");
+    }
+    ::close(fd);
+  });
+  {
+    const auto link = std::make_shared<NemoStageLink>(std::make_unique<SocketRemote>(fds[0]));
+    std::vector<uint32_t> pages{5, 6, 7};
+    link->reset(1);
+    link->plan(std::vector<NemoStageLink::Lane>{{1, 0, 3, false, std::span(pages).first(2)}}, true);
+    std::vector<uint8_t> streams(12, 's'), readouts(12, '-');
+    const auto run = [&](uint32_t rows, uint32_t back) {
+      return link->send(rows, back, std::span(streams).first(size_t{rows} * 4)) &&
+             link->await(rows, back, readouts.data(), 4);
+    };
+    expect(run(3, 1) && std::string(readouts.begin(), readouts.end()) == "--------rrrr",
+           "a NemoChonk's stage answers with the last readouts, in their places");
+    auto state = link->capture(1);
+    const uint32_t id = state->id();
+    link->restore(2, id, 3);
+    state.reset();
+    link->copied(6, 9);
+    pages[1] = 9;
+    link->plan(std::vector<NemoStageLink::Lane>{{1, 3, 2, true, pages}, {2, 3, 1, false, std::span(pages).first(1)}}, false);
+    expect(run(3, 3), "a step's every readout comes back");
+    link->commit(1, 2);
+    link->cleared(4);
+    link->plan(std::vector<NemoStageLink::Lane>{{1, 5, 1, false, pages}}, false);
+    expect(run(1, 0), "a pass whose readouts nothing reads");
+    expect(!link->encode(2, 4, streams, readouts) && link->isLost() && !link->ended() &&
+               link->lost() == "the stage refused the pass: no tower",
+           "a message the stage refuses loses it, and says why");
+    expect(!run(1, 1), "a lost stage runs nothing");
+  }
+  stage.join();
+  const std::vector<uint16_t> ops{split::kNemoReset, split::kNemoPlan, split::kNemoRows, split::kNemoCapture,
+                                  split::kNemoRestore, split::kNemoDrop, split::kNemoCopied, split::kNemoPlan,
+                                  split::kNemoRows, split::kNemoCommit, split::kNemoCleared, split::kNemoPlan,
+                                  split::kNemoRows, split::kNemoImage};
+  std::vector<uint16_t> got;
+  for (const Message &m : seen) got.push_back(m.header.op);
+  expect(got == ops, "notes go out before the next plan, in the order they were left");
+  if (got != ops) return;
+  expect(seen[1].header.a == 1 && seen[1].header.rows == 3 &&
+             seen[1].words() == std::vector<uint32_t>{1, 0, 3, 0, 0, 2, 5, 6},
+         "a lane's first plan names its every page");
+  expect(seen[2].header.rows == 3 && seen[2].header.back == 1 && seen[2].payload.size() == 12, "a plan's rows follow it");
+  expect(seen[4].header.seq == 2 && seen[4].header.pos == 3 && seen[4].header.a == seen[3].header.a &&
+             seen[5].header.a == seen[3].header.a,
+         "a state goes back in by the id it was kept as");
+  expect(seen[7].header.a == 0 && seen[7].header.b == 2 && seen[7].header.rows == 3 &&
+             seen[7].words() == std::vector<uint32_t>{1, 3, 2, 1, 1, 2, 2, 3, 1, 0, 0, 1, 9, 7, 5},
+         "a later plan names the pages that changed");
+  expect(seen[9].header.seq == 1 && seen[9].header.a == 2, "a commit keeps the rows accepted");
+  expect(seen[11].words() == std::vector<uint32_t>{1, 5, 1, 0, 3, 0}, "a plan of the same pages names none");
+}
+
 } // namespace
 
 int main() {
@@ -614,8 +683,9 @@ int main() {
   quietCaptures({});
   notes();
   stagePages();
+  nemoLink();
   // server/stage.py's PROTO, which its own test holds to this.
-  expect(split::kWireProto == 9, "the C++ split wire is protocol 9");
+  expect(split::kWireProto == 10, "the C++ split wire is protocol 10");
   if (failures == 0) std::printf("split-remote: PASS\n");
   return failures == 0 ? 0 : 1;
 }

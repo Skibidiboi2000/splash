@@ -144,6 +144,10 @@ public:
     // (QwenHybridLayout::sharedChannels), 0 where they do not: the stage
     // shares where its own are the same.
     uint32_t share = 0;
+    // The lanes the head runs, of a family whose stage follows them (NemoStageLink), else 0.
+    uint32_t lanes = 0;
+    // The patches of the largest image the head takes, which that stage encodes.
+    uint32_t imagePatches = 0;
   };
   // Connects to the stage at host:port with the head's hello, again while the
   // stage's engine starts. Returns why not, or "" once the stage serves it.
@@ -173,6 +177,14 @@ public:
   bool ended() const override;
   void abandon(std::string why) override;
   int takeShareConnection() override { return std::exchange(shareFd_, -1); }
+
+  // The connection's own messages, for a family whose passes are other than
+  // RemotePass's (NemoStageLink): a note that goes out before the next message,
+  // a message of `parts` after the notes left, and the answer to message `id`,
+  // which must hold exactly `bytes`. The last two are false once it is lost.
+  void leave(split::Header h, std::span<const std::byte> payload);
+  bool tell(split::Header h, std::span<const iovec> parts, uint32_t *id);
+  bool hear(uint32_t id, void *data, size_t bytes);
 
 private:
   // A note the engine thread leaves while a pass may be waiting for its

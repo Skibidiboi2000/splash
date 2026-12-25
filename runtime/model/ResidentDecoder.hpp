@@ -4,7 +4,9 @@
 #include "model/NemoChonk.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 
 namespace splash::model {
@@ -21,6 +23,10 @@ public:
   static constexpr bool imageRowSeparators = NemoChonk::imageRowSeparators;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
   using ExpertStreaming = NemoExpertStreaming;
+  // Of a split: the blocks a Mac holds, and a head's connection to its stage.
+  using Part = NemoPart;
+  using StageLink = NemoStageLink;
+  static std::string identity(const std::filesystem::path &directory) { return NemoChonk::identity(directory); }
   static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }
   static std::optional<NemoChonk::LowBitBytes> lowBitBytes(const std::filesystem::path &directory) {
     return NemoChonk::lowBitBytes(directory);
@@ -32,15 +38,22 @@ public:
                                  bool streamedExperts = false) {
     return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches, streamedExperts);
   }
+  static uint64_t partBytes(const std::filesystem::path &directory, const NemoPart &part, bool quantizeTrunk,
+                            uint32_t context, uint32_t lanes, uint32_t imagePatches) {
+    return NemoChonk::partBytes(directory, part, quantizeTrunk, context, lanes, imagePatches);
+  }
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
                   std::optional<std::filesystem::path> draftDirectory = std::nullopt,
-                  metal::AllocationAdmission admit = metal::admittedWithin);
+                  metal::AllocationAdmission admit = metal::admittedWithin, NemoPart part = {},
+                  std::shared_ptr<NemoStageLink> stage = {});
   ~ResidentDecoder() override;
+  void checkHealth() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
+  [[nodiscard]] uint32_t prefillCommandBuffers() const noexcept override { return model_.prefillBuffers(); }
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
   void suspend(uint64_t id) override;
   [[nodiscard]] StateAdmission resume(const ModelRequest &request) override;
@@ -62,6 +75,11 @@ public:
 
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
   void preparePipelines() { model_.preparePipelines(); }
+  // Runs a split's first commands before any request: both Macs wire their weights, and build what a step needs.
+  void warmUp();
+  // Serves a split's head that connected on `fd` through this stage's blocks (serveNemoStage()).
+  void serveStage(const std::string &identity, int fd, std::mutex &turn);
+  [[nodiscard]] NemoChonk &target() noexcept { return model_; }
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
   void setKvMemory(WeightMemory *kv) noexcept { model_.setKvMemory(kv); }
 

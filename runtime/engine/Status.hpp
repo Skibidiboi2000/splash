@@ -79,6 +79,6 @@ struct StatusSample final {
 };
 
 // Single source for /status and native protocol status events.
-[[nodiscard]] std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start = nullptr);
+[[nodiscard]] std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start = nullptr, uint32_t lanes = 1);
 
 } // namespace splash::engine

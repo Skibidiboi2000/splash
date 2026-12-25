@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -239,10 +240,59 @@ void asks() {
   expect(!macs.head->link->begun(1), "a Mac that ended begins nothing");
 }
 
+// A prompt's rows, past what a socket takes at once: both Macs send while both
+// receive, each way in the order posted; a run of the GPUs' exchanges may follow;
+// and a Mac that ends lets the other's waits go.
+void passesRows() {
+  using Way = ShareLink::Way;
+  Pair macs;
+  constexpr uint32_t kSteps = 6;
+  constexpr size_t kBytes = (size_t{3} << 20) + 7;
+  std::array<std::atomic<uint32_t>, 2> whole{};
+  const auto run = [&](Mac &mac, uint32_t me) {
+    std::vector<uint8_t> rows(kBytes), sum(kBytes / 2), brought(kBytes), returned(kBytes / 2);
+    for (uint32_t step = 0; step < kSteps; ++step) {
+      std::memset(rows.data(), int(step * 4 + me), rows.size());
+      const uint64_t sent = mac.link->post(Way::Send, rows.data(), rows.size());
+      const uint64_t came = mac.link->post(Way::Receive, brought.data(), brought.size());
+      const uint64_t back = mac.link->post(Way::Receive, returned.data(), returned.size());
+      const auto all = [&](const std::vector<uint8_t> &bytes, uint32_t value) {
+        return std::ranges::all_of(bytes, [&](uint8_t byte) { return byte == uint8_t(value); });
+      };
+      if (!mac.link->passed(Way::Receive, came)) return;
+      const bool asked = all(brought, step * 4 + 1 - me);
+      std::memset(sum.data(), brought.front() + 100, sum.size());
+      const uint64_t gave = mac.link->post(Way::Send, sum.data(), sum.size());
+      if (!mac.link->passed(Way::Receive, back) || !mac.link->passed(Way::Send, std::max(sent, gave))) return;
+      whole[me] += asked && all(returned, step * 4 + me + 100);
+    }
+  };
+  std::thread stage([&] { run(*macs.stage, 1); });
+  run(*macs.head, 0);
+  stage.join();
+  expect(whole[0] == kSteps && whole[1] == kSteps, "a prompt's rows cross both ways at once, whole and in their turn");
+  const ShareAsk ask{7, 3, 1};
+  std::thread helps([&] {
+    macs.stage->link->run(ShareLink::Side::Helper, ask, kValues);
+    macs.stage->help(ask);
+  });
+  macs.head->link->run(ShareLink::Side::Owner, ask, kValues);
+  expect(macs.head->own(ask) == ask.exchanges && macs.head->link->finish(), "a run follows a prompt's rows");
+  helps.join();
+  expect(macs.stage->link->finish(), "a run follows a prompt's rows on the other Mac too");
+  std::vector<uint8_t> never(kBytes);
+  const uint64_t number = macs.head->link->post(Way::Receive, never.data(), never.size());
+  std::thread ends([&] { macs.stage.reset(); });
+  expect(!macs.head->link->passed(Way::Receive, number) && macs.head->link->failed(),
+         "a Mac that ends lets the other's waits go");
+  ends.join();
+}
+
 } // namespace
 
 int main() {
   runs();
+  passesRows();
   ends();
   stalls();
   broken();

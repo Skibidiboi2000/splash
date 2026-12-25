@@ -4,8 +4,8 @@
 
 **One language model across two Macs, over a Thunderbolt cable.**
 
-Splash Cluster runs Qwen4-35B-A3B or Muse Glimmer 1.5 30B on two Apple silicon
-Macs together. Each Mac holds half of the layers, so the pair takes models and
+Splash Cluster runs Qwen4-35B-A3B, Muse Glimmer 1.5 30B or Mistral 5 Nano
+(NemoChonk-Nano-95B-A7B) on two Apple silicon Macs together. Each Mac holds half of the layers, so the pair takes models and
 contexts that neither has the memory for. It serves the OpenAI and Anthropic
 APIs, a chat page and coding agents, as one server.
 
@@ -23,8 +23,9 @@ supports it, so please report problems in
   one part of a long prompt, the head already reads the next.
 - **Both GPUs on every layer.** With one request, a split leaves one Mac idle
   while the other works. For Muse Glimmer GGUFs, both Macs run each layer's
-  feed-forward part together, which makes a lone request about 1.3 to 1.5 times
-  as fast.
+  feed-forward part together, and for Mistral 5 Nano each Mac runs the routed
+  experts of the other's layers. A lone request is then about 1.3 to 1.5 times as
+  fast.
 - **Several requests at once**, prompt reuse between turns, images, and
   speculative decoding with DFlash2 drafts, all across the two Macs.
 - **Recovery.** If a Mac, its engine or the cable goes away, the head restarts
@@ -39,18 +40,22 @@ Everything the parent projects do on one Mac still works.
 Two MacBook Pros with a 14-core M1 Pro and 32 GB each, joined by Thunderbolt.
 Temperature 0, low reasoning effort, a few prompts of each kind, December 2026.
 
-| Tokens per second | Muse Glimmer 1.5 30B, INT4-Q4_K | Qwen4-35B-A3B, UD-Q6_K_XL¹ |
-| --- | ---: | ---: |
-| Chat | 21 | 43 |
-| Writing code | 36 | 71 |
-| Copying or editing code | 45 | 102 |
-| Two requests at once, in total | 43 | 122 |
-| Reading a prompt of 5K to 16K tokens | 213² | 737 to 783 |
+| Tokens per second | Muse Glimmer 1.5 30B, INT4-Q4_K | Mistral 5 Nano 95B-A7B, IQ2_S³ | Qwen4-35B-A3B, UD-Q6_K_XL¹ |
+| --- | ---: | ---: | ---: |
+| Chat | 21 | 31 | 43 |
+| Writing code | 36 | 41 | 71 |
+| Copying or editing code | 45 | 84 | 102 |
+| Two requests at once, in total | 43 | 42 | 122 |
+| Reading a prompt of 5K to 16K tokens | 213² | 400⁴ | 737 to 783 |
 
 ¹ Measured on a fine-tune of Qwen4-35B-A3B in the same format, with a 1M-token
 context. It keeps about 28 GiB of weights in memory, more than one 32 GB Mac gives
 its GPU.
 ² A prompt of 8K tokens.
+³ [ISTA-DASLab's GSQ-RCO files](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF),
+with a 1M-token context and no reasoning.
+⁴ A prompt of 14K tokens; one of 73K took 183 seconds, 397 tokens per second. In the first
+minute or two after a start it can fall to 260 while macOS compresses the weights.
 
 With `--split-share off`, where each Mac runs its own layers alone, Muse Glimmer
 writes 14 tokens per second in chat and 27 in code. Sharing the layers draws
@@ -115,12 +120,15 @@ To start and stop both Macs from a third computer over SSH, see
 
 ### Limits
 
-- Exactly two Macs, and only Qwen4 and Muse Glimmer models. Both were tested as
-  GGUFs.
+- Exactly two Macs, and only Qwen4, Muse Glimmer and NemoChonk (Mistral 5 Nano)
+  models. All were tested as GGUFs.
 - Sharing every layer is for Muse Glimmer GGUFs. It is on by default on M1 and
   M2 Macs with the memory for it, takes 3.3 GiB on each Mac, and was measured on
   the M1 Pro alone. It helps one request at a time: prompts, several requests, and answers
   held to a JSON schema run without it.
+- Mistral 5 Nano's 1M-token context needs about 25 GB of GPU memory on each Mac.
+  A 32 GB Mac gives that only with a raised limit, `sudo sysctl
+  iogpu.wired_limit_mb=28000` after each start of macOS, and `--max-memory 27G`.
 - The connection between the Macs has no password and no encryption. Keep it on
   the cable, never on a network you do not trust.
 - The SSD prompt cache is off for a split model.

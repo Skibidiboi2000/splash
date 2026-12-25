@@ -340,13 +340,34 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
+// A resident target's engine as withResident() has it run.
+struct ResidentEngine final {
+  engine::NativeRuntime &loop;
+  engine::MemoryControl &control;
+  metal::MetalBackend &backend;
+  engine::ResidentModel &target;
+};
+
 // Single-sequence targets own their KV extent and state. They share the
 // native scheduler, framing, command control and memory admission with
 // targets whose external draft and paged state need a full resource plan.
-int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport) {
+// A split's Mac builds the engine of its blocks alone, a head's joined to its
+// stage's. `run` serves with it once Ready is out.
+int withResident(engine::RuntimeBootstrapConfig config, const engine::NativeArguments &arguments,
+                 engine::NativeRuntime::ByteSink output, const std::function<double()> &maxTickMilliseconds,
+                 const std::function<int(const ResidentEngine &)> &run) {
   using namespace engine;
+  const ResidentModel::Part part{arguments.splitLo, arguments.splitHi ? arguments.splitHi : ResidentModel::Part::blocks,
+                                 arguments.splitLends};
+  auto socket = std::make_unique<model::SocketRemote>();
+  model::SocketRemote &connection = *socket;
+  const auto stage =
+      arguments.splitPeer.empty() ? nullptr : std::make_shared<ResidentModel::StageLink>(std::move(socket));
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
+  // A stage's start watches no notifications: it reads the system's level.
+  if (!resources.memoryPressure)
+    resources.memoryPressure = [] { return querySystemMemoryPressure().value_or(MemoryPressure::Normal); };
   const auto context = core.maxContext;
   const auto lanes = resources.lanes;
   core.maxImagePatches = std::filesystem::is_directory(resources.modelRoot / "vision") ? resources.maximumImagePatches : 0;
@@ -368,10 +389,15 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
   const bool externalDraft = draftDir.has_value();
+  if (!part.whole() &&
+      (externalDraft || std::filesystem::is_regular_file(resources.modelRoot / "target" / "params.json")))
+    throw UsageError("this model splits across Macs from a GGUF alone, with its own predictor: leave out --draft-model");
   ResidentModel::ExpertStreaming expertStreaming{};
   const auto lowBit = ResidentModel::lowBitBytes(resources.modelRoot / "target");
   const uint64_t residentBytes =
-      lowBit
+      !part.whole() ? ResidentModel::partBytes(resources.modelRoot / "target", part, quantizeTrunk, context, lanes,
+                                               core.maxImagePatches)
+      : lowBit
           ? ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, core.maxImagePatches) -
                 lowBit->trunkSaved + lowBit->experts
           : ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, core.maxImagePatches);
@@ -384,6 +410,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Size:
     case StreamedSetting::Mode::Loaded:
+      if (!part.whole()) throw UsageError("--expert-memory cannot stream a split's experts: use --expert-memory off");
       if (lowBit)
         throw UsageError("--expert-memory cannot stream low-bit experts: use --expert-memory off");
       if (resources.expertMemory.bytes < minExperts)
@@ -395,7 +422,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                            .fileCache = resources.expertFileCache};
       break;
     case StreamedSetting::Mode::Auto:
-      if (residentBytes > budget && !lowBit) {
+      if (residentBytes > budget && !lowBit && part.whole()) {
         const uint64_t nonExpert =
             ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, core.maxImagePatches, true);
         if (budget < nonExpert + minExperts)
@@ -418,12 +445,12 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes =
-        lowBit ? residentBytes
+        lowBit || !part.whole() ? residentBytes
                : ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft,
                                               core.maxImagePatches);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes, quantizeTrunk, expertStreaming, draftDir, admit);
+                                               lanes, quantizeTrunk, expertStreaming, draftDir, admit, part, stage);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -485,7 +512,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   limits.imagePatchPixels = core.imagePatchPixels;
   limits.imageRowSeparators = ResidentModel::imageRowSeparators;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
-  NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
+  NativeRuntime loop(config.nativeLoop, cache, *target, std::move(output), limits);
   MemoryControl control(governor, backend, loop);
   loop.serveStatus([&] {
     const bool healthy = backend.healthy();
@@ -500,20 +527,38 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
                               .memoryGovernor = governor.snapshot(),
                               .thermalState = queryThermalState(),
-                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = target->expertStoreStats()});
+                              .loopMaxTickMilliseconds = maxTickMilliseconds(),
+                              .streamedExperts = target->expertStoreStats()}, nullptr, lanes);
   });
   target->preparePipelines();
   governor.growToTargets(loop.monotonicMilliseconds(), resources.memoryPressure());
+  // The stage answers once its own engine has started.
+  if (stage) {
+    const std::string identity = ResidentModel::identity(resources.modelRoot / "target");
+    const size_t colon = arguments.splitPeer.rfind(':');
+    std::string why = connection.open(arguments.splitPeer.substr(0, colon), arguments.splitPeer.substr(colon + 1),
+                                      {.model = identity, .layers = {part.end, ResidentModel::Part::blocks},
+                                       .share = part.lends, .lanes = lanes, .imagePatches = core.maxImagePatches});
+    const bool other = !why.empty() && connection.refused();
+    if (why.empty() && connection.pages() < target->pageCount())
+      why = "the stage has the K/V of a shorter context (pass both Macs the same --max-context)";
+    const int rows = connection.takeShareConnection();
+    if (why.empty() && part.lends && rows < 0) why = "no second connection to the stage";
+    if (rows >= 0) target->target().setShareConnection(rows);
+    if (!why.empty())
+      throw RuntimeBootstrapError(RuntimeBootstrapReport{
+          .resourceFailure = other || connection.pages() ? RuntimeResourceFailure::Other : RuntimeResourceFailure::Stage,
+          .message = "split: " + why});
+  }
+  target->warmUp();
   backend.beginServing();
-  transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
   loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
                       .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
-  const auto exit = transport.run(loop);
+  const int exit = run({loop, control, backend, *target});
   if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
-  if (!backend.healthy()) _exit(static_cast<int>(exit));
+  if (!backend.healthy()) _exit(exit);
   backend.stop();
-  return static_cast<int>(exit);
+  return exit;
 }
 
 // serve-native. Its transport is the server's pipes, open before the command
@@ -542,7 +587,14 @@ int serveNative(int argc, char **argv) {
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
         config.nativeLoop.holdingRequests = [&](bool held) { idleSleep.hold(held); };
-      if (arguments.residentTarget) return serveResident(std::move(config), transport);
+      if (arguments.residentTarget) {
+        const auto pressure = config.resources.memoryPressure;
+        return withResident(std::move(config), arguments, transport.outputSink(),
+                            [&] { return transport.maxTickMilliseconds(); }, [&](const ResidentEngine &engine) {
+                              transport.setControlHandler([&] { return engine.control.run(pressure()); });
+                              return static_cast<int>(transport.run(engine.loop));
+                            });
+      }
       try {
         runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                 [&transport] { return transport.maxTickMilliseconds(); });
@@ -725,6 +777,70 @@ int printFamilies(int argc) {
   return 0;
 }
 
+// A stage's loop: serves the heads that connect on `listener`, each by `serve`,
+// until the server ends its input.
+int serveHeads(int listener, engine::NativeRuntime &loop, metal::MetalBackend &backend, bool preventIdleSleep,
+               const std::function<void(int, std::mutex &)> &serve) {
+  // One head at a time, each served on a thread of its own until it leaves,
+  // while this one answers the server's status probes between its passes
+  // (`turn`) and ends with the server's end of the input. The engine holds no
+  // requests of its own: receive() handles status and release frames alone.
+  std::mutex turn;
+  std::atomic<bool> serving{false};
+  std::thread head;
+  int fd = -1;
+  const auto endHead = [&] {
+    if (fd < 0) return;
+    // The pass loop waits on the head's next message: end the connection first.
+    ::shutdown(fd, SHUT_RDWR);
+    head.join();
+    ::close(std::exchange(fd, -1));
+  };
+  // A head waits for this Mac at any moment: it stays awake for one.
+  IdleSleepAssertion awake;
+  while (!loop.connectionMustClose()) {
+    // Its GPU does not come back: the server starts the engine again. Teardown
+    // would wait for a command that may never end (serveNative).
+    if (!backend.healthy()) {
+      // The head hears why from the pass that failed, and leaves.
+      for (int wait = 0; serving && wait < 40; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      writeStderrLine("error: the stage's Metal backend is unhealthy; exiting without teardown");
+      _exit(static_cast<int>(engine::NativeProcessExit::EngineFailure));
+    }
+    if (fd >= 0 && !serving) endHead();
+    awake.hold(fd >= 0 && preventIdleSleep);
+    pollfd waits[]{{STDIN_FILENO, POLLIN, 0}, {fd < 0 ? listener : -1, POLLIN, 0}};
+    if (::poll(waits, 2, 50) <= 0) continue;
+    if (waits[0].revents) {
+      std::array<uint8_t, 65536> bytes{};
+      const ssize_t count = ::read(STDIN_FILENO, bytes.data(), bytes.size());
+      if (count < 0 && errno == EINTR) continue;
+      const std::lock_guard lock(turn);
+      if (count <= 0) {
+        static_cast<void>(loop.finishInput());
+        break;
+      }
+      static_cast<void>(loop.receive(std::span<const uint8_t>(bytes.data(), size_t(count))));
+    }
+    if (waits[1].revents) {
+      fd = ::accept(listener, nullptr, nullptr);
+      if (fd < 0) continue;
+      serving = true;
+      head = std::thread([&serve, &turn, &serving, fd] {
+        try {
+          serve(fd, turn);
+        } catch (const std::exception &error) {
+          logWarning("The split's head was dropped: ", error.what());
+        }
+        serving = false;
+      });
+    }
+  }
+  endHead();
+  ::close(listener);
+  return 0;
+}
+
 // A stage of a layer split (docs/server.md):
 // stage-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto HOST:PORT
 // [MAX_CACHE_DISK_BYTES] [native options], its own address last (where its head
@@ -787,7 +903,14 @@ int serveStage(int argc, char **argv) {
       break;
     }
   };
-  auto runtime = engine::ServingRuntime::start(std::move(config), output, [] { return 100.0; });
+  const auto ticks = [] { return 100.0; };
+  if (arguments.residentTarget)
+    return withResident(std::move(config), arguments, output, ticks, [&](const ResidentEngine &engine) {
+      const std::string identity = engine::ResidentModel::identity(arguments.modelRoot / "target");
+      return serveHeads(listener, engine.loop, engine.backend, arguments.preventIdleSleep,
+                        [&](int fd, std::mutex &turn) { engine.target.serveStage(identity, fd, turn); });
+    });
+  auto runtime = engine::ServingRuntime::start(std::move(config), output, ticks);
   runtime->announceReady();
   // A stage's passes allocate KV extents after Ready (Runtime::stagePass),
   // so serving needs an open memory claim; the startup claim's scope ended
@@ -795,64 +918,8 @@ int serveStage(int argc, char **argv) {
   auto &governor = runtime->resources().memoryGovernor();
   const auto claim = governor.ledger().open({.cls = engine::ClaimClass::InService});
   engine::MemoryGovernor::Scope servingScope(governor, claim);
-  // One head at a time, each served on a thread of its own until it leaves,
-  // while this one answers the server's status probes between its passes
-  // (`turn`) and ends with the server's end of the input. The engine holds no
-  // requests of its own: receive() handles status and release frames alone.
-  std::mutex turn;
-  std::atomic<bool> serving{false};
-  std::thread head;
-  int fd = -1;
-  const auto endHead = [&] {
-    if (fd < 0) return;
-    // The pass loop waits on the head's next message: end the connection first.
-    ::shutdown(fd, SHUT_RDWR);
-    head.join();
-    ::close(std::exchange(fd, -1));
-  };
-  // A head waits for this Mac at any moment: it stays awake for one.
-  IdleSleepAssertion awake;
-  while (!runtime->nativeLoop().connectionMustClose()) {
-    // Its GPU does not come back: the server starts the engine again. Teardown
-    // would wait for a command that may never end (serveNative).
-    if (!runtime->resources().backend().healthy()) {
-      // The head hears why from the pass that failed, and leaves.
-      for (int wait = 0; serving && wait < 40; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      writeStderrLine("error: the stage's Metal backend is unhealthy; exiting without teardown");
-      _exit(static_cast<int>(engine::NativeProcessExit::EngineFailure));
-    }
-    if (fd >= 0 && !serving) endHead();
-    awake.hold(fd >= 0 && arguments.preventIdleSleep);
-    pollfd waits[]{{STDIN_FILENO, POLLIN, 0}, {fd < 0 ? listener : -1, POLLIN, 0}};
-    if (::poll(waits, 2, 50) <= 0) continue;
-    if (waits[0].revents) {
-      std::array<uint8_t, 65536> bytes{};
-      const ssize_t count = ::read(STDIN_FILENO, bytes.data(), bytes.size());
-      if (count < 0 && errno == EINTR) continue;
-      const std::lock_guard lock(turn);
-      if (count <= 0) {
-        static_cast<void>(runtime->nativeLoop().finishInput());
-        break;
-      }
-      static_cast<void>(runtime->nativeLoop().receive(std::span<const uint8_t>(bytes.data(), size_t(count))));
-    }
-    if (waits[1].revents) {
-      fd = ::accept(listener, nullptr, nullptr);
-      if (fd < 0) continue;
-      serving = true;
-      head = std::thread([&runtime, &turn, &serving, fd] {
-        try {
-          runtime->modelRuntime().serveStage(fd, turn);
-        } catch (const std::exception &error) {
-          logWarning("The split's head was dropped: ", error.what());
-        }
-        serving = false;
-      });
-    }
-  }
-  endHead();
-  ::close(listener);
-  return 0;
+  return serveHeads(listener, runtime->nativeLoop(), runtime->resources().backend(), arguments.preventIdleSleep,
+                    [&](int fd, std::mutex &turn) { runtime->modelRuntime().serveStage(fd, turn); });
 }
 
 // The frame indices of `line`, separated by spaces, as video-frames reads

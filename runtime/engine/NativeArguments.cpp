@@ -304,26 +304,32 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
     if (loopAdapter || result.persistentCache)
       throw UsageError("this target runs without a loop adapter or persistent cache");
     if (result.lanes > model::NemoChonk::maximumLanes)
-      throw UsageError("--max-concurrent-requests requires an integer in [1, " +
-                       std::to_string(model::NemoChonk::maximumLanes) + "] for this target");
+      throw UsageError("--max-concurrent-requests: this target runs at most " + std::to_string(model::NemoChonk::maximumLanes));
     if (result.maxContext > model::NemoChonk::maximumContext)
       throw UsageError("MAX_CONTEXT exceeds the target's native context");
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
+    if (!result.splitHi) result.splitHi = result.splitLo ? 0 : model::NemoPart::blocks;
+    if (result.splitLo >= result.splitHi || result.splitHi > model::NemoPart::blocks ||
+        (result.splitLo && result.splitHi != model::NemoPart::blocks))
+      throw UsageError("--split-lo, --split-hi: this model splits into its first layers and all after them");
+    if (splitShare != "auto" && splitShare != "off")
+      throw UsageError("--split-share requires auto or off for this target");
+    result.splitLends = splitShare == "auto" && apple7Or8 && model::NemoPart::lendsAt(result.splitLo ? result.splitLo : result.splitHi);
   } else {
     try {
       result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);
     } catch (const std::invalid_argument &error) {
       throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
     }
+    if (result.splitLo || result.splitHi)
+      try {
+        result.model = model::heldBy(std::move(result.model), result.splitLo, result.splitHi);
+        const bool room = apple7Or8 && model::roomToShare(result.model, result.modelRoot, parseLimit<uint64_t>(argv[4], "MAX_MEMORY_BYTES"));
+        result.model = model::sharing(std::move(result.model), splitShare, room);
+      } catch (const std::invalid_argument &error) {
+        throw UsageError(std::string("--split-lo, --split-hi, --split-share: ") + error.what());
+      }
   }
-  if (result.splitLo || result.splitHi)
-    try {
-      result.model = model::heldBy(std::move(result.model), result.splitLo, result.splitHi);
-      const bool room = apple7Or8 && model::roomToShare(result.model, result.modelRoot, parseLimit<uint64_t>(argv[4], "MAX_MEMORY_BYTES"));
-      result.model = model::sharing(std::move(result.model), splitShare, room);
-    } catch (const std::invalid_argument &error) {
-      throw UsageError(std::string("--split-lo, --split-hi, --split-share: ") + error.what());
-    }
   // A relaunch's context is one its first engine served: MAX_CONTEXT at
   // most, which a relaunch passes as that engine's, else one the model holds.
   if (relaunchContext) {

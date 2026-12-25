@@ -153,12 +153,17 @@ class Macs:
             if not status:
                 print(f"{role:5} {mac['host']}: down")
                 continue
-            kv, metrics = status["memory_plan"]["budget"], status["metrics"]
+            # A resident target (NemoChonk) has no memory plan.
+            plan, metrics = status.get("memory_plan") or {}, status["metrics"]
+            tokens = plan.get("budget", {}).get(
+                "kv_capacity_tokens", status["maximum_context_tokens"]
+            )
+            name = plan.get("model", {}).get("model_name", "resident model")
             print(
-                f"{role:5} {mac['host']}: {status['memory_plan']['model']['model_name']}, "
+                f"{role:5} {mac['host']}: {name}, "
                 f"{'ready' if status['ready'] else 'starting'}, "
                 f"{status['thermal_state']} temperature, "
-                f"{kv['kv_capacity_tokens'] // 1024}K tokens of KV"
+                f"{tokens // 1024}K tokens of KV"
                 + (
                     f", {len(status['active_requests'])} requests, "
                     f"{metrics['decode_tokens_per_second']:.0f} tok/s"

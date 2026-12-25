@@ -313,6 +313,30 @@ void testSplitShare() {
           "a --split-share of no channels was taken");
 }
 
+// A target the resident engine serves (NemoChonk) splits once, into its first
+// layers and all after them, and its Macs lend each other experts by the same option.
+void testResidentSplit() {
+  const ModelDirectory model;
+  std::filesystem::remove_all(model.path() / "draft");
+  test::writeFile(model.path() / "config.json", R"({"model_type":"nemochonk"})");
+  const auto split = [&](const std::string &lo, const std::string &hi, const std::string &share = "auto") {
+    return parse(model, {"auto", "auto", "--split-lo", lo, "--split-hi", hi, "--split-share", share});
+  };
+  const NativeArguments whole = parse(model, {"auto", "auto"}), head = split("0", "20"), stage = split("20", "40");
+  require(whole.residentTarget && whole.splitLo == 0 && whole.splitHi == 40 && !whole.splitLends,
+          "a resident target alone does not hold its layers");
+  require(head.splitLo == 0 && head.splitHi == 20 && head.splitLends && stage.splitLo == 20 && stage.splitHi == 40 &&
+              stage.splitLends && !split("0", "20", "off").splitLends,
+          "a resident target's split was read wrong");
+  for (const auto &[lo, hi] : {std::pair{"10", "20"}, {"20", "41"}, {"20", "20"}})
+    rejects([&] { static_cast<void>(split(lo, hi)); }, "splits into its first layers", "layers in the middle were taken");
+  rejects([&] { static_cast<void>(split("0", "20", "1024")); }, "requires auto or off for this target",
+          "a channel count was taken where experts are lent");
+  rejects([&] { static_cast<void>(parse(model, {"1048577", "auto"})); }, "native context", "a context past the model's was taken");
+  rejects([&] { static_cast<void>(parse(model, {"auto", "auto", "--max-concurrent-requests", "9"})); }, "runs at most 8",
+          "more requests than the target has lanes were taken");
+}
+
 // --verify-rows auto, which the server never writes, is the engine's rule.
 void testVerifyRows() {
   const ModelDirectory model;
@@ -558,6 +582,7 @@ int main(int argc, char **argv) {
     testNeuralEngine();
     testInt8Activations();
     testSplitShare();
+  testResidentSplit();
     testVerifyRows();
     testContendedPrefillRows();
     testPleFileCacheDefault();

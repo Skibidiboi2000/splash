@@ -87,6 +87,8 @@ ShareLink::~ShareLink() {
   fail("the split ended");
   changed_.notify_all();
   thread_.join();
+  for (Posts &posts : posts_)
+    if (posts.thread.joinable()) posts.thread.join();
   ::close(fd_);
 }
 
@@ -99,13 +101,15 @@ std::string ShareLink::failure() const {
 
 void ShareLink::fail(const char *why) noexcept {
   {
+    // Under the lock, as passed() and finish() look at it before they sleep.
     const std::lock_guard lock(mutex_);
     if (failure_.empty()) failure_ = why;
+    failed_.store(true);
   }
-  failed_.store(true);
   // The other Mac's run ends with the connection, this GPU's waits here.
   ::shutdown(fd_, SHUT_RDWR);
   release();
+  changed_.notify_all();
 }
 
 void ShareLink::release() noexcept {
@@ -119,7 +123,7 @@ template <class There> bool ShareLink::await(There &&there, AwakeClock::duration
     if (there()) return true;
     if (failed()) return false;
     if (looks % 256 == 0 && AwakeClock::now() > deadline) {
-      fail("the other Mac stopped in the middle of a decode step");
+      fail("the other Mac stopped in the middle of a command");
       return false;
     }
     rest();
@@ -210,6 +214,67 @@ void ShareLink::run(Side side, const ShareAsk &ask, uint32_t values, bool tells)
     run_ = Run{side, ask, lines, tells};
   }
   changed_.notify_all();
+}
+
+uint64_t ShareLink::post(Way way, void *rows, size_t bytes) {
+  Posts &posts = posts_[size_t(way)];
+  uint64_t number = 0;
+  {
+    const std::lock_guard lock(mutex_);
+    posts.left.emplace_back(static_cast<uint8_t *>(rows), bytes);
+    number = ++posts.posted;
+    if (!posts.thread.joinable()) posts.thread = std::thread([this, way] { pass(way); });
+  }
+  changed_.notify_all();
+  return number;
+}
+
+bool ShareLink::passed(Way way, uint64_t number) {
+  const Posts &posts = posts_[size_t(way)];
+  std::unique_lock lock(mutex_);
+  changed_.wait(lock, [&] { return failed() || posts.passed >= number; });
+  return !failed();
+}
+
+void ShareLink::pass(Way way) {
+  ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  Posts &posts = posts_[size_t(way)];
+  for (;;) {
+    std::pair<uint8_t *, size_t> next;
+    {
+      std::unique_lock lock(mutex_);
+      changed_.wait(lock, [&] { return stopping_ || !posts.left.empty(); });
+      if (stopping_) return;
+      next = posts.left.front();
+      posts.left.pop_front();
+    }
+    if (!failed() && passRows(way, next.first, next.second)) {
+      const std::lock_guard lock(mutex_);
+      ++posts.passed;
+    }
+    changed_.notify_all();
+  }
+}
+
+// Rows come tens of milliseconds apart. The thread that takes them stays awake
+// for them (rest()): where all of a Mac's threads sleep in between, its cores
+// clock down, and 12 MB each way took two M1 Pros 22 ms in place of 9.
+bool ShareLink::passRows(Way way, uint8_t *rows, size_t bytes) {
+  while (bytes) {
+    ssize_t count = 0;
+    if (!await([&] {
+          count = way == Way::Send ? ::send(fd_, rows, std::min(bytes, size_t{1} << 20), 0) : ::recv(fd_, rows, bytes, 0);
+          return count >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+        }, std::chrono::seconds(kBeginSeconds)))
+      return false;
+    if (count <= 0) {
+      fail("the connection to the other Mac ended");
+      return false;
+    }
+    rows += count;
+    bytes -= size_t(count);
+  }
+  return true;
 }
 
 bool ShareLink::finish() {

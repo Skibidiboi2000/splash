@@ -172,6 +172,12 @@ Pixtral vision projectors (`BF16` preferred over `F16`).
 ./splash serve --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL
 ```
 
+Low-bit GGUFs, such as
+[ISTA-DASLab's GSQ-RCO files](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)
+(`:IQ2_S`, about 41 GB), load with every weight as stored, on an M5 or later and on M1
+and M2. [Two 32 GB Macs](server.md#a-model-across-macs) hold that one with its
+predictor, its vision encoder and the whole 1M-token context.
+
 By default NemoChonk uses its built-in MTP predictor (`mtp_layers.0` or
 companion `mtp-*.gguf`). To draft with an external DFlash2 checkpoint instead
 (either `block_readout` 40-block `24Q/8KV` 16-row 4-tap drafts such as

@@ -351,6 +351,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Remote.cpp \
+	runtime/model/NemoSplit.cpp \
+	runtime/model/NemoStage.cpp \
+	runtime/model/NemoTurns.cpp \
 	runtime/model/ShareLink.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/Inkling2Loop.cpp \

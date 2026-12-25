@@ -35,8 +35,10 @@ inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
 // Bumped with every change of a message's meaning, as both Macs run one build.
 // Version 8 carries the stream alone, sends back only the rows its head reads,
 // and tells the stage where a prompt's images lie. Version 9 has both Macs run
-// the layers' FFNs of a one-lane decode step (model/ShareLink.hpp).
-inline constexpr uint16_t kWireProto = 9;
+// the layers' FFNs of a one-lane decode step (model/ShareLink.hpp). Version 10
+// splits a NemoChonk (NemoSplit.hpp), whose Macs each work out the order of a
+// prompt's rows: a change of NemoTurns, its costs too, is one of the protocol.
+inline constexpr uint16_t kWireProto = 10;
 
 // A pass's op is its kind; the rest are the head's control messages.
 enum Op : uint16_t {

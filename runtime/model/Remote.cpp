@@ -103,8 +103,11 @@ std::string SocketRemote::open(const std::string &host, const std::string &port,
   const std::string body = "{\"proto\":" + std::to_string(split::kWireProto) + ",\"model\":\"" +
                            std::string(needs.model) + "\",\"yarn\":" + std::to_string(needs.yarn) +
                            ",\"units\":" + std::to_string(needs.units) +
-                           ",\"share\":" + std::to_string(needs.share) + ",\"layers\":[" +
-                           std::to_string(needs.layers.first) + "," + std::to_string(needs.layers.second) + "]}";
+                           ",\"share\":" + std::to_string(needs.share) +
+                           (needs.lanes ? ",\"lanes\":" + std::to_string(needs.lanes) : std::string()) +
+                           (needs.imagePatches ? ",\"images\":" + std::to_string(needs.imagePatches) : std::string()) +
+                           ",\"layers\":[" + std::to_string(needs.layers.first) + "," +
+                           std::to_string(needs.layers.second) + "]}";
   const auto deadline = AwakeClock::now() + std::chrono::seconds(kOpenSeconds);
   for (;;) {
     std::string why;
@@ -285,13 +288,38 @@ void SocketRemote::leave(split::Op op, uint32_t pos, uint32_t a, std::span<const
   h.op = op;
   h.pos = int(pos);
   h.a = int(a);
+  leave(h, payload);
+}
+
+void SocketRemote::leave(split::Header h, std::span<const std::byte> payload) {
   h.bytes = payload.size();
   const std::lock_guard lock(leftMutex_);
   const auto *header = reinterpret_cast<const uint8_t *>(&h);
   const auto *bytes = reinterpret_cast<const uint8_t *>(payload.data());
   left_.insert(left_.end(), header, header + sizeof h);
   left_.insert(left_.end(), bytes, bytes + payload.size());
-  forgetTables_ = forgetTables_ || op == split::kReleased;
+  forgetTables_ = forgetTables_ || h.op == split::kReleased;
+}
+
+bool SocketRemote::tell(split::Header h, std::span<const iovec> parts, uint32_t *id) {
+  const std::lock_guard lock(mutex_);
+  if (!sendLeft()) return false;
+  h.id = nextId_++;
+  if (id) *id = h.id;
+  std::vector<iovec> all{split::part(&h, sizeof h)};
+  for (const iovec &part : parts) {
+    h.bytes += part.iov_len;
+    all.push_back(part);
+  }
+  return split::writeParts(fd_, all) || lose(kFailed);
+}
+
+bool SocketRemote::hear(uint32_t id, void *data, size_t bytes) {
+  const std::lock_guard lock(mutex_);
+  uint64_t sent = 0;
+  if (isLost() || fd_ < 0 || !answered(id, "the stage refused the pass: ", &sent)) return false;
+  if (sent != bytes) return lose("the stage sent the wrong number of bytes back");
+  return split::readExact(fd_, data, bytes) || lose(kEnded);
 }
 
 bool SocketRemote::sendLeft() {

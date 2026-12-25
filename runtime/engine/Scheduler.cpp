@@ -14,6 +14,7 @@ bool awaitingAdmission(Phase phase) noexcept {
 }
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
+constexpr double kLoneMilliseconds = 12'000.0;  // the most the only request's chunks past the first add up to
 // The most rows past a multiple of the tail alignment that a prompt's last
 // command leaves to one of their own: the decode tiles' rows, unless that
 // takes the command below the model's least rows (the Neural Engine FFN
@@ -551,6 +552,7 @@ uint32_t Scheduler::ownRows(const Lane &lane) const {
     const uint32_t before = left > last ? tilesUp(left - last) : 0;
     return std::min(before ? (before - 1) % kChunk + 1 : left, lane.shape.rowCap);
   }
+  if (limits_.loneRows > kChunk && requests_.size() == 1) return std::min({lane.remaining(), limits_.loneRows, lane.shape.rowCap});
   return tilesDown(std::min({uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows,
                              lane.shape.rowCap}),
                    lane.remaining());
@@ -701,19 +703,18 @@ std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t m
 uint32_t Scheduler::isolatedRows(const Lane &leader) const {
   // A split head's last command holds more than a chunk.
   const uint32_t most = std::max(kChunk, limits_.lastRows);
-  if (!measured_ || !std::isfinite(config_.isolatedBoundMilliseconds) || measured_->milliseconds <= 0.0)
+  if (!measured_ || measured_->milliseconds <= 0.0)
     return most;
   // As cutRows: the last command's time a row, more where this lane's layers
   // reach more pairs than its heaviest did. Its fixed part counts as rows,
   // which only lowers the bound's rows.
   const model::PrefillLane probe{leader.processed, measured_->rows, leader.shape.indexPages};
-  const double pairs = double(layerPairs({&probe, 1}));
-  const double deeper =
-      measured_->layerPairs && pairs > double(measured_->layerPairs) ? double(measured_->layerPairs) / pairs : 1.0;
-  const double fitting = measured_->rows * config_.isolatedBoundMilliseconds * config_.isolatedBuffers /
-                         measured_->milliseconds * deeper;
+  const double pairs = double(layerPairs({&probe, 1})), reached = double(measured_->layerPairs);
+  const double rate = measured_->rows / measured_->milliseconds, deeper = reached > 0.0 && pairs > reached ? reached / pairs : 1.0;
+  const double fitting = rate * config_.isolatedBoundMilliseconds * config_.isolatedBuffers * deeper;
+  // The only request's chunks end before a stop, which waits for them, would kill the engine (supervision::kStop).
   if (fitting >= kChunk)
-    return most;
+    return std::max(most, uint32_t(std::min(double(limits_.loneRows), rate * kLoneMilliseconds)) / kChunk * kChunk);
   // With tail alignment the bound keeps the most whole multiples of it that
   // fit, rather than halving: on an M1 Max a whole-command bound of 2 s at
   // 10K of context halved to 256-row commands where 384 rows fit.
@@ -728,7 +729,7 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
 uint32_t Scheduler::trimmedTail(const Lane &leader, uint32_t rows) const {
   const uint32_t align = config_.tailAlignment, least = limits_.minimumUnitRows;
   const uint32_t tail = align ? rows % align : 0;
-  if (limits_.lastRows && rows > kChunk) return rows;
+  if ((limits_.lastRows || limits_.loneRows) && rows > kChunk) return rows;
   if (rows != leader.remaining() || rows <= 2 * align || !tail || tail > kPrefillTailRows)
     return align && rows == leader.remaining() && !(least > 1 && rows >= least) ? rows - shortTailRows(rows) : rows;
   // Apple7/8 run a chunk's projections in 128-row tiles and the Neural

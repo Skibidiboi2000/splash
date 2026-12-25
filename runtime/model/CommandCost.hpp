@@ -46,6 +46,8 @@ struct CommandLimits final {
                                  // head's, whose chunks overlap its stage's only so (Runtime::Impl::preparePrefill)
   uint32_t lastRows = 0;         // the rows of a long prompt's last command, all its draft reads of the prompt among
                                  // them: a split head's, whose stage then answers no command before it; 0 for any
+  uint32_t loneRows = 0;         // the rows, past a chunk, one command takes of the only request there is: a split's
+                                 // head's whose Macs run two chunks at once (NemoTurns); 0 for a chunk
   uint32_t indexPageLanes = 0;   // lanes of one prefill command whose history may hold Index pages while it runs:
                                  // 1 with the readers (KvHistoryStream), 0 for K/V that does not spill
   bool streamsWeights = false;   // the target's weights stream from the SSD (ExpertStore): its commands run in

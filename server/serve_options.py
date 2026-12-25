@@ -1605,11 +1605,12 @@ SERVE_OPTIONS = (
             type=parse_split_share,
             default="auto",
             metavar="auto|off|CHANNELS",
-            help="on a split, whether both Macs run each layer's feed-forward "
-            "part while a single request writes, and how many of its channels "
-            "the Mac that holds the layer runs itself; both Macs need the same "
-            "(default: auto, on for Muse Glimmer GGUFs on M1 and M2 Macs "
-            "with the memory for it)",
+            help="on a split, whether both Macs run each layer together: its "
+            "feed-forward part while a single request writes, of which "
+            "CHANNELS on the Mac that holds the layer, or NemoChonk's routed "
+            "experts; both Macs need the same (default: auto, on for NemoChonk "
+            "and for Muse Glimmer GGUFs on M1 and M2 Macs with the memory for "
+            "it)",
         ),
     ),
 )

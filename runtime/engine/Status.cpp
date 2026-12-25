@@ -790,9 +790,9 @@ void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
 
 } // namespace
 
-std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start) {
+std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start, uint32_t lanes) {
   const auto *plan = start ? &start->plan.breakdown() : nullptr;
-  const uint32_t width = plan ? plan->maximumBatchWidth : 1;
+  const uint32_t width = plan ? plan->maximumBatchWidth : lanes;
   const EngineSnapshot &core = sample.engine;
   const metal::MetalMemoryStats &metalMemory = sample.metalMemory;
   const MemoryGovernorSnapshot &memoryGovernor = sample.memoryGovernor;

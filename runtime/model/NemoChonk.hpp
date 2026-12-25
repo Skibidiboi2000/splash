@@ -5,15 +5,18 @@
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
+#include "model/NemoSplit.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/PagedKv.hpp"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace splash {
@@ -22,6 +25,7 @@ struct ModelRequest;
 
 namespace splash::model {
 
+class ShareLink;
 class WeightMemory;
 
 struct NemoDraftOptions final {
@@ -65,6 +69,19 @@ struct NemoLaneSubmit final {
   uint32_t externalProposals = 0;
 };
 
+// A command a split's stage runs, as its plan has it (split::kNemoPlan), and
+// what its host steps call for each chunk: `bring` waits for the residual
+// streams in stageStreams(), and `take` answers with stageReadouts(). `ended` is
+// called once the command is over, failed or not.
+struct NemoStageRun final {
+  uint32_t rows = 0;
+  bool prompt = false, reads = false;
+  uint32_t stamp = 0;
+  bool tells = false;
+  std::function<void(size_t)> bring, take;
+  std::function<void()> ended = {};
+};
+
 // Resident causal text model supporting up to NemoChonk::maximumLanes
 // concurrent lanes. Each lane owns its recurrent state and final logits.
 class NemoChonk final {
@@ -104,11 +121,17 @@ public:
                                  bool streamedExperts = false);
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
+  // What a Mac of a split takes for its `part` of a GGUF: the weights, its K/V, its lanes and its workspace.
+  static uint64_t partBytes(const std::filesystem::path &directory, const NemoPart &part, bool quantizeTrunk,
+                            uint32_t context, uint32_t lanes, uint32_t imagePatches);
+  // Names the target's tensors, which both Macs of a split must hold alike.
+  static std::string identity(const std::filesystem::path &directory);
   static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
+            NemoPart part = {}, std::shared_ptr<NemoStageLink> stage = {});
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;
@@ -126,6 +149,11 @@ public:
   [[nodiscard]] uint32_t lanes() const noexcept;
   [[nodiscard]] uint32_t context() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
+  // The Metal command buffers a prompt chunk of a budget's rows takes at least, a block each, or one.
+  [[nodiscard]] uint32_t prefillBuffers() const noexcept;
+  [[nodiscard]] const NemoPart &part() const noexcept;
+  // The connection of a split's head to its stage, else none.
+  [[nodiscard]] const std::shared_ptr<NemoStageLink> &stage() const noexcept;
   void reset(bool predict = false, uint32_t lane = 0);
   // Stages the images the lane's restored prefix does not cover: checks them
   // and takes their pixels and memory, but encodes none. A few dozen encodes
@@ -153,11 +181,14 @@ public:
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
-  static uint64_t pageBytes();
+  // Of the blocks this Mac holds.
+  [[nodiscard]] uint64_t pageBytes() const noexcept;
   static uint64_t stateSnapshotBytes(bool externalDraft = false);
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
-  void captureState(uint32_t lane, std::span<uint8_t> dst) const;
-  void restoreState(uint32_t lane, uint32_t boundary, std::span<const uint8_t> src, bool predict);
+  // The state goes to `dst`; a split's head also returns its stage's part, which goes back in with it.
+  [[nodiscard]] std::shared_ptr<const NemoStageLink::State> captureState(uint32_t lane, std::span<uint8_t> dst) const;
+  void restoreState(uint32_t lane, uint32_t boundary, std::span<const uint8_t> src, const NemoStageLink::State *stage,
+                    bool predict);
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,
     // even for a target that uses only its first row.
@@ -172,6 +203,27 @@ public:
   void clearPage(uint32_t page);
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);
   [[nodiscard]] uint32_t length(uint32_t lane = 0) const noexcept;
+
+  // The connection the rows of the experts the Macs lend each other cross
+  // (NemoPart::lends), which this owns from then on; -1 ends it.
+  void setShareConnection(int fd);
+  [[nodiscard]] ShareLink *shareLink() const noexcept;
+  // Why rows that crossed it cannot be trusted, or "" while they can.
+  [[nodiscard]] std::string exchangeFailure() const;
+  // A split's stage runs its head's commands (serveNemoStage).
+  void setStagePages(uint32_t lane, uint32_t first, std::span<const uint32_t> pages);
+  [[nodiscard]] metal::CommandTicket submitStage(std::span<const split::NemoLane> lanes, const NemoStageRun &run);
+  // Where chunk `chunk` of a command takes its residual streams: one of
+  // stageBuffers() buffers in turn, free once the chunk before in it was taken.
+  [[nodiscard]] uint32_t stageBuffers() const noexcept;
+  // The patches an image may have as the model was built with, past what the encoder's sides hold too, which both Macs
+  // know; 0 without the encoder.
+  [[nodiscard]] uint32_t stageImagePatches() const noexcept;
+  [[nodiscard]] std::span<uint8_t> stageStreams(uint32_t chunk, uint32_t rows);
+  // The last `back` of `rows` rows' readouts.
+  [[nodiscard]] std::span<const uint8_t> stageReadouts(uint32_t rows, uint32_t back) const;
+  void commitStage(uint32_t lane, uint32_t rows);
+  [[nodiscard]] std::vector<uint8_t> encodeStageImage(uint32_t height, uint32_t width, std::span<const uint8_t> pixels);
 
 private:
   struct Impl;

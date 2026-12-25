@@ -228,7 +228,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--stage` | Off | Hold the last layers of a split's model, as `splash stage` does. |
 | `--stage-port` | `9330` | The port a stage listens on for its head. |
 | `--split-layers` | The model's second half | The layers a stage holds, `A-B`, 0-based and inclusive. |
-| `--split-share` | `auto`: on for Muse Glimmer GGUFs on M1 and M2 with the memory for it, as 32 GB Macs have for INT4-Q4_K | Whether a split's Macs run each layer's feed-forward part together while one request writes: `auto`, `off`, or how many of its channels the Mac that holds the layer runs. Give both Macs the same. See [a model across Macs](#a-model-across-macs). |
+| `--split-share` | `auto`: on for NemoChonk on M1 and M2, and for Muse Glimmer GGUFs there with the memory for it, as 32 GB Macs have for INT4-Q4_K | Whether a split's Macs run each layer together: `auto`, `off`, or, for Muse Glimmer, how many of the feed-forward channels the Mac that holds the layer runs while one request writes. NemoChonk takes `auto` or `off`: each Mac then holds the routed experts of the other's layers. Give both Macs the same. See [a model across Macs](#a-model-across-macs). |
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
@@ -484,7 +484,7 @@ allow incoming connections to it too.
 
 ### A model across Macs
 
-Two Macs can run one Qwen4 or Muse Glimmer model together, each holding a run of
+Two Macs can run one Qwen4, Muse Glimmer or NemoChonk model together, each holding a run of
 its layers: more memory for weights and context than either has, and faster
 prompts, as one Mac reads a prompt's next part while the other finishes the last.
 
@@ -527,6 +527,19 @@ The stage holds the last layers and serves no request: one sent to it gets a
   cross on a second connection, to a port of the stage's address that its answer to
   the head names, for that head alone. If a Mac stands still for 20 seconds in the
   middle of a step, the head's engine restarts as after a lost stage.
+- **NemoChonk.** Each Mac holds the routed experts of the other's layers, which
+  read what a layer's mixer reads: while the Mac that holds the layer runs its
+  mixer and its shared feed-forward part, the other runs its experts, for every
+  request and for prompts too. On two 14-core M1 Pros and the IQ2_S files a lone
+  request writes 31 to 84 tokens a second in place of 23 to 61 under
+  `--split-share off`, and both give the same tokens. The head also holds the predictor,
+  and the stage the vision encoder. A prompt of the only request there is runs in
+  commands of up to 8,192 tokens, as many chunks as end within 12 seconds, two on
+  those Macs. Both Macs work on a command's chunks at once, in an order they work
+  out from the chunks' costs (`runtime/model/NemoTurns.hpp`); a request that
+  arrives meanwhile, and a stop, wait for the command to end. The Macs lend
+  each other experts where the head holds 4 to 33 of the 40 layers. This target has no SSD cache, no LoRA adapter
+  and, across Macs, no external draft.
 - **Memory.** Each Mac plans its own layers, and the smaller room for KV of the
   two bounds the context. The SSD cache is off, so an idle Mac keeps its memory and
   its cached prompts unless `--idle-release` says otherwise, and a stage with a
@@ -537,7 +550,8 @@ Its outputs are those of one Mac, but where both run a layer's feed-forward part
 code is in `server/stage.py` (the servers' agreement on the
 layers), `runtime/model/SplitWire.hpp` and `Remote.cpp` (the connection),
 `QwenTargetSplit.cpp` (the head's hand-off and the shared layers), `ShareLink.cpp`
-(the shared layers' connection) and `Runtime::serveStage`.
+(the shared layers' connection) and `Runtime::serveStage`; NemoChonk's in
+`NemoSplit.cpp`, `NemoStage.cpp` and `NemoTurns.cpp`.
 
 ### Memory and context
 

@@ -2,15 +2,18 @@
 
 #include "AwakeClock.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -68,6 +71,15 @@ public:
   // its end; false once the link failed, whose rows are then garbage.
   void run(Side side, const ShareAsk &ask, uint32_t values, bool tells = false);
   bool finish();
+  // Rows the hosts pass on as they lie in memory, between runs, where a
+  // command is too long for a GPU to wait inside it: its host steps post them
+  // and wait for them (passed). A thread each way passes them in the order
+  // posted, which is the order the other Mac posts its own of that way. Returns
+  // the post's number of that way.
+  enum class Way : uint8_t { Send, Receive };
+  uint64_t post(Way way, void *rows, size_t bytes);
+  // Waits until that post was passed; false once the link failed.
+  bool passed(Way way, uint64_t number);
   // Whether every line this Mac's GPU read was whole, read after its command
   // completed; one that was not fails the link.
   bool whole();
@@ -84,7 +96,15 @@ private:
     uint32_t lines = 0;
     bool tells = false;
   };
+  // What was posted one way, and the thread that passes it.
+  struct Posts final {
+    std::deque<std::pair<uint8_t *, size_t>> left;
+    uint64_t posted = 0, passed = 0;
+    std::thread thread;
+  };
   void serve();
+  void pass(Way way);
+  bool passRows(Way way, uint8_t *rows, size_t bytes);
   bool exchange(const Run &run);
   // This GPU's lines of `stamp`, sent as they come; the other's, whole.
   bool send(uint32_t stamp, uint32_t lines);
@@ -107,6 +127,7 @@ private:
   std::condition_variable changed_;
   std::string failure_;
   std::optional<Run> run_;
+  std::array<Posts, 2> posts_;
   bool stopping_ = false;
   std::vector<uint32_t> staged_;
   std::thread thread_;

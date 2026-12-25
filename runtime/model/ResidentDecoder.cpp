@@ -1,5 +1,6 @@
 #include "model/ResidentDecoder.hpp"
 #include "model/LookupProposals.hpp"
+#include "model/NemoStage.hpp"
 
 #include "AwakeClock.hpp"
 #include "metal/abi/LatentExperts.h"
@@ -16,11 +17,15 @@ namespace {
 
 constexpr uint32_t kRows = 4096;
 constexpr uint32_t kStreamedRows = 4096;
+// The chunks of a lone prompt's command on a split, whose Macs run two at a time but for the first's and the last's
+// halves: more take longer to give way to a new request.
+constexpr uint32_t kSplitChunks = 4;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
 constexpr uint32_t kText = NemoChonk::firstTextToken;
 
-uint32_t prefillChunkRows(uint32_t context, bool streamedExperts) noexcept {
-  return std::clamp(context, 32u, streamedExperts ? kStreamedRows : kRows);
+// A split's Macs hold no more than the scheduler gives one prompt a command, which leaves room for the context.
+uint32_t prefillChunkRows(uint32_t context, bool streamedExperts, bool split = false) noexcept {
+  return std::clamp(context, 32u, split ? ExecutionLimits::prefillTokenBudget : streamedExperts ? kStreamedRows : kRows);
 }
 
 uint32_t prefillGroupChunks(uint32_t context, bool streamedExperts) noexcept {
@@ -55,10 +60,16 @@ public:
     command = next.start(std::move(notifier));
   }
 
+  // A command's end, before anything reads what it left: a split's stage may be gone.
+  void await() {
+    extraGpuSeconds += command->wait().gpuSeconds;
+    command.reset();
+    if (check) check();
+  }
+
   void advance() override {
     while (command && command->ready() && !stages.empty()) {
-      extraGpuSeconds += command->wait().gpuSeconds;
-      command.reset();
+      await();
       if (activeComplete) {
         auto fn = std::move(activeComplete);
         activeComplete = {};
@@ -72,10 +83,7 @@ public:
 
   std::vector<ModelStepResult> wait() override {
     while (!stages.empty()) {
-      if (command) {
-        extraGpuSeconds += command->wait().gpuSeconds;
-        command.reset();
-      }
+      if (command) await();
       if (activeComplete) {
         auto fn = std::move(activeComplete);
         activeComplete = {};
@@ -84,8 +92,8 @@ public:
       startNextStage();
     }
     const bool hadCommand = hadAnyCommand || command.has_value();
-    const double gpu = extraGpuSeconds + (command ? command->wait().gpuSeconds : 0);
-    command.reset();
+    if (command) await();
+    const double gpu = extraGpuSeconds;
     if (activeComplete) {
       auto fn = std::move(activeComplete);
       activeComplete = {};
@@ -114,6 +122,7 @@ public:
   CommandSample timing;
   std::vector<ModelStepResult> results;
   std::function<void()> wake;
+  std::function<void()> check;
   std::deque<Stage> stages;
   std::function<void(std::vector<ModelStepResult> &)> activeComplete;
   std::function<void(std::vector<ModelStepResult> &)> finish;
@@ -132,6 +141,8 @@ struct NemoStateSlot final {
   NemoStateSlot &operator=(const NemoStateSlot &) = delete;
 
   std::vector<uint8_t> bytes;
+  // A split's stage's part of it.
+  std::shared_ptr<const NemoStageLink::State> stage;
   std::shared_ptr<std::atomic<uint32_t>> live;
 };
 
@@ -572,24 +583,64 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
                                  std::optional<std::filesystem::path> draftDirectory,
-                                 metal::AllocationAdmission admit)
+                                 metal::AllocationAdmission admit, NemoPart part, std::shared_ptr<NemoStageLink> stage)
     : lanes_(lanes),
-      commandRows_(prefillCommandRows(context, expertStreaming.memoryBytes != 0)),
+      commandRows_(part.whole() ? prefillCommandRows(context, expertStreaming.memoryBytes != 0)
+                                : std::min(context, prefillChunkRows(context, false, true) * kSplitChunks)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       admit_(std::move(admit)),
-      model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
+      model_(backend, directory, context,
+             prefillChunkRows(context, expertStreaming.memoryBytes != 0, !part.whole()), imagePatches,
              lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
-             prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
+             part.whole() ? prefillGroupChunks(context, expertStreaming.memoryBytes != 0) : kSplitChunks, part,
+             std::move(stage)),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
 
 ResidentDecoder::~ResidentDecoder() = default;
 
+// The stage's K/V and states go with its connection: the engine starts over, as
+// after any failure, and its server gives it the requests left.
+void ResidentDecoder::checkHealth() {
+  const auto &stage = model_.stage();
+  if (!stage) return;
+  if (std::string why = model_.exchangeFailure(); !why.empty() && !stage->isLost()) stage->abandon(std::move(why));
+  if (!stage->isLost()) return;
+  const std::string why = "the split's stage failed: " + stage->lost();
+  if (stage->ended()) throw SplitStageLost(why);
+  throw std::runtime_error(why);
+}
+
+void ResidentDecoder::serveStage(const std::string &identity, int fd, std::mutex &turn) {
+  serveNemoStage(model_, identity, fd, turn);
+}
+
+void ResidentDecoder::warmUp() {
+  // Enough rows for a prompt's kernels, whose routes reach nearly every expert.
+  constexpr uint32_t kPromptRows = 512;
+  if (!model_.stage() || model_.context() < kPromptRows + NemoChonk::predictionDepth + 2) return;
+  std::vector<uint32_t> tokens(kPromptRows), pages(NemoChonk::pageCount(model_.context()));
+  std::iota(tokens.begin(), tokens.end(), kText);
+  std::iota(pages.begin(), pages.end(), 0u);
+  const auto run = [&](std::span<const uint32_t> rows, uint32_t proposals, NemoChonk::Phase phase) {
+    const NemoChonk::LaneSubmit item{0u, rows, true, pages, proposals, {.allowMask = TEXT_ALLOW_ALL}};
+    static_cast<void>(model_.submitBatch({&item, 1}, {}, phase).wait());
+    checkHealth();
+    if (proposals) model_.commit(0, 0, false);
+    else model_.finishStep(0, false);
+  };
+  model_.reset(model_.hasPredictor(), 0);
+  run(tokens, 0, NemoChonk::Phase::Prefill);
+  run(std::span(tokens).first(1), 0, NemoChonk::Phase::Decode);
+  if (model_.hasPredictor()) run(std::span(tokens).first(1), NemoChonk::predictionDepth, NemoChonk::Phase::Decode);
+  model_.reset(false, 0);
+}
+
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
-  return form == kv::PageForm::Full ? NemoChonk::pageBytes() : 0;
+  return form == kv::PageForm::Full ? model_.pageBytes() : 0;
 }
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {
@@ -625,6 +676,7 @@ CommandLimits ResidentDecoder::commandLimits() const noexcept {
   return {.commandRows = commandRows_,
           .lanesPastChunk = lanes_,
           .lanes = lanes_,
+          .loneRows = model_.stage() ? commandRows_ : 0,
           .streamsWeights = model_.streamsExperts()};
 }
 
@@ -686,7 +738,7 @@ std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_
   const auto *nemo = dynamic_cast<const NemoCompositeState *>(state.get());
   if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id || !nemo)
     throw std::logic_error("invalid resident composite state restore");
-  model_.restoreState(*it->second->lane, boundary, nemo->slot->bytes, model_.hasPredictor());
+  model_.restoreState(*it->second->lane, boundary, nemo->slot->bytes, nemo->slot->stage.get(), model_.hasPredictor());
   return {};
 }
 
@@ -709,7 +761,7 @@ std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
     throw std::logic_error("unknown resident sequence");
   if (liveStates_->load(std::memory_order_relaxed) >= maxCachedStates_) return {};
   auto slot = std::make_shared<NemoStateSlot>(model_.snapshotBytes(), liveStates_);
-  model_.captureState(*it->second->lane, slot->bytes);
+  slot->stage = model_.captureState(*it->second->lane, slot->bytes);
   return std::make_shared<NemoCompositeState>(std::move(slot));
 }
 
@@ -736,6 +788,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   }
   auto step = std::make_unique<Step>(items.size(), telemetry_, completion);
   for (size_t i = 0; i < items.size(); ++i) step->results[i].requestId = items[i].requestId;
+  if (model_.stage()) {
+    hurry();
+    step->check = [this] { checkHealth(); };
+  }
 
   if (plan.kind == WorkKind::Prefill) {
     struct StageLane {
@@ -800,7 +856,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
                   model_.finishStep(entry.lane);
                   auto &r = results[entry.resultIndex];
                   if (entry.captureSlot) {
-                    model_.captureState(entry.lane, entry.captureSlot->bytes);
+                    entry.captureSlot->stage = model_.captureState(entry.lane, entry.captureSlot->bytes);
                     r.capturedStates.push_back(std::make_shared<NemoCompositeState>(std::move(entry.captureSlot)));
                   }
                   if (finalStage && entry.last) {

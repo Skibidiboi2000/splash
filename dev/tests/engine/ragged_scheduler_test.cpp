@@ -1692,6 +1692,55 @@ void testASplitHeadsLastCommandHoldsWhatItsDraftReads() {
       }
 }
 
+// The only request there is gives a command up to loneRows of its prompt, in
+// one pass and with the odd rows last: a chunk until a command was measured,
+// then the chunks that end within 12 s at that one's time a row, one at least,
+// so that a stop, which waits for the command, ends within supervision::kStop.
+// With another there, whatever it does, a chunk each.
+void testTheOnlyRequestsCommandsHoldLoneRows() {
+  constexpr uint32_t kLone = 4 * kChunk;
+  model::CommandLimits split = limits(kLone, 20, 4);
+  split.prefillLanes = 4;
+  split.loneRows = kLone;
+  struct Case final {
+    double millisecondsARow;
+    uint32_t chunks;
+  };
+  for (const auto [milliseconds, chunks] : {Case{0.5, 4}, Case{1.4, 4}, Case{1.9, 3}, Case{2.5, 2}, Case{5.0, 1}, Case{9.0, 1}}) {
+    for (const uint32_t prompt : {100u, 2049u, 8192u, 8193u, 30'229u}) {
+      Sim sim(test::kDense27B, split, kDecodeShare);
+      sim.lane(1, 0, prompt);
+      uint32_t most = kChunk;
+      for (uint32_t left = prompt; left; most = chunks * kChunk) {
+        const BatchPlan plan = sim.plan();
+        const uint32_t rows = plan.items.front().tokenCount;
+        require(rows == std::min(left, most) && plan.passes == 1,
+                "the only request's command of " + std::to_string(left) + " left holds " + std::to_string(rows) + " at " +
+                    std::to_string(milliseconds) + " ms a row");
+        left -= rows;
+        completePrefill(sim, plan, {.wallMilliseconds = rows * milliseconds});
+      }
+    }
+  }
+  for (const bool decodes : {false, true}) {
+    Sim sim(test::kDense27B, split, kDecodeShare);
+    sim.lane(1, 0, 30'000);
+    if (decodes) sim.decoder(2);
+    else sim.lane(2, 0, 30'000);
+    for (int command = 0; command < 6; ++command) {
+      const BatchPlan plan = sim.plan();
+      if (plan.kind != WorkKind::Prefill) {
+        completeDecode(sim);
+        continue;
+      }
+      for (const BatchItem &item : plan.items)
+        require(item.tokenCount <= kChunk, "a command took " + std::to_string(item.tokenCount) +
+                                               " rows of a request beside another");
+      for (sim.run(plan); sim.passes;) sim.run(sim.passes->plan);
+    }
+  }
+}
+
 // A lone streamed request: a long prompt takes a group of the model's command
 // rows, and a turn runs in passes each within G once a command was measured.
 void testALoneStreamedRequestRunsPassesWithinG() {
@@ -3584,6 +3633,7 @@ constexpr test::TestCase kTests[] = {
     {"testALoneDenseCommandRunsWhole", testALoneDenseCommandRunsWhole},
     {"testALoneStreamedRequestRunsPassesWithinG", testALoneStreamedRequestRunsPassesWithinG},
     {"testASplitHeadsLastCommandHoldsWhatItsDraftReads", testASplitHeadsLastCommandHoldsWhatItsDraftReads},
+    {"testTheOnlyRequestsCommandsHoldLoneRows", testTheOnlyRequestsCommandsHoldLoneRows},
     {"testThePairBoundIsPerLayerAndOnlyRowsMeetIt", testThePairBoundIsPerLayerAndOnlyRowsMeetIt},
     {"testEveryContendedUnitWithinItsBound", testEveryContendedUnitWithinItsBound},
     {"testAContendedSpillLaneKeepsItsGroupRows", testAContendedSpillLaneKeepsItsGroupRows},

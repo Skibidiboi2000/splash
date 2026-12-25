@@ -127,6 +127,7 @@ struct NativeArguments final {
   // model split across Macs; hi zero for every layer (a Mac that runs alone).
   uint32_t splitLo = 0;
   uint32_t splitHi = 0;
+  bool splitLends = false;  // a resident target's split's Macs lend each other experts (model::NemoPart::lends)
   // --split-peer HOST:PORT: the first stage, whose rows run the layers after
   // this Mac's; empty for none (a stage, or a Mac alone). The engine opens the
   // connection itself (RuntimeResources::create): the server passes no

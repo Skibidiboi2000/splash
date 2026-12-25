@@ -40,7 +40,7 @@ class ListenerTests(unittest.TestCase):
     def test_the_header_is_the_engines(self):
         # runtime/model/SplitWire.hpp's Header and kWireProto.
         self.assertEqual(stage.HEADER.size, 64)
-        self.assertEqual(stage.PROTO, 9)
+        self.assertEqual(stage.PROTO, 10)
         wire = (api.ROOT / "runtime/model/SplitWire.hpp").read_text()
         self.assertIn(f"kWireProto = {stage.PROTO};", wire)
         self.assertIn(f"kMostHelloBytes = {stage.MOST_BYTES};", wire)

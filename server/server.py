@@ -1590,8 +1590,12 @@ class FrontendServer(HTTPServer):
                 return 0.0
             return value / 1024**3 if math.isfinite(value) else 0.0
 
+        # A target without a resource plan reports its budget as it is held to it.
+        governor = status.get("memory_governor") or {}
         ram_gb = round(gigabytes(device.get("physical_memory_bytes")))
-        budget_gb = round(gigabytes(budget.get("hard_budget_bytes")), 1)
+        budget_gb = round(
+            gigabytes(budget.get("hard_budget_bytes", governor.get("limit_bytes"))), 1
+        )
         free_gb = (
             max(0.0, budget_gb - round(gigabytes(actual.get("allocated_bytes")), 1))
             if budget_gb > 0
