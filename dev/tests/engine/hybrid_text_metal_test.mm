@@ -165,6 +165,216 @@ void pagedAttention(MetalBackend &backend) {
               "prefill and decode FP8 indexer scores differ");
 }
 
+// Apple7/8's scoring and attention kernels (sparse_attention_mma.metal) against
+// the ones every GPU has: random FP8 keys and values of every code but NaN, over
+// remapped pages, from both slot biases, with a causal history and chosen keys.
+void sparseAttentionMma(MetalBackend &backend) {
+  constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS, index = SPARSE_INDEX_WIDTH, width = SPARSE_MQA_WIDTH;
+  constexpr uint32_t query = SPARSE_QUERY_HEADS * width, history = 2600, table = history / page + 2;
+  std::mt19937 rng(77);
+  const auto codes = [&](uint64_t count) {
+    const auto b = sharedBuffer(backend, count);
+    for (uint64_t i = 0; i < count; ++i)
+      do static_cast<uint8_t *>(b.contents())[i] = uint8_t(rng());
+      while ((static_cast<uint8_t *>(b.contents())[i] & 0x7f) == 0x7f);
+    return b;
+  };
+  const auto scales = [&](uint64_t count, uint32_t around) {
+    const auto b = sharedBuffer(backend, count);
+    for (uint64_t i = 0; i < count; ++i) static_cast<uint8_t *>(b.contents())[i] = uint8_t(around + rng() % 3);
+    return b;
+  };
+  const auto numbers = [&](uint64_t count, float spread) {
+    const auto b = sharedBuffer(backend, count * 2);
+    std::normal_distribution<float> normal(0.0F, spread);
+    for (uint64_t i = 0; i < count; ++i) bits(b)[i] = roundBfloat16(normal(rng));
+    return b;
+  };
+  const auto pages = sharedBuffer(backend, table * 4);
+  std::iota(static_cast<uint32_t *>(pages.contents()), static_cast<uint32_t *>(pages.contents()) + table, 0u);
+  std::shuffle(static_cast<uint32_t *>(pages.contents()), static_cast<uint32_t *>(pages.contents()) + table, rng);
+  const uint64_t slots = uint64_t{table} * page;
+  const auto indexK = codes(slots * index), indexScales = scales(slots, 118);
+  const auto keys = codes(slots * width), keyScales = scales(slots * 2, 118);
+  const auto values = codes(slots * width), valueScales = scales(slots * 2, 121);
+  for (const uint32_t bias : {0u, 1u})
+    for (const uint32_t rows : {1u, 2u, 3u, 4u, 7u, 16u, 40u, 64u}) {
+      const uint32_t first = history - rows, stride = history;
+      const std::string where = " at " + std::to_string(rows) + " rows, bias " + std::to_string(bias);
+      const auto indexQ = numbers(uint64_t{rows} * SPARSE_INDEX_HEADS * index, 0.4F);
+      const auto heads = numbers(rows * SPARSE_INDEX_HEADS, 1.0F), q = numbers(uint64_t{rows} * query, 0.1F);
+      const auto expected = sharedBuffer(backend, uint64_t{rows} * stride * 4);
+      // A step's groups of keys, and a prompt's.
+      constexpr std::array<uint32_t, 2> groups{256, 1024};
+      const std::array actual{sharedBuffer(backend, uint64_t{rows} * stride * 4),
+                              sharedBuffer(backend, uint64_t{rows} * stride * 4)};
+      const auto positions = sharedBuffer(backend, uint64_t{rows} * SPARSE_KEYS * 4);
+      CommandGraph graph;
+      graph.add("sparse_token_scores_decode", {indexQ, indexK, indexScales, heads, expected, pages},
+                SparseRows{first, rows, stride, 1, bias}, {(stride + 63) / 64, (rows + 3) / 4, 1}, {128, 1, 1});
+      for (size_t i = 0; i < groups.size(); ++i)
+        graph.add("sparse_token_scores_mma", {indexQ, indexK, indexScales, heads, actual[i], pages},
+                  SparseRows{first, rows, stride, groups[i], bias},
+                  {(stride + groups[i] - 1) / groups[i], (rows + 7) / 8, 1}, {128, 1, 1});
+      splash::ops::SparseSelect::add(graph, expected, positions, rows, {first, stride, SPARSE_KEYS, 1, 0});
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *e = static_cast<const float *>(expected.contents());
+      for (uint32_t r = 0; r < rows; ++r) {
+        double largest = 0;
+        for (uint32_t k = 0; k <= first + r; ++k) largest = std::max(largest, std::abs(double(e[r * stride + k])));
+        for (const MetalBuffer &scores : actual) {
+          const auto *a = static_cast<const float *>(scores.contents());
+          for (uint32_t k = 0; k <= first + r; ++k)
+            require(std::abs(double(a[r * stride + k]) - e[r * stride + k]) <= 2e-6 * largest,
+                    ("the simdgroup scorer differs" + where).c_str());
+        }
+      }
+      // The chosen keys of a long history, then a short causal one.
+      for (const uint32_t from : {first, 900u}) {
+        const auto whole = sharedBuffer(backend, uint64_t{rows} * query * 2);
+        const auto mma = sharedBuffer(backend, uint64_t{rows} * query * 2);
+        const auto joined = sharedBuffer(backend, uint64_t{rows} * query * 2);
+        constexpr uint32_t splits = 5;
+        const auto partials = sharedBuffer(backend, uint64_t{rows} * splits * query * 4);
+        const auto meta = sharedBuffer(backend, uint64_t{rows} * splits * SPARSE_QUERY_HEADS * 8);
+        CommandGraph attention;
+        const SparseRows range{from, rows, from + rows, 1, bias}, parts{from, rows, from + rows, splits, bias};
+        attention.add("sparse_mqa_fp8", {q, keys, keyScales, values, valueScales, positions, whole, pages}, range,
+                      {1, rows, 1}, {128, 1, 1});
+        attention.add("sparse_mqa_mma_fp8", {q, keys, keyScales, values, valueScales, positions, mma, pages}, range,
+                      {1, rows, 1}, {128, 1, 1});
+        attention.add("sparse_mqa_split_mma_fp8",
+                      {q, keys, keyScales, values, valueScales, positions, partials, meta, pages}, parts,
+                      {splits, rows, 1}, {128, 1, 1});
+        attention.add("sparse_mqa_reduce", {partials, meta, joined}, parts, {SPARSE_QUERY_HEADS, rows, 1},
+                      {width, 1, 1});
+        static_cast<void>(backend.submitCommandAsync(attention.dispatches()).wait());
+        // Every row stays near the old kernel's; which of them rounds how much, the exact sums of two rows say.
+        for (uint32_t row = 0; row < rows; ++row) {
+          double apart[2]{}, size = 0;
+          for (uint64_t i = uint64_t{row} * query; i < uint64_t{row + 1} * query; ++i) {
+            const double old = widenBfloat16(bits(whole)[i]);
+            size += old * old;
+            apart[0] += std::pow(widenBfloat16(bits(mma)[i]) - old, 2);
+            apart[1] += std::pow(widenBfloat16(bits(joined)[i]) - old, 2);
+          }
+          for (const double error : apart)
+            require(std::sqrt(error / size) < 0.012, ("row " + std::to_string(row) + " of the simdgroup attention is " +
+                                                      std::to_string(std::sqrt(error / size)) + " apart" + where).c_str());
+        }
+        // Neither rounds as the other does: both are held to the exact sums, and the new one to the old one's error.
+        double errors[3]{}, norm = 0;
+        for (uint32_t head = 0; head < std::min(rows, 2u) * SPARSE_QUERY_HEADS; ++head) {
+          const uint32_t row = head / SPARSE_QUERY_HEADS, end = from + row + 1, count = std::min(end, SPARSE_KEYS);
+          const auto *chosen = static_cast<const uint32_t *>(positions.contents()) + row * SPARSE_KEYS;
+          const auto slot = [&](uint32_t j) {
+            const uint32_t at = (end <= SPARSE_KEYS ? j : chosen[j]) + bias;
+            return static_cast<const uint32_t *>(pages.contents())[at / page] * page + at % page;
+          };
+          const auto value = [](const MetalBuffer &code, const MetalBuffer &scale, uint64_t row, uint32_t d) {
+            const uint8_t c = static_cast<const uint8_t *>(code.contents())[row * width + d];
+            const int e = (c >> 3) & 15, m = c & 7;
+            const double magnitude = e ? std::ldexp(8 + m, e - 10) : std::ldexp(m, -9);
+            return std::ldexp(c & 0x80 ? -magnitude : magnitude,
+                              static_cast<const uint8_t *>(scale.contents())[row * 2 + d / 128] - 127);
+          };
+          std::vector<double> score(count), sum(width);
+          for (uint32_t j = 0; j < count; ++j)
+            for (uint32_t d = 0; d < width; ++d)
+              score[j] += value(keys, keyScales, slot(j), d) * widenBfloat16(bits(q)[head * width + d]) / 16;
+          const double most = *std::max_element(score.begin(), score.end());
+          double total = 0;
+          for (uint32_t j = 0; j < count; ++j) {
+            const double probability = std::exp(score[j] - most);
+            total += probability;
+            for (uint32_t d = 0; d < width; ++d) sum[d] += probability * value(values, valueScales, slot(j), d);
+          }
+          for (uint32_t d = 0; d < width; ++d) {
+            norm += sum[d] / total * (sum[d] / total);
+            const MetalBuffer *got[] = {&whole, &mma, &joined};
+            for (size_t k = 0; k < 3; ++k)
+              errors[k] += std::pow(widenBfloat16(bits(*got[k])[head * width + d]) - sum[d] / total, 2);
+          }
+        }
+        for (double &error : errors) error = std::sqrt(error / norm);
+        require(errors[0] < 0.01 && errors[1] < 1.1 * errors[0] && errors[2] < 1.1 * errors[0],
+                ("the simdgroup attention's error is " + std::to_string(errors[1]) + ", split " +
+                 std::to_string(errors[2]) + ", for " + std::to_string(errors[0]) + where).c_str());
+      }
+    }
+}
+
+// The batch forms of those kernels, whose rows belong to lanes with page tables of their own: each row's scores and
+// attention are the same bits as alone, before, at and past the first history it chooses keys of.
+void sparseAttentionMmaBatch(MetalBackend &backend) {
+  constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS, index = SPARSE_INDEX_WIDTH, width = SPARSE_MQA_WIDTH;
+  constexpr uint32_t query = SPARSE_QUERY_HEADS * width, table = 100;
+  constexpr std::array<std::array<uint32_t, 2>, 6> lanes{{{2599, 0}, {2047, 1}, {2048, 1}, {900, 0}, {3100, 1}, {2600, 0}}};
+  constexpr uint32_t rows = lanes.size(), stride = 3101;
+  std::mt19937 rng(78);
+  const auto random = [&](uint64_t bytes, auto &&next) {
+    const auto b = sharedBuffer(backend, bytes);
+    for (uint64_t i = 0; i < bytes; ++i) static_cast<uint8_t *>(b.contents())[i] = next();
+    return b;
+  };
+  const auto code = [&] { return uint8_t((rng() % 0x7f) | (rng() & 0x80)); };
+  const auto scale = [&] { return uint8_t(118 + rng() % 3); };
+  const auto numbers = [&](uint64_t count, float spread) {
+    const auto b = sharedBuffer(backend, count * 2);
+    std::normal_distribution<float> normal(0.0F, spread);
+    for (uint64_t i = 0; i < count; ++i) bits(b)[i] = roundBfloat16(normal(rng));
+    return b;
+  };
+  auto tables = std::make_shared<std::vector<MetalBuffer>>();
+  for (uint32_t t = 0; t < 2; ++t) {
+    auto *entries = static_cast<uint32_t *>(tables->emplace_back(sharedBuffer(backend, table * 4)).contents());
+    std::iota(entries, entries + table, t * table);
+    std::shuffle(entries, entries + table, rng);
+  }
+  const uint64_t slots = uint64_t{2} * table * page;
+  const auto indexK = random(slots * index, code), indexScales = random(slots, scale);
+  const auto keys = random(slots * width, code), keyScales = random(slots * 2, scale);
+  const auto values = random(slots * width, code), valueScales = random(slots * 2, scale);
+  const auto indexQ = numbers(uint64_t{rows} * SPARSE_INDEX_HEADS * index, 0.4F);
+  const auto heads = numbers(rows * SPARSE_INDEX_HEADS, 1.0F), q = numbers(uint64_t{rows} * query, 0.1F);
+  const auto positions = sharedBuffer(backend, uint64_t{rows} * SPARSE_KEYS * 4);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t j = 0; j < SPARSE_KEYS; ++j)
+      static_cast<uint32_t *>(positions.contents())[r * SPARSE_KEYS + j] = lanes[r][0] + 1 - SPARSE_KEYS + j;
+  SparseBatchRows batch{rows, stride, 256, 0, {}};
+  for (uint32_t r = 0; r < rows; ++r) batch.row[r] = {lanes[r][0], lanes[r][1], r, 0};
+  const auto scores = sharedBuffer(backend, uint64_t{rows} * stride * 4), alone = sharedBuffer(backend, uint64_t{rows} * stride * 4);
+  const auto out = sharedBuffer(backend, uint64_t{rows} * query * 2), outAlone = sharedBuffer(backend, uint64_t{rows} * query * 2);
+  CommandGraph graph;
+  graph.add("sparse_token_scores_mma_batch", {indexQ, indexK, indexScales, heads, scores}, batch,
+            {(stride + 255) / 256, rows, 1}, {128, 1, 1});
+  graph.addresses(tables);
+  batch.splits = 1;
+  graph.add("sparse_mqa_mma_fp8_batch", {q, keys, keyScales, values, valueScales, positions, out}, batch, {1, rows, 1},
+            {128, 1, 1});
+  graph.addresses(tables);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const auto row = [&](const MetalBuffer &b, uint64_t bytes) { return backend.view(b, r * bytes, bytes); };
+    const SparseRows range{lanes[r][0], 1, stride, 256, 0};
+    graph.add("sparse_token_scores_mma",
+              {row(indexQ, SPARSE_INDEX_HEADS * index * 2), indexK, indexScales, row(heads, SPARSE_INDEX_HEADS * 2),
+               row(alone, stride * 4), (*tables)[lanes[r][1]]},
+              range, {(stride + 255) / 256, 1, 1}, {128, 1, 1});
+    graph.add("sparse_mqa_mma_fp8",
+              {row(q, query * 2), keys, keyScales, values, valueScales, row(positions, SPARSE_KEYS * 4),
+               row(outAlone, query * 2), (*tables)[lanes[r][1]]},
+              SparseRows{lanes[r][0], 1, lanes[r][0] + 1, 1, 0}, {1, 1, 1}, {128, 1, 1});
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t r = 0; r < rows; ++r) {
+    const auto *a = static_cast<const uint32_t *>(scores.contents()) + uint64_t{r} * stride;
+    const auto *b = static_cast<const uint32_t *>(alone.contents()) + uint64_t{r} * stride;
+    require(std::equal(a, a + lanes[r][0] + 1, b), "a batch row's scores are not its own lane's");
+    require(std::equal(bits(out) + uint64_t{r} * query, bits(out) + uint64_t{r + 1} * query, bits(outAlone) + uint64_t{r} * query),
+            "a batch row's attention is not its own lane's");
+  }
+}
+
 // Compare the batched and one-row projections with different routes per
 // token, partially filled tiles and repeated use of each expert.
 // The routed experts in each GGUF grid format: a row's result is the same bits
@@ -2047,7 +2257,7 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     model.reset(true, 0);
     static_cast<void>(model.append(prefix));
     std::vector<uint8_t> snap(model.snapshotBytes());
-    model.captureState(0, snap);
+    static_cast<void>(model.captureState(0, snap));
     const NemoChonk::LaneSubmit probe{0, cont, true, first};
     static_cast<void>(model.submitBatch({&probe, 1}, {}, NemoChonk::Phase::Decode).wait());
     model.finishStep(0, true);
@@ -2062,7 +2272,7 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     require(!model.weightMemory().released(), "weight memory did not restore");
 
     model.reset(true, 1);
-    model.restoreState(1, static_cast<uint32_t>(prefix.size()), snap, true);
+    model.restoreState(1, static_cast<uint32_t>(prefix.size()), snap, nullptr, true);
     const NemoChonk::LaneSubmit replay{1, cont, true, second};
     static_cast<void>(model.submitBatch({&replay, 1}, {}, NemoChonk::Phase::Decode).wait());
     model.finishStep(1, true);
@@ -3337,6 +3547,8 @@ int main(int argc, char **argv) {
       std::cout << "wide workspace " << (used >> 20) << " MiB\n";
     }
     pagedAttention(backend);
+    sparseAttentionMma(backend);
+    sparseAttentionMmaBatch(backend);
     groupedExperts(backend);
     ggufExperts(backend);
     planeProjections(backend);

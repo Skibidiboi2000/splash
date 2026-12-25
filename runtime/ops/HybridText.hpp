@@ -157,8 +157,14 @@ public:
                      const metal::MetalBuffer &out2Buf, uint32_t out0, uint32_t out1, uint32_t out2,
                      uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
-  void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
-  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  // Routes the rows of `from`, or `shortcut` where none is given.
+  void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows,
+                     const metal::MetalBuffer &from = {}) const;
+  // The experts' sum goes into `alone` where given, else onto the shared FFN's in `update`.
+  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows,
+                     const metal::MetalBuffer &alone = {}) const;
+  // Adds rows of an experts' sum to `update`, as routedExecute() does its own.
+  void addRouted(metal::CommandGraph &graph, const metal::MetalBuffer &sum, uint32_t rows) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   // One matrix of the routed experts in a GGUF format: `in` holds a token's
   // latent row (expand) or a route's hidden row (contract), `out` a row a route.
@@ -225,6 +231,8 @@ private:
   void projectPlanes(metal::CommandGraph &graph, const Projection &projection, const metal::MetalBuffer &input,
                      const metal::MetalBuffer &out, uint32_t rows) const;
   metal::MetalBackend &backend_;
+  // Whether the GPU is an M1's or M2's, whose attention kernels are sparse_attention_mma.metal's.
+  bool mma_;
   DenseLinear linear_;
   // The IQ4_XS planes of a head whose rows the draft reads.
   [[nodiscard]] static const QuantizedSegment &draftHeadPlanes(const TextMatrix &head);

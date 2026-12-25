@@ -19,6 +19,8 @@ namespace {
 constexpr uint32_t kQuery = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
 constexpr uint32_t kIndex = SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH;
 constexpr uint32_t kScoreRows = 64;
+// The keys a group of sparse_token_scores_mma scores: a step's few rows leave the GPU's cores enough groups.
+constexpr uint32_t kStepScoreKeys = 256, kPromptScoreKeys = 1024;
 
 uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
   if (rows > 16u || maxKeys <= SPARSE_MQA_SPLIT_KEYS) return 1u;
@@ -27,7 +29,8 @@ uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
 }
 
 HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context)
-    : backend_(backend), linear_(backend.capabilities()),
+    : backend_(backend), mma_(KernelCalibration::of(backend.capabilities()).simdgroupMma),
+      linear_(backend.capabilities()),
       planeLinear_(backend.capabilities(), Int8Activations::Off, StepKind::Decode), capacity_(rows), context_(context) {
   if (!rows || rows > 8192 || !context || context > 1048576)
     throw std::invalid_argument("invalid hybrid workspace");
@@ -482,14 +485,16 @@ void HybridText::dense(CommandGraph &graph, const TextMatrix &up, const TextMatr
   project(graph, down, expanded_, update, rows);
 }
 
-void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
+void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint32_t rows,
+                               const MetalBuffer &from) const {
+  const MetalBuffer &x = from ? from : shortcut;
   requireBytes(w.norm, LATENT_WIDTH * 2, "expert norm");
   requireBytes(w.bias, LATENT_EXPERTS * 4, "router bias");
   if (w.gateDown.values && rows <= 8 && w.gateDown.inputs % 8 == 0) {
-    projectSplitF32Bf16(graph, w.gateDown, shortcut, logits_, latent_, w.gate.outputs, w.down.outputs, rows);
+    projectSplitF32Bf16(graph, w.gateDown, x, logits_, latent_, w.gate.outputs, w.down.outputs, rows);
   } else {
-    project(graph, w.gate, shortcut, logits_, rows, true);
-    project(graph, w.down, shortcut, latent_, rows);
+    project(graph, w.gate, x, logits_, rows, true);
+    project(graph, w.down, x, latent_, rows);
   }
   struct GroupParams {
     uint32_t count;
@@ -552,7 +557,13 @@ void HybridText::ggufExperts(CommandGraph &graph, const ExpertMatrix &m, bool ex
   }
 }
 
-void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
+void HybridText::addRouted(CommandGraph &graph, const MetalBuffer &sum, uint32_t rows) const {
+  requireBytes(sum, uint64_t{rows} * WIDE_WIDTH * 2, "routed expert sum");
+  graph.add("shared_routed_sum", {update, sum}, {rows * WIDE_WIDTH / 256, 1, 1});
+}
+
+void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows,
+                               const MetalBuffer &alone) const {
   const uint32_t count = rows * LATENT_ROUTES;
   // Only gather once the mixer and shared FFN have released packed scratch.
   if (rows >= 128 && !w.expand.isGguf())
@@ -618,11 +629,13 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     }
   }
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
-  if (rows <= 8 && w.up.inputs % 8 == 0 && !w.up.planes) {
+  if (alone) {
+    project(graph, w.up, latent_, alone, rows);
+  } else if (rows <= 8 && w.up.inputs % 8 == 0 && !w.up.planes) {
     project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
   } else {
     project(graph, w.up, latent_, routedOut_, rows);
-    graph.add("shared_routed_sum", {update, routedOut_}, {rows * WIDE_WIDTH / 256, 1, 1});
+    addRouted(graph, routedOut_, rows);
   }
 }
 
@@ -776,8 +789,11 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       if (sparseMeta.total_rows > 0) {
         sparseMeta.score_stride = maxEnd;
         selParams.score_stride = maxEnd;
-        graph.add("sparse_token_scores_batch", {expanded_, cache.index, cache.indexScales, indexHeads_, scores_},
-                  sparseMeta, {(maxEnd + 31u) / 32u, sparseMeta.total_rows, 1}, {128, 1, 1});
+        const uint32_t groupKeys = mma_ ? kStepScoreKeys : 32u;
+        if (mma_) sparseMeta.splits = groupKeys;
+        graph.add(mma_ ? "sparse_token_scores_mma_batch" : "sparse_token_scores_batch",
+                  {expanded_, cache.index, cache.indexScales, indexHeads_, scores_}, sparseMeta,
+                  {(maxEnd + groupKeys - 1u) / groupKeys, sparseMeta.total_rows, 1}, {128, 1, 1});
         graph.addresses(pageTables);
         SparseSelect::addBatch(graph, scores_, positions_, sparseMeta.total_rows, selParams, selectScratch_);
       }
@@ -789,11 +805,18 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         for (uint32_t first = dense; first < lane.rows; first += kScoreRows) {
           const uint32_t count = std::min(kScoreRows, lane.rows - first);
           const uint32_t stride = lane.position + first + count;
+          const uint32_t groupKeys = count < 16 ? kStepScoreKeys : kPromptScoreKeys;
           const uint32_t rowBase = lane.rowOffset + first;
           auto part = [&](const MetalBuffer &b, uint32_t bytes) {
             return backend_.view(b, uint64_t{rowBase} * bytes, uint64_t{count} * bytes);
           };
-          if (count >= 16) {
+          if (mma_) {
+            graph.add("sparse_token_scores_mma",
+                      {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+                       part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
+                      SparseRows{lane.position + first, count, stride, groupKeys, slotBias},
+                      {(stride + groupKeys - 1) / groupKeys, (count + 7) / 8, 1}, {128, 1, 1});
+          } else if (count >= 16) {
             graph.add("sparse_token_scores_prefill",
                       {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
                        part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
@@ -823,7 +846,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     batchMeta.splits = mqaSplits;
     if (mqaSplits > 1) {
       if (fp8Kv) {
-        graph.add("sparse_mqa_split_fp8_batch",
+        graph.add(mma_ ? "sparse_mqa_split_mma_fp8_batch" : "sparse_mqa_split_fp8_batch",
                   {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, mqaPartials_,
                    mqaMeta_},
                   batchMeta, {mqaSplits, totalRows, 1}, {128, 1, 1});
@@ -837,7 +860,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
                 SparseRows{0u, totalRows, 0u, mqaSplits, slotBias}, {SPARSE_QUERY_HEADS, totalRows, 1},
                 {SPARSE_MQA_WIDTH, 1, 1});
     } else if (fp8Kv) {
-      graph.add("sparse_mqa_fp8_batch",
+      graph.add(mma_ ? "sparse_mqa_mma_fp8_batch" : "sparse_mqa_fp8_batch",
                 {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_},
                 batchMeta, {1, totalRows, 1}, {128, 1, 1});
       graph.addresses(pageTables);
@@ -857,7 +880,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       auto laneOut = rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2);
       if (mqaSplits > 1) {
         if (fp8Kv) {
-          graph.add("sparse_mqa_split_fp8",
+          graph.add(mma_ ? "sparse_mqa_split_mma_fp8" : "sparse_mqa_split_fp8",
                     {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
                      mqaPartials_, mqaMeta_, lane.pages},
                     mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
@@ -869,7 +892,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, laneOut}, mqaParams,
                   {SPARSE_QUERY_HEADS, lane.rows, 1}, {SPARSE_MQA_WIDTH, 1, 1});
       } else if (fp8Kv) {
-        graph.add("sparse_mqa_fp8",
+        graph.add(mma_ ? "sparse_mqa_mma_fp8" : "sparse_mqa_fp8",
                   {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
                   mqaParams, {1, lane.rows, 1}, {128, 1, 1});
       } else {
