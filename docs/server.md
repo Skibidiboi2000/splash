@@ -3,8 +3,8 @@
 ## Build and run
 
 ```sh
-git clone https://github.com/incoai/splash.git
-cd splash
+git clone https://github.com/Skibidiboi2000/splash-cluster.git
+cd splash-cluster
 make -j4
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit
 ```
