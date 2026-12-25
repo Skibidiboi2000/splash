@@ -1092,6 +1092,7 @@ def main_args(**overrides):
             "stage": False,
             "stage_port": None,
             "split_layers": None,
+            "split_share": "auto",
             "split_run": None,
             "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,
             "port": 0,

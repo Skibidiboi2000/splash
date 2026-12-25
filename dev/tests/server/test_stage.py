@@ -40,7 +40,7 @@ class ListenerTests(unittest.TestCase):
     def test_the_header_is_the_engines(self):
         # runtime/model/SplitWire.hpp's Header and kWireProto.
         self.assertEqual(stage.HEADER.size, 64)
-        self.assertEqual(stage.PROTO, 8)
+        self.assertEqual(stage.PROTO, 9)
         wire = (api.ROOT / "runtime/model/SplitWire.hpp").read_text()
         self.assertIn(f"kWireProto = {stage.PROTO};", wire)
         self.assertIn(f"kMostHelloBytes = {stage.MOST_BYTES};", wire)
@@ -196,6 +196,20 @@ class SplitStartTests(HarnessTestCase):
             self.assertEqual(command[-1], "10.55.0.2:9330")
             self.assertNotIn("--split-peer", command)
         self.assertNotIn("--split-lo", api._native_command(main_args(), "/model"))
+        # Whether both Macs run a layer's FFN: the engine's rule unless given,
+        # on either Mac.
+        self.assertNotIn("--split-share", command)
+        for run in (dict(split="10.55.0.2:9330"), dict(stage=True)):
+            command = api._native_command(
+                main_args(
+                    split_run=(0, 20),
+                    split_share="off",
+                    stage_address="10.55.0.2:9330" if run.get("stage") else None,
+                    **run,
+                ),
+                "/model",
+            )
+            self.assertEqual(command[command.index("--split-share") + 1], "off")
 
     def test_a_split_keeps_its_prompts_while_idle(self):
         base = ["/model", "--model", "owner/repo"]

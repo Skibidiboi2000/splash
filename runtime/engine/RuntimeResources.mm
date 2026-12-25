@@ -1333,14 +1333,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!config.splitPeer.empty()) {
       const size_t colon = config.splitPeer.rfind(':');
       remote = std::make_shared<model::SocketRemote>();
-      const std::pair rest = std::visit(
-          [](const auto &layout) { return std::pair<uint32_t, uint32_t>(layout.heldHi(), layout.layers); },
-          config.model.target);
       const std::string why = remote->open(config.splitPeer.substr(0, colon), config.splitPeer.substr(colon + 1),
-                                           {.model = config.model.contentIdentity,
-                                            .layers = rest,
-                                            .yarn = config.model.ropeScaling.stretchedContextTokens(),
-                                            .units = kvLayout.blockPages()});
+                                           model::stageNeeds(config.model, kvLayout.blockPages()));
       if (!why.empty())
         throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, "split: " + why, {},
                                     remote->refused() ? RuntimeResourceFailure::Other : RuntimeResourceFailure::Stage);

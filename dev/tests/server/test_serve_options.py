@@ -429,6 +429,10 @@ OPTIONS = {
             *([f"--stage-port={p}", "--stage"] for p in ("0", "x")),
         ],
     ),
+    "--split-share": (
+        [([f"--split-share={share}"], share) for share in ("auto", "11776", "off")],
+        [[f"--split-share={share}"] for share in ("", "0", "-256", "on", "1.5")],
+    ),
     "--split-layers": (
         [
             ([f"--split-layers={run}", "--stage"], run)

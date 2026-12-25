@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,6 +40,9 @@ struct RemotePass final {
   void *stream = nullptr;
   size_t rowBytes = 0;
   int back = 0;
+  // The first stamp of the exchanges in which the head runs its part of the
+  // stage's FFNs of a decode step, where it does (split::kShared).
+  std::optional<uint32_t> shared{};
   struct Captures final {
     std::vector<uint32_t> layers, slots;
     std::vector<split::CaptureSpan> spans;
@@ -97,6 +101,13 @@ public:
   // Whether they are lost as their connection ended, not for a message they
   // failed.
   virtual bool ended() const { return false; }
+  // Loses the stages for a reason of the caller's, as if their connection had
+  // ended, and ends a pass that waits for them: what they hold no longer follows
+  // the head.
+  virtual void abandon(std::string why) = 0;
+  // The second connection to the stage, of a split whose Macs share their
+  // layers' FFNs (ShareLink), which the caller owns from then on; -1 for none.
+  virtual int takeShareConnection() { return -1; }
 };
 
 // The stages' part of one state the head caches, dropped with it.
@@ -129,6 +140,10 @@ public:
     std::pair<uint32_t, uint32_t> layers;
     uint32_t yarn = 0;
     uint32_t units = 1;
+    // The channels a Mac runs of its own layers' FFNs where both share them
+    // (QwenHybridLayout::sharedChannels), 0 where they do not: the stage
+    // shares where its own are the same.
+    uint32_t share = 0;
   };
   // Connects to the stage at host:port with the head's hello, again while the
   // stage's engine starts. Returns why not, or "" once the stage serves it.
@@ -156,6 +171,8 @@ public:
   std::string lost() const override;
   bool isLost() const noexcept override { return isLost_.load(std::memory_order_acquire); }
   bool ended() const override;
+  void abandon(std::string why) override;
+  int takeShareConnection() override { return std::exchange(shareFd_, -1); }
 
 private:
   // A note the engine thread leaves while a pass may be waiting for its
@@ -165,7 +182,7 @@ private:
   // could not do it, which does not lose it.
   bool control(split::Op op, int seq, uint32_t pos, uint32_t a);
   // The rest assume mutex_ is held.
-  bool lose(std::string why);
+  bool lose(std::string why, bool ended = false);
   // Writes the notes left, then one of its own.
   bool sendLeft();
   bool note(split::Op op, int seq, uint32_t pos, uint32_t a, uint32_t b, std::span<const std::byte> payload);
@@ -180,12 +197,13 @@ private:
   // Reads the captured rows of an answer, layer by layer, each span's rows.
   bool readCaptures(const RemotePass::Captures &captures);
 
-  int fd_ = -1;
+  int fd_ = -1, shareFd_ = -1;
   uint32_t pages_ = 0;
   bool refused_ = false;
   mutable std::mutex mutex_;
   uint32_t nextId_ = 1;
   std::string lost_;
+  bool ended_ = false;
   std::atomic<bool> isLost_{false};
   std::vector<RemotePass::Captures> kept_; // the quiet chunks' the stage keeps for the prompt's next pass, in order
   // A page list of a sequence as its stage holds it, and whether it is checked.

@@ -1106,6 +1106,76 @@ void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &
   check(headNorms(), "Muse Glimmer target: restored images hold the scaled final norm and the token rows' norm");
 }
 
+// The FFNs two Macs of a split share (QwenHybridLayout::sharedChannels): each
+// holds its own layers whole and its part of every layer's FFN, the first
+// channels of one it holds and the others of one it does not, the parts' planes
+// the CPU reference's of those rows of the gate and up and of those inputs of
+// the down. A Mac's files name the same tensors either way, and one that shares
+// nothing holds no part.
+void checkMuseGlimmerParts(MetalBackend &backend, const std::filesystem::path &directory) {
+  model::MuseGlimmerLayout whole = museGlimmerLayout(256, 256, 1024);
+  // A layer that attends every key on each Mac.
+  whole.layers = 8, whole.slidingLayers = 0b01110111, whole.unrotatedLayers = 0b10001000;
+  std::vector<Tensor> tensors = museGlimmerTensors(whole, museGlimmerTypes());
+  tensorNamed(tensors, "blk.1.ffn_down.weight").type = kQ6_K;
+  randomize(tensors, 2300);
+  const auto target = directory / "muse-glimmer-parts";
+  std::filesystem::create_directory(target);
+  writeMuseGlimmerGguf(target / "target.gguf", tensors, whole);
+  // Whether `projection` holds the CPU reference's planes of the channels
+  // [first, first + count) of `tensor`: its rows, or with `inputs` its columns.
+  const auto holds = [&](const ops::Projection &projection, const Tensor &tensor, uint32_t first, uint32_t count,
+                         bool inputs) {
+    const Fmt f = Fmt(gguf_format_of(tensor.type));
+    const uint32_t columns = inputs ? whole.intermediateSize : whole.hiddenSize;
+    const uint64_t stride = rowBytes(f, columns);
+    std::vector<uint8_t> rows;
+    if (!inputs) rows = slice(tensor.data, first * stride, count * stride);
+    const uint64_t from = rowBytes(f, first), bytes = rowBytes(f, count);
+    for (uint32_t row = 0; inputs && row < whole.hiddenSize; ++row) {
+      const std::vector<uint8_t> part = slice(tensor.data, row * stride + from, bytes);
+      rows.insert(rows.end(), part.begin(), part.end());
+    }
+    const uint32_t outputs = inputs ? whole.hiddenSize : count, width = inputs ? count : whole.hiddenSize;
+    const Packed expected = repack(f, rows, outputs, width, nullptr);
+    const ops::QuantizedSegment &segment = projection.blocks().segments.front();
+    const auto same = [](const splash::metal::MetalBuffer &plane, const std::vector<uint8_t> &planes) {
+      return plane.sizeBytes() >= planes.size() && !std::memcmp(plane.contents(), planes.data(), planes.size());
+    };
+    return projection.outputSize == outputs && projection.inputSize == width && segment.formatId == uint32_t(f) &&
+           same(segment.plane0, expected.w0) && (!kQuantFormats[f].plane1_bytes || same(segment.plane1, expected.w1)) &&
+           same(segment.meta, expected.meta);
+  };
+  for (const auto &[first, end] : {std::pair{0U, 4U}, std::pair{4U, whole.layers}}) {
+    model::MuseGlimmerLayout layout = whole;
+    layout.splitLo = first, layout.splitHi = end, layout.sharedChannels = 768;
+    const std::string at = "a split's Mac of layers " + std::to_string(first) + " to " + std::to_string(end) + ": ";
+    model::WeightImages images(backend, "fixture");
+    model::GgufTargetLoader files(backend, images, model::findTargetGgufs(target), model::ggufTargetPlan(layout));
+    const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, layout, files);
+    check(weights.layers.size() == end - first && weights.parts.size() == whole.layers && weights.exchange,
+          at + "its own layers and a part of every layer's FFN");
+    check(bool(weights.tokenEmbedding.outputSize) == !first, at + "the head's images on the head alone");
+    for (uint32_t layer = 0; layer < weights.parts.size(); ++layer) {
+      const std::string p = "blk." + std::to_string(layer) + ".";
+      const auto [from, count] = layout.channels(layer);
+      check(from == (layout.holds(layer) ? 0U : 768U) && count == (layout.holds(layer) ? 768U : 256U),
+            at + "the channels of layer " + std::to_string(layer));
+      const model::MuseGlimmerFfnPart &part = weights.parts[layer];
+      check(holds(part.gate, tensorNamed(tensors, p + "ffn_gate.weight"), from, count, false) &&
+                holds(part.up, tensorNamed(tensors, p + "ffn_up.weight"), from, count, false) &&
+                holds(part.down, tensorNamed(tensors, p + "ffn_down.weight"), from, count, true),
+            at + "the planes of its part of layer " + std::to_string(layer));
+    }
+    layout.sharedChannels = 0;
+    model::WeightImages alone(backend, "fixture");
+    model::GgufTargetLoader apart(backend, alone, model::findTargetGgufs(target), model::ggufTargetPlan(layout));
+    const model::MuseGlimmerWeights unshared = model::loadMuseGlimmerWeights(backend, layout, apart);
+    check(unshared.parts.empty() && !unshared.exchange && unshared.layers.size() == end - first,
+          at + "no part where its Macs share nothing");
+  }
+}
+
 // Muse Glimmer's checkpoints (model/MuseGlimmerSafetensors.cpp) of seeded
 // values in a small layout of its family's attention, its release's BF16
 // one, its Model Optimizer one of NVFP4 projections, head and token table
@@ -3092,6 +3162,7 @@ int main(int argc, char **argv) {
         checkDenseTarget(backend, directory.path(), epsilon);
     });
     guarded("the target loader on Muse Glimmer", [&] { checkMuseGlimmerTarget(backend, directory.path()); });
+    guarded("the shared FFNs of a split Muse Glimmer", [&] { checkMuseGlimmerParts(backend, directory.path()); });
     guarded("Muse Glimmer's checkpoints", [&] { checkMuseGlimmerCheckpoints(backend, directory.path()); });
     guarded("oQh compact images", [&] { checkOqhImage(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });

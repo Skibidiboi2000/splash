@@ -687,6 +687,7 @@ class LauncherTests(unittest.TestCase):
             "--stage",
             "--stage-port",
             "--split-layers",
+            "--split-share",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

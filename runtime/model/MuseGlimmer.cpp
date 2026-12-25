@@ -51,6 +51,26 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
           file.finish();
           result.files.push_back(file.record());
         }
+        // A GGUF's plan lays the parts of shared FFNs after the layers held
+        // (MuseGlimmerGguf.cpp); a safetensors checkpoint's shares none.
+        const bool shares = layout.sharedChannels && std::holds_alternative<std::reference_wrapper<GgufTargetLoader>>(files);
+        for (uint32_t index = 0; shares && index < layout.layers; ++index) {
+          WeightFile file = loader.layer(held + index);
+          MuseGlimmerFfnPart &part = result.parts.emplace_back();
+          const uint32_t channels = layout.channels(index).count;
+          if (layout.holds(index)) {
+            const MuseGlimmerLayerWeights &layer = result.layers[index - layout.heldLo()];
+            part.gate = layer.gateProjection.rows(backend, {{0, channels}});
+            part.up = layer.upProjection.rows(backend, {{0, channels}});
+          } else {
+            part.gate = format.projection(file, channels, hidden, "mlp-gate-part");
+            part.up = format.projection(file, channels, hidden, "mlp-up-part");
+          }
+          part.down = format.projection(file, hidden, channels, "mlp-down-part");
+          file.finish();
+          result.files.push_back(file.record());
+        }
+        if (shares) result.exchange = ops::ExchangeBuffers::create(backend, hidden * QwenTarget::kMostSharedRows);
         if (!layout.heldLo())
           readQwenTargetHead(result, layout, loader, format, [&](WeightFile &file) {
           result.tokenNorm = format.norm(file, hidden, "token-norm");

@@ -4,6 +4,7 @@
 #include "QwenHybridLayout.hpp"
 #include "Remote.hpp"
 #include "RopeScaling.hpp"
+#include "ShareLink.hpp"
 #include "SpilledKvReads.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
@@ -14,6 +15,7 @@
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PagedAttention.hpp"
+#include "ops/RowExchange.hpp"
 
 #include <algorithm>
 #include <array>
@@ -747,11 +749,55 @@ public:
   [[nodiscard]] const StagePass &stagePass() const noexcept { return stagePass_; }
   // Copies that pass's rows out once its command completed.
   void takeStageRows() const { takeStageRows_(); }
+
+  // ---- a split's Macs running the FFNs of a decode step's layers together
+  // (QwenHybridLayout::sharedChannels): the one that holds a layer sends its
+  // FFN's normed rows and runs its own channels, while the other runs the rest,
+  // whose output it adds. No attention, K/V or state is the other's.
+  // The memory of the exchanges; none for a target that does not share.
+  [[nodiscard]] virtual ops::ExchangeBuffers exchange() const { return {}; }
+  // The connection the exchanges go over (ShareLink), its thread's from here
+  // on; closed for -1, or where this target does not share.
+  void setShareConnection(int fd);
+  // The link, while its Macs share.
+  [[nodiscard]] ShareLink *shareLink() const noexcept { return share_ && !share_->failed() ? share_.get() : nullptr; }
+  // The link, failed or not; null where there never was one.
+  [[nodiscard]] ShareLink *sharing() const noexcept { return share_.get(); }
+  [[nodiscard]] std::shared_ptr<ShareLink> sharingLink() const noexcept { return share_; }
+  // The rows of the widest step the Macs share.
+  static constexpr uint32_t kMostSharedRows = ExecutionLimits::targetVerifyRows;
+  // The exchanges of the decode steps built while a SharedSteps lives, `own` of
+  // this Mac's layers and, in a head's step, `other` of the stage's; none for
+  // steps each Mac runs alone.
+  struct SharedStep final {
+    ShareAsk own{}, other{};
+  };
+  class SharedSteps final {
+  public:
+    SharedSteps(QwenTarget &target, std::optional<SharedStep> step) noexcept : target_(target) { target.shared_ = step; }
+    ~SharedSteps() { target_.shared_.reset(); }
+    SharedSteps(const SharedSteps &) = delete;
+    SharedSteps &operator=(const SharedSteps &) = delete;
+
+  private:
+    QwenTarget &target_;
+  };
+  // The values of `rows` rows an exchange carries.
+  [[nodiscard]] uint32_t sharedValues(uint32_t rows) const noexcept { return rows * geometry_.hiddenSize; }
+  // This Mac's part of the FFNs of the other's layers, `ask`'s exchanges, in a
+  // step's buffers, of which it uses the normed rows, the gate scratch, the
+  // intermediate and the attention output, and the linear scratch.
+  void addSharedFfns(metal::CommandGraph &graph, const QwenTargetPrefillBuffers &buffers, const ShareAsk &ask) const;
+
   // Whether a decode step's layers may be added range by range, as a prompt's
   // passes are: what a layer leaves the next lies in the step's scratch.
   [[nodiscard]] virtual bool decodesInRanges() const noexcept { return false; }
 
 protected:
+  // The channels of trunk layer `layer`'s FFN this Mac runs of a shared step.
+  [[nodiscard]] virtual ops::SwiGluProjections sharedFfn(uint32_t) const { return {}; }
+  // Whether `step`'s FFNs are shared (shareSteps).
+  template <class Step> [[nodiscard]] bool sharesFfn(const Step &step) const noexcept { return step.decode && shared_; }
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              const ops::ExecutionPlans &operators);
 
@@ -1107,6 +1153,8 @@ protected:
   std::shared_ptr<Remote> remote_;
   // A head's final hidden of its last pass (splitFinalHidden).
   mutable metal::MetalBuffer splitFinalHidden_{};
+  std::shared_ptr<ShareLink> share_;
+  std::optional<SharedStep> shared_;
 
 private:
   DecodeHop *decodeHop_ = nullptr;

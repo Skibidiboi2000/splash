@@ -16,10 +16,10 @@ import struct
 import time
 
 # A message's 64-byte header: magic, op, flags, id, seq, pos, rows, back, a, b,
-# reserved, the bytes that follow it, and four words. A hello's follow as JSON.
+# a stamp, the bytes that follow it, and four words. A hello's follow as JSON.
 HEADER = struct.Struct("<IHHI4i2iIQ4I")
 MAGIC = 0x5049504B
-PROTO = 8
+PROTO = 9
 HELLO = 1
 FAILED = 1
 MOST_BYTES = 65536

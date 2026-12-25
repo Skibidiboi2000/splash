@@ -56,7 +56,8 @@ uint64_t sourceRow(const gguf::TensorRows &rows, uint64_t row) {
 // Whether a source row of `rows` splits into its `windows` equal windows and
 // it names one of them (gguf::TensorRows::windows), as imageRowBytes() needs.
 bool validWindow(const gguf::TensorRows &rows) {
-  return rows.windows && rows.window < rows.windows && rows.rowBytes % rows.windows == 0;
+  return rows.windows && rows.windowCount && rows.windowCount <= rows.windows &&
+         rows.window <= rows.windows - rows.windowCount && rows.rowBytes % rows.windows == 0;
 }
 
 void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
@@ -724,7 +725,7 @@ void readRows(const gguf::TensorRows &rows, uint64_t first, uint64_t count, uint
       span > rows.imageRowBytes() - column)
     throw GgufError("prepared weight rows are out of bounds");
   const bool wholeWindows = span == rows.imageRowBytes();
-  column += rows.window * rows.imageRowBytes();
+  column += rows.imageRowOffset();
   // Whole paired heads are contiguous on disk. Read them together, not a
   // read per row. Partial heads and column windows use sourceRow below.
   const uint64_t head = rows.order.pairedHeadRows;

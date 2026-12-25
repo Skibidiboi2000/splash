@@ -43,6 +43,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/RowExchange.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -79,6 +80,10 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
   // too, and its RoPE has no axes of an image's grid.
   static constexpr bool sequentialImagePositions = true;
   static constexpr bool splitsAcrossMacs = true;
+  // Of 19968: the other Mac's part travels there and back while this one runs its
+  // own. Two M1 Pros ran a cycle of eight rows in 162 ms at 11776, 163 at 12544,
+  // 166 at 11008 and 171 at 10240, and in 226 ms each its own layers whole.
+  static constexpr uint32_t ownChannels = 11776;
   // The scale its queries take after their norm (a config's qk_scale_factor),
   // which is every weight of the q norm its GGUFs hold (attn_q_norm), beside
   // a k norm of 1s: no kernel takes it apart.
@@ -158,12 +163,26 @@ struct MuseGlimmerLayerWeights final {
   }
 };
 
+// The channels of a layer's FFN this Mac runs where a split's Macs share it
+// (QwenHybridLayout::channels): the gate's and up's rows of them, and the
+// down's inputs of them. Those of a layer it holds are views of the layer's
+// gate and up beside a copy of the down's inputs, which the decode tiles read
+// whole.
+struct MuseGlimmerFfnPart final {
+  ops::Projection gate, up, down;
+  [[nodiscard]] ops::SwiGluProjections ffn() const noexcept { return {&gate, &up, &down}; }
+};
+
 // The target's weights: its layers, the weights of 1 of the norm its token
 // rows pass, and the norm its head reads its last layer's rows through, its
 // weights times the logits' multiplier.
 struct MuseGlimmerWeights final : QwenTargetWeightsBase {
   MuseGlimmerLayout layout;
   std::vector<MuseGlimmerLayerWeights> layers;
+  // A part a layer of the trunk, held here or not; none where the Macs of a
+  // split do not share its FFNs.
+  std::vector<MuseGlimmerFfnPart> parts;
+  ops::ExchangeBuffers exchange;
   ops::NormWeights tokenNorm;
   ops::NormWeights finalNorm;
 };

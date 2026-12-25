@@ -8,9 +8,11 @@
 #include "model/MuseGlimmer.hpp"
 #include "model/MuseGlimmerSections.hpp"
 
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -100,6 +102,27 @@ std::vector<gguf::Section> layerImage(const MuseGlimmerLayout &layout, uint32_t 
   return sections;
 }
 
+// The sections of the channels this Mac runs of layer `index`'s FFN
+// (MuseGlimmerFfnPart), as their loader reads them: of a layer the other Mac of
+// a split holds, the gate's and up's rows of them, and the down's inputs of
+// them, which are all a layer held here needs beside its own image.
+std::vector<gguf::Section> partSections(const MuseGlimmerLayout &layout, uint32_t index) {
+  using Kind = gguf::Section::Kind;
+  const std::string p = "blk." + std::to_string(index) + ".";
+  const auto [first, count] = layout.channels(index);
+  std::vector<gguf::Section> sections;
+  if (!layout.holds(index))
+    for (const char *name : {"ffn_gate.weight", "ffn_up.weight"}) {
+      gguf::Section &rows = sections.emplace_back(gguf::Section{Kind::Quantized, p + name, count, layout.hiddenSize});
+      rows.gathered = {{p + name, first, count}};
+    }
+  gguf::Section &down =
+      sections.emplace_back(gguf::Section{Kind::Quantized, p + "ffn_down.weight", layout.hiddenSize, count});
+  down.firstColumn = first;
+  down.tensorColumns = layout.intermediateSize;
+  return sections;
+}
+
 // The head's image before the head itself (output.weight): the weights of 1
 // of the norm its token rows pass, which no tensor holds, and the final norm
 // (output_norm), its weights times the multiplier its logits take: the head
@@ -120,16 +143,25 @@ std::vector<gguf::Section> muse_glimmer::layerSections(const MuseGlimmerLayout &
 std::vector<gguf::Section> muse_glimmer::headSections(const MuseGlimmerLayout &layout) { return headImage(layout); }
 
 GgufTargetPlan ggufTargetPlan(const MuseGlimmerLayout &layout) {
-  return {.layerImages = layout.heldLayers(),
+  return {.layerImages = layout.heldLayers() + (layout.sharedChannels ? layout.layers : 0),
           .firstMoeLayer = 0,
           .images = [layout](const GgufFile &file, gguf::PlanOptions options) {
             requireMetadata(file, layout);
             const gguf::RowOrder paired{.pairedHeadRows = layout.attentionHeadDimension};
-            return gguf::heldImages(
+            std::vector<gguf::Image> images = gguf::heldImages(
                 gguf::planTargetImages(
                     file, layout, layout.layers, options,
                     [&](uint32_t index) { return layerImage(layout, index, paired); }, headImage(layout)),
                 layout);
+            if (!layout.sharedChannels) return images;
+            // The parts of every layer's FFN follow the held layers' images.
+            std::vector<std::pair<uint32_t, std::vector<gguf::Section>>> parts;
+            for (uint32_t index = 0; index < layout.layers; ++index)
+              parts.emplace_back(index, partSections(layout, index));
+            std::vector<gguf::Image> partImages = gguf::planPartImages(file, layout, options, parts);
+            images.insert(images.begin() + layout.heldLayers(), std::make_move_iterator(partImages.begin()),
+                          std::make_move_iterator(partImages.end()));
+            return images;
           }};
 }
 

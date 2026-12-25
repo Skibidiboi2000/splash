@@ -35,14 +35,14 @@ std::filesystem::path modelConfigs;
 // the assembly's record and configurations of an MLX Qwen3.8-27B.
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  explicit ModelDirectory(const char *family = "qwen3.8-27b", const char *config = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
     test::writeFile(path() / "model.json",
                     R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
                     R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
-    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+    const std::filesystem::path configs = modelConfigs / family;
+    std::filesystem::copy_file(configs / config, path() / "config.json");
     std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
@@ -299,6 +299,20 @@ void testInt8Activations() {
           "--activations did not reach the arguments as given");
 }
 
+// --split-share reaches the model beside the layers a split's Mac holds
+// (model::sharing), of a family that splits and shares no FFN.
+void testSplitShare() {
+  const ModelDirectory model("qwen4-35b-a3b", "mlx-config.json");
+  const auto shared = [&](const std::string &share) {
+    return parse(model, {"auto", "auto", "--split-lo", "0", "--split-hi", "20", "--split-share", share}).model.split();
+  };
+  require(shared("off") && shared("auto"), "a split that shares nothing was not made");
+  rejects([&] { static_cast<void>(shared("1024")); }, "do not share the FFNs of Qwen4-35B-A3B",
+          "--split-share did not reach the model");
+  rejects([&] { static_cast<void>(shared("some")); }, "requires auto, off or a channel count",
+          "a --split-share of no channels was taken");
+}
+
 // --verify-rows auto, which the server never writes, is the engine's rule.
 void testVerifyRows() {
   const ModelDirectory model;
@@ -543,6 +557,7 @@ int main(int argc, char **argv) {
     testServerCommandLines(argv[1]);
     testNeuralEngine();
     testInt8Activations();
+    testSplitShare();
     testVerifyRows();
     testContendedPrefillRows();
     testPleFileCacheDefault();

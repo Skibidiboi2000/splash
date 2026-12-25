@@ -152,6 +152,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
       throw UsageError("MAX_CACHE_DISK_BYTES must be a nonnegative integer");
   }
   // Options follow as --name value pairs; a missing value fails its check.
+  std::string_view splitShare = "auto";
   bool boundPrefill = true;
   uint32_t prefillBound = 0;
   for (; next < argc; next += 2) {
@@ -232,6 +233,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
       if (parsed.ec != std::errc{} || parsed.ptr != end)
         throw UsageError(std::string(option) + " requires a layer index");
       (option == "--split-lo" ? result.splitLo : result.splitHi) = layers;
+    } else if (option == "--split-share") {
+      splitShare = value;
     } else if (option == "--split-peer") {
       const size_t colon = value.rfind(':');
       uint32_t port = 0;
@@ -324,8 +327,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   if (result.splitLo || result.splitHi)
     try {
       result.model = model::heldBy(std::move(result.model), result.splitLo, result.splitHi);
+      const bool room = apple7Or8 && model::roomToShare(result.model, result.modelRoot, parseMaxMemory(argv[4]));
+      result.model = model::sharing(std::move(result.model), splitShare, room);
     } catch (const std::invalid_argument &error) {
-      throw UsageError(std::string("--split-lo, --split-hi: ") + error.what());
+      throw UsageError(std::string("--split-lo, --split-hi, --split-share: ") + error.what());
     }
   // A relaunch's context is one its first engine served: MAX_CONTEXT at
   // most, which a relaunch passes as that engine's, else one the model holds.

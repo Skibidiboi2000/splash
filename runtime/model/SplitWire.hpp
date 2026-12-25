@@ -6,8 +6,11 @@
 // its rows of the residual stream as the layers read and write them, a decode
 // step's layout, and which of its rows the draft reads.
 
+#include "AwakeClock.hpp"
+
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -15,9 +18,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,8 +34,9 @@ namespace splash::model::split {
 inline constexpr uint32_t kMagic = 0x5049504B; // "KPIP"
 // Bumped with every change of a message's meaning, as both Macs run one build.
 // Version 8 carries the stream alone, sends back only the rows its head reads,
-// and tells the stage where a prompt's images lie.
-inline constexpr uint16_t kWireProto = 8;
+// and tells the stage where a prompt's images lie. Version 9 has both Macs run
+// the layers' FFNs of a one-lane decode step (model/ShareLink.hpp).
+inline constexpr uint16_t kWireProto = 9;
 
 // A pass's op is its kind; the rest are the head's control messages.
 enum Op : uint16_t {
@@ -63,9 +69,10 @@ enum Op : uint16_t {
   kRewind = 27,
 };
 inline constexpr uint16_t kFail = 1;  // a header's flag: the stage could not do it
+inline constexpr uint16_t kShared = 4; // a decode step whose FFNs the head runs its part of, in the exchanges stamped from `stamp` on
 inline constexpr uint16_t kQuiet = 2; // a prompt chunk's flag: its answer is empty, and its captures come with the next one's that is not quiet
 
-// magic, op, flags, id, seq, pos, rows, back, a, b, reserved, bytes, pad[4]
+// magic, op, flags, id, seq, pos, rows, back, a, b, stamp, bytes, pad[4]
 struct Header {
   uint32_t magic = kMagic;
   uint16_t op = 0, flags = 0;
@@ -74,7 +81,7 @@ struct Header {
   // The last rows of a pass whose stream its answer brings back.
   int32_t back = 0;
   int32_t a = 0, b = 0;
-  uint32_t reserved = 0;
+  uint32_t stamp = 0; // of a kShared step
   uint64_t bytes = 0;
   uint32_t pad[4] = {}; // a pass's capture layers and spans, counted
 };
@@ -187,6 +194,47 @@ private:
   }
 };
 
+// Where a stage takes the connection of its head's exchanges (ShareLink): a port
+// of the address the head reached it at, for the one connection that opens with
+// its key.
+class ShareDoor final {
+public:
+  // At the address of `connection`'s own end; none where it cannot listen there.
+  static std::optional<ShareDoor> open(int connection) {
+    sockaddr_storage address{};
+    socklen_t length = sizeof address;
+    auto *at = reinterpret_cast<sockaddr *>(&address);
+    if (::getsockname(connection, at, &length) != 0) return std::nullopt;
+    in_port_t *port = at->sa_family == AF_INET    ? &reinterpret_cast<sockaddr_in *>(at)->sin_port
+                      : at->sa_family == AF_INET6 ? &reinterpret_cast<sockaddr_in6 *>(at)->sin6_port
+                                                  : nullptr;
+    if (!port) return std::nullopt;
+    *port = 0;
+    ShareDoor door(::socket(at->sa_family, SOCK_STREAM, 0));
+    if (door.fd_ < 0 || ::bind(door.fd_, at, length) != 0 || ::listen(door.fd_, 4) != 0 ||
+        ::getsockname(door.fd_, at, &length) != 0)
+      return std::nullopt;
+    door.port_ = ntohs(*port);
+    return door;
+  }
+  ShareDoor(ShareDoor &&other) noexcept
+      : fd_(std::exchange(other.fd_, -1)), port_(other.port_), key_(other.key_) {}
+  ShareDoor &operator=(ShareDoor &&) = delete;
+  ~ShareDoor() {
+    if (fd_ >= 0) ::close(fd_);
+  }
+  [[nodiscard]] uint32_t port() const noexcept { return port_; }
+  [[nodiscard]] uint32_t key() const noexcept { return key_; }
+  // The connection that brings the key within `seconds`, which gets it back, or
+  // -1: the head shares over no connection that does not answer so.
+  [[nodiscard]] int accept(int seconds) const;
+
+private:
+  explicit ShareDoor(int fd) : fd_(fd) {}
+  int fd_ = -1;
+  uint32_t port_ = 0, key_ = ::arc4random();
+};
+
 // Exactly n bytes, or false at the end.
 inline bool readExact(int fd, void *data, size_t n) {
   auto *p = static_cast<uint8_t *>(data);
@@ -226,6 +274,22 @@ inline bool writeParts(int fd, std::span<iovec> parts) {
   return true;
 }
 inline iovec part(const void *data, size_t bytes) { return {const_cast<void *>(data), bytes}; }
+inline int ShareDoor::accept(int seconds) const {
+  const auto deadline = AwakeClock::now() + std::chrono::seconds(seconds);
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - AwakeClock::now()).count();
+    pollfd wait{fd_, POLLIN, 0};
+    if (left <= 0 || ::poll(&wait, 1, int(left)) <= 0) return -1;
+    const int fd = ::accept(fd_, nullptr, nullptr);
+    if (fd < 0) return -1;
+    // Its head brings the key at once; anyone else is let go, and told nothing.
+    tune(fd, 1);
+    uint32_t key = 0;
+    iovec word[]{part(&key_, sizeof key_)};
+    if (readExact(fd, &key, sizeof key) && key == key_ && writeParts(fd, word)) return fd;
+    ::close(fd);
+  }
+}
 
 // One header; false at the end, and for one that is not the wire's.
 inline bool readHeader(int fd, Header *h) {

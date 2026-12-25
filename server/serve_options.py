@@ -553,6 +553,15 @@ def parse_port(value):
     return port
 
 
+def parse_split_share(value):
+    """auto, off or a channel count, as the engine takes it."""
+    if value in ("auto", "off") or (
+        value.isascii() and value.isdecimal() and int(value) > 0
+    ):
+        return value
+    raise argparse.ArgumentTypeError("must be auto, off or a channel count")
+
+
 def parse_address(value):
     """HOST:PORT of a Mac, as the split's options take it."""
     host, colon, port = value.rpartition(":")
@@ -1587,6 +1596,20 @@ SERVE_OPTIONS = (
             metavar="A-B",
             help="the layers a stage holds, 0-based and inclusive, B the model's "
             "last (default: its second half)",
+        ),
+    ),
+    ServeOption(
+        "--split-share",
+        "network",
+        dict(
+            type=parse_split_share,
+            default="auto",
+            metavar="auto|off|CHANNELS",
+            help="on a split, whether both Macs run each layer's feed-forward "
+            "part while a single request writes, and how many of its channels "
+            "the Mac that holds the layer runs itself; both Macs need the same "
+            "(default: auto, on for Muse Glimmer GGUFs on M1 and M2 Macs "
+            "with the memory for it)",
         ),
     ),
 )

@@ -17,9 +17,11 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -104,6 +106,84 @@ RemotePass passOf(std::vector<uint8_t> &stream, int rows, split::Op kind = split
   return pass;
 }
 
+// A listener on this Mac, and its port.
+int listenHere(sockaddr_in *address) {
+  *address = {};
+  address->sin_family = AF_INET;
+  address->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof *address;
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listener < 0 || ::bind(listener, reinterpret_cast<sockaddr *>(address), sizeof *address) != 0 ||
+      ::listen(listener, 4) != 0 || ::getsockname(listener, reinterpret_cast<sockaddr *>(address), &length) != 0)
+    throw std::runtime_error("no listener");
+  return listener;
+}
+int dialHere(uint32_t port) {
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(uint16_t(port));
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (::connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address) != 0) throw std::runtime_error("no door");
+  return fd;
+}
+
+// The second connection of a split that shares its layers: the stage's door
+// takes its head's alone, whoever comes before it, and a head whose key gets no
+// answer shares over none.
+void shares() {
+  sockaddr_in address{};
+  const int listener = listenHere(&address);
+  const std::string port = std::to_string(ntohs(address.sin_port));
+  // Whether strangers come first: one that says nothing and one with another
+  // key; and whether the door opens at all.
+  for (const auto &[strangers, opens] : {std::pair{false, true}, std::pair{true, true}, std::pair{false, false}}) {
+    std::atomic<int> second{-1};
+    std::thread stage([&, strangers = strangers, opens = opens] {
+      const int fd = ::accept(listener, nullptr, nullptr);
+      Message message;
+      if (!receive(fd, &message)) return;
+      std::optional<split::ShareDoor> door = split::ShareDoor::open(fd);
+      if (!door) return;
+      std::vector<int> others;
+      if (strangers) {
+        others = {dialHere(door->port()), dialHere(door->port())};
+        const uint32_t wrong = door->key() + 1;
+        if (::write(others[1], &wrong, sizeof wrong) != sizeof wrong) return;
+      }
+      answer(fd, message, bytesOf("{\"layers\":[1,2],\"pages\":8,\"share_port\":" + std::to_string(door->port()) +
+                                  ",\"share_key\":" + std::to_string(door->key()) + "}"));
+      if (opens) second = door->accept(10);
+      else door.reset();
+      for (const int other : others) {
+        uint32_t told = 0;
+        expect(::recv(other, &told, sizeof told, 0) <= 0, "a stranger at the door is told nothing");
+        ::close(other);
+      }
+      receive(fd, &message);
+      ::close(fd);
+    });
+    {
+      SocketRemote remote;
+      expect(remote.open("127.0.0.1", port, {"d", {1, 2}, 0, 1, 11776}).empty(), "a head that shares is served");
+      const int first = remote.takeShareConnection();
+      expect((first >= 0) == opens, opens ? "the head has its second connection" : "a shut door leaves the head without one");
+      expect(remote.takeShareConnection() < 0, "which it gives away once");
+      if (first >= 0) {
+        for (int wait = 0; second < 0 && wait < 200; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        uint32_t word = 7, got = 0;
+        expect(second >= 0 && ::write(first, &word, sizeof word) == sizeof word &&
+                   split::readExact(second, &got, sizeof got) && got == word,
+               "both ends of the second connection are the split's Macs");
+        ::close(first);
+      }
+    }
+    stage.join();
+    if (second >= 0) ::close(second);
+  }
+  ::close(listener);
+}
+
 // A head's connection: again where the stage's first listener drops its hello,
 // as a stage's server does before its engine listens; a refusal ends it.
 void opens() {
@@ -143,10 +223,10 @@ void opens() {
   expect(!SocketRemote{}.open("127.0.0.1", port, {"d2", {1, 2}}).empty(), "a stage that names no pages is refused");
   ::close(listener);
   server.join();
-  expect(asked == std::vector<std::string>{"{\"proto\":8,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"layers\":[1,2]}",
-                                           "{\"proto\":8,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"layers\":[1,2]}",
-                                           "{\"proto\":8,\"model\":\"d2\",\"yarn\":524288,\"units\":18,\"layers\":[1,2]}",
-                                           "{\"proto\":8,\"model\":\"d2\",\"yarn\":0,\"units\":1,\"layers\":[1,2]}"},
+  expect(asked == std::vector<std::string>{"{\"proto\":9,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}",
+                                           "{\"proto\":9,\"model\":\"d1\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}",
+                                           "{\"proto\":9,\"model\":\"d2\",\"yarn\":524288,\"units\":18,\"share\":0,\"layers\":[1,2]}",
+                                           "{\"proto\":9,\"model\":\"d2\",\"yarn\":0,\"units\":1,\"share\":0,\"layers\":[1,2]}"},
          "a hello names the wire's version, the model, its RoPE and the stage's layers");
 }
 
@@ -267,6 +347,25 @@ void commits() {
   expect(commit.header.op == split::kCommit && split::isNote(commit.header.op) &&
              commit.words() == std::vector<uint32_t>{3, 1},
          "a commit is a note of its lanes' rows");
+}
+
+// A head that gives its stage up does not wait for the pass under way, whose
+// stage says nothing: the pass ends, lost as one whose connection ended.
+void abandons() {
+  Link link([](int fd) {
+    Message message;
+    while (receive(fd, &message)) {}
+  });
+  std::vector<uint8_t> stream(4, 0);
+  std::atomic<bool> passed{true};
+  std::thread pass([&] { passed = link->pass(passOf(stream, 2)); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const auto start = std::chrono::steady_clock::now();
+  link->abandon("fell out of step");
+  pass.join();
+  expect(std::chrono::steady_clock::now() - start < std::chrono::seconds(2) && !passed,
+         "a pass that waits ends as its stage is given up");
+  expect(link->isLost() && link->ended() && !link->lost().empty(), "and the stage is lost, as one that went away");
 }
 
 // Quiet prompt chunks are posted without waiting: the stage reads both before
@@ -501,10 +600,12 @@ void stagePages() {
 
 int main() {
   opens();
+  shares();
   passes();
   layouts();
   badAnswers();
   commits();
+  abandons();
   hellos();
   quietChunks();
   quietBound();
@@ -514,7 +615,7 @@ int main() {
   notes();
   stagePages();
   // server/stage.py's PROTO, which its own test holds to this.
-  expect(split::kWireProto == 8, "the C++ split wire is protocol 8");
+  expect(split::kWireProto == 9, "the C++ split wire is protocol 9");
   if (failures == 0) std::printf("split-remote: PASS\n");
   return failures == 0 ? 0 : 1;
 }

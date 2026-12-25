@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 namespace splash::model {
 namespace {
@@ -18,6 +19,9 @@ namespace {
 constexpr int kAnswerSeconds = 100;
 constexpr int kHelloSeconds = 900;
 constexpr int kOpenSeconds = 60;
+// How long the stage may take to let the second connection in: longer than it
+// waits for it (kShareDoorSeconds).
+constexpr int kDoorSeconds = 15;
 
 constexpr const char *kEnded = "the stage stopped answering (the connection ended)";
 constexpr const char *kFailed = "the stage stopped answering (the connection failed)";
@@ -36,6 +40,7 @@ SocketRemote::~SocketRemote() {
     ::shutdown(fd_, SHUT_RDWR);
     ::close(fd_);
   }
+  if (shareFd_ >= 0) ::close(shareFd_);
 }
 
 namespace {
@@ -66,9 +71,15 @@ int dial(const std::string &host, const std::string &port, std::string *why) {
   return connected;
 }
 
+// Where a stage takes the connection of the FFNs' exchanges, and the word that
+// opens it; port 0 where it does not share.
+struct Door final {
+  uint32_t port = 0, key = 0;
+};
+
 // The stage's answer to a hello of `body`: why not, or "" once it serves the
-// head, with the `pages` it holds; `refused` where it said so.
-std::string greet(int fd, const std::string &body, bool *refused, uint32_t *pages) {
+// head, with the `pages` it holds and its `door`; `refused` where it said so.
+std::string greet(int fd, const std::string &body, bool *refused, uint32_t *pages, Door *door) {
   split::tune(fd, kHelloSeconds);
   split::Header hello, answer;
   hello.op = split::kHello;
@@ -79,6 +90,7 @@ std::string greet(int fd, const std::string &body, bool *refused, uint32_t *page
   if (!split::readExact(fd, text.data(), text.size())) return kEnded;
   const split::Hello told(std::move(text));
   *pages = told.number("pages").value_or(0);
+  *door = {told.number("share_port").value_or(0), told.number("share_key").value_or(0)};
   *refused = (answer.flags & split::kFail) || !*pages;
   if (!*refused) return {};
   const std::string_view why = told.text("error");
@@ -90,15 +102,27 @@ std::string greet(int fd, const std::string &body, bool *refused, uint32_t *page
 std::string SocketRemote::open(const std::string &host, const std::string &port, const Needs &needs) {
   const std::string body = "{\"proto\":" + std::to_string(split::kWireProto) + ",\"model\":\"" +
                            std::string(needs.model) + "\",\"yarn\":" + std::to_string(needs.yarn) +
-                           ",\"units\":" + std::to_string(needs.units) + ",\"layers\":[" +
+                           ",\"units\":" + std::to_string(needs.units) +
+                           ",\"share\":" + std::to_string(needs.share) + ",\"layers\":[" +
                            std::to_string(needs.layers.first) + "," + std::to_string(needs.layers.second) + "]}";
   const auto deadline = AwakeClock::now() + std::chrono::seconds(kOpenSeconds);
   for (;;) {
     std::string why;
     if (const int fd = dial(host, port, &why); fd >= 0) {
-      why = greet(fd, body, &refused_, &pages_);
+      Door door;
+      why = greet(fd, body, &refused_, &pages_, &door);
       if (why.empty()) {
         split::tune(fd, kAnswerSeconds);
+        // Without it each Mac runs its own layers whole.
+        std::string shut;
+        if (door.port && (shareFd_ = dial(host, std::to_string(door.port), &shut)) >= 0) {
+          split::tune(shareFd_, kDoorSeconds);
+          iovec word[]{split::part(&door.key, sizeof door.key)};
+          uint32_t answer = ~door.key;
+          if (!split::writeParts(shareFd_, word) || !split::readExact(shareFd_, &answer, sizeof answer) ||
+              answer != door.key)
+            ::close(std::exchange(shareFd_, -1));
+        }
         const std::lock_guard lock(mutex_);
         fd_ = fd;
         return {};
@@ -117,11 +141,21 @@ std::string SocketRemote::lost() const {
 
 bool SocketRemote::ended() const {
   const std::lock_guard lock(mutex_);
-  return lost_ == kEnded || lost_ == kFailed;
+  return ended_;
 }
 
-bool SocketRemote::lose(std::string why) {
-  if (lost_.empty()) lost_ = std::move(why);
+void SocketRemote::abandon(std::string why) {
+  // A pass that waits for its answer holds the lock: it ends with the connection.
+  if (!isLost() && fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+  const std::lock_guard lock(mutex_);
+  static_cast<void>(lose(std::move(why), true));
+}
+
+bool SocketRemote::lose(std::string why, bool ended) {
+  if (lost_.empty()) {
+    ended_ = ended || why == kEnded || why == kFailed;
+    lost_ = std::move(why);
+  }
   isLost_.store(true, std::memory_order_release);
   return false;
 }
@@ -142,7 +176,8 @@ bool SocketRemote::answered(uint32_t id, const char *failure, uint64_t *bytes) {
 bool SocketRemote::send(const RemotePass &pass, uint16_t flags, uint32_t *id) {
   split::Header h;
   h.op = pass.kind;
-  h.flags = flags;
+  h.flags = pass.shared ? flags | split::kShared : flags;
+  h.stamp = pass.shared.value_or(0);
   h.id = *id = nextId_++;
   h.seq = pass.seq;
   h.pos = pass.pos;

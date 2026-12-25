@@ -510,8 +510,14 @@ std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillSte
     step.aneFfn->add(step.graph, index - heldLo(), buffers, stream, stream, rows, &postNorm);
     return std::nullopt;
   }
+  // Of a shared FFN, `ffn` is this Mac's part: the other Mac's takes the same
+  // rows and joins before the post norm, which is nonlinear in the whole.
+  const bool shared = sharesFfn(step);
+  const uint32_t stamp = shared ? shared_->own.stamp + index - heldLo() : 0;
+  if (shared) ops::RowExchange::addSend(step.graph, buffers.normalized, sharedValues(rows), exchange(), stamp);
   linear.addGateUp(step.graph, ffn, buffers, rows, step.rows, normalized);
   linear.addProjection(step.graph, buffers.intermediate, *ffn.down, postNorm.rows, rows, buffers.scratch, step.rows);
+  if (shared) ops::RowExchange::addReceive(step.graph, postNorm.rows, sharedValues(rows), exchange(), stamp, true);
   if (const std::optional<ops::NextNorm> &next = postNorm.next)
     return ops::Normalization::addRmsResidualRms(step.graph, postNorm.rows, postNorm.weights, std::move(stream),
                                                  next->weights, next->output, width, rows, next->scratch,

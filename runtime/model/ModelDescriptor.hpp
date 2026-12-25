@@ -176,6 +176,25 @@ inspectModelRoot(const std::filesystem::path &root);
 // std::invalid_argument for any other run, one that parts the head from a
 // layer that reads the prompt's tokens, or a target that does not split.
 [[nodiscard]] ModelDescriptor heldBy(ModelDescriptor model, uint32_t first, uint32_t end);
+// The model of such a Mac as --split-share says how both run its layers' dense
+// FFNs in a decode step (QwenHybridLayout::sharedChannels): "off", each Mac its
+// own layers' whole; a count, the channels the Mac that holds a layer runs; or
+// "auto", its family's own count where this Mac `shares` by default (Apple7/8,
+// where it was measured, with roomToShare) and off elsewhere. Throws std::invalid_argument for
+// anything else, for a count a family whose FFNs are not shared is given, and
+// for one that does not leave each Mac whole blocks.
+[[nodiscard]] ModelDescriptor sharing(ModelDescriptor model, std::string_view share, bool shares);
+// Whether the Mac of `held` (heldBy), a GGUF under `modelRoot`, takes the parts
+// of the other's FFNs beside its own layers unasked, with `maxMemoryBytes` for
+// the engine or 0 for what it gives by itself: its layers' share of the file,
+// the parts, under a quarter of it (3.3 GiB of Muse Glimmer's INT4-Q4_K, which a
+// Mac that just holds its layers would take from the context), and 8 GiB for the
+// draft, the context and the scratch. A 32 GB Mac does for that file.
+// `physicalMemoryBytes` is this Mac's memory, or 0 to look.
+[[nodiscard]] bool roomToShare(const ModelDescriptor &held, const std::filesystem::path &modelRoot,
+                               uint64_t maxMemoryBytes, uint64_t physicalMemoryBytes = 0);
+// What the head `model` asks of its stage, `units` pages a KV block at most.
+[[nodiscard]] SocketRemote::Needs stageNeeds(const ModelDescriptor &model, uint32_t units);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

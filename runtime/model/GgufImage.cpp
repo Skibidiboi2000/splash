@@ -14,6 +14,7 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <map>
 #include <optional>
 #include <set>
@@ -265,6 +266,24 @@ public:
       part.window = window;
       repack.sources.push_back(std::move(part));
     }
+    image_.repack(std::move(repack));
+  }
+
+  // The inputs [first, first + columns) of a quantized tensor [rows,
+  // tensorColumns] repacked into planes of their own (TensorRows::windowCount).
+  void quantizedInputs(const std::string &name, uint64_t rows, uint64_t first, uint64_t columns,
+                       uint64_t tensorColumns) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    const uint64_t unit = std::gcd(std::gcd(first, columns), tensorColumns);
+    if (tensor->rows() != rows || tensor->columns() != tensorColumns || !columns || first + columns > tensorColumns)
+      throw GgufError("unexpected shape for " + name);
+    TensorRows source = planeRows(*tensor, rows, columns);
+    source.windows = uint32_t(tensorColumns / unit);
+    source.window = uint32_t(first / unit);
+    source.windowCount = uint32_t(columns / unit);
+    Repack repack = image_.planes(gguf_format_of(source.type), rows, columns, name);
+    repack.sources.push_back(std::move(source));
     image_.repack(std::move(repack));
   }
 
@@ -962,6 +981,8 @@ void addSection(Builder &b, const QwenTargetDimensions &g, const Section &sectio
     return section.gathered.empty() ? b.floatValues(section.name, section.rows)
                                     : b.gatheredValues(section.gathered, section.rows);
   case Section::Kind::Quantized:
+    if (section.tensorColumns)
+      return b.quantizedInputs(section.name, section.rows, section.firstColumn, section.columns, section.tensorColumns);
     return section.gathered.empty() ? b.quantized(section.name, section.rows, section.columns, section.order)
                                     : b.gatheredRows(section.gathered, section.rows, section.columns);
   case Section::Kind::FloatTensor: return b.floatTensor(section.name, section.rows, section.columns, section.widened);
@@ -1432,6 +1453,19 @@ std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimens
   return targetImages(
       file, geometry, layerImages, options, [&](Builder &b, uint32_t index) { add(b, layer(index)); },
       [&](Builder &b) { add(b, head); }, [](Problems &, std::vector<Image> &) {});
+}
+
+std::vector<Image> planPartImages(const GgufFile &file, const QwenTargetDimensions &geometry, PlanOptions options,
+                                  const std::vector<std::pair<uint32_t, std::vector<Section>>> &sections) {
+  Problems problems;
+  std::vector<Image> images;
+  for (const auto &[index, parts] : sections) {
+    Builder image(file, geometry, problems, "layer-" + std::to_string(index) + "-part.bin", index, 1U, options);
+    for (const Section &section : parts) addSection(image, geometry, section);
+    images.push_back(image.finish());
+  }
+  if (!problems.empty()) throw GgufError(problems.refusal());
+  return images;
 }
 
 StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns) {

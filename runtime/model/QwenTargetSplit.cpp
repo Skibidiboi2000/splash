@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <unistd.h>
 #include <utility>
 
 // A model split across Macs by layers: what a head and a stage of any family
@@ -93,13 +94,26 @@ bool QwenTarget::addHop(PrefillStep &step, const metal::MetalBuffer &stream) con
     pass->pos = int(step.chunks.front().committed_tokens);
     pass->back = std::ranges::any_of(step.sequences, &QwenTargetPrefillSequence::readsFinal) ? 1 : 0;
   }
+  // A shared step's exchanges of the head's own layers end before the pass; those
+  // of the stage's run beside it (below).
+  const bool shared = sharesFfn(step);
+  const SharedStep exchanges = shared ? *shared_ : SharedStep{};
+  if (shared) pass->shared = exchanges.other.stamp;
+  const std::shared_ptr<ShareLink> link = shared ? share_ : nullptr;
   // A chunk whose answer the head reads nothing of, now or in this command: the
   // captures of a command's chunks come with its last one's answer, before the
   // draft reads any.
   const bool quiet = !pass->back && !(step.last && step.captures && stageCaptures);
-  const auto exchange = [remote = remote_, pass, held = std::move(held), lanes = std::move(lanes), quiet,
+  const auto exchange = [remote = remote_, link, exchanges, values = sharedValues(step.rows), pass, held = std::move(held), lanes = std::move(lanes), quiet,
                          tree = decode ? decode->tree : metal::MetalBuffer{},
                          laneRows = decode ? step.buffers.laneRows : metal::MetalBuffer{}] {
+    // The rows of a run that failed are garbage on both Macs. The faults this
+    // GPU counts show later (Impl::settleShare).
+    const auto finish = [&] {
+      if (link && !link->finish()) remote->abandon("the split's Macs fell out of step: " + link->failure());
+    };
+    finish();
+    if (link) link->run(ShareLink::Side::Helper, exchanges.other, values);
     for (const Sequence &sequence : held) {
       remote->images(sequence.seq, sequence.images);
       for (uint32_t unit = 0; unit < sequence.lists.size(); ++unit)
@@ -120,15 +134,55 @@ bool QwenTarget::addHop(PrefillStep &step, const metal::MetalBuffer &stream) con
       }
       pass->layout = layout;
     }
-    if (!(quiet ? remote->post(*pass) : remote->pass(*pass)))
+    if (!(quiet ? remote->post(*pass) : remote->pass(*pass))) {
       std::fprintf(stderr, "The split's stage: %s\n", remote->lost().c_str());
+      // The rows this GPU waits for do not come.
+      if (link) link->fail("the stage gave the decode step up");
+    }
     pass->layout = {};
+    finish();
   };
   if (decode && decodeHop_)
     *decodeHop_ = {step.graph.cut(), exchange};
+  else if (shared)
+    // While the stage runs its layers, this GPU runs its part of their FFNs.
+    step.graph.host(exchange, {}, metal::HostStepGpu::Idle, {},
+                    [&] { addSharedFfns(step.graph, step.buffers, exchanges.other); }, {stream, captured});
   else
     step.graph.host(exchange);
   return pass->back != 0;
+}
+
+void QwenTarget::setShareConnection(int fd) {
+  share_.reset();
+  if (fd < 0) return;
+  const ops::ExchangeBuffers buffers = exchange();
+  if (!buffers) {
+    ::close(fd);
+    return;
+  }
+  const uint32_t lines = uint32_t(ops::RowExchange::lineBytes(sharedValues(kMostSharedRows)) /
+                                  (SPLASH_EXCHANGE_LINE_WORDS * sizeof(uint32_t)));
+  share_ = std::make_shared<ShareLink>(fd, ShareLink::Memory{static_cast<uint32_t *>(buffers.sent.contents()),
+                                                             static_cast<uint32_t *>(buffers.received.contents()),
+                                                             static_cast<volatile uint32_t *>(buffers.words.contents()),
+                                                             lines});
+}
+
+void QwenTarget::addSharedFfns(metal::CommandGraph &graph, const QwenTargetPrefillBuffers &buffers,
+                               const ShareAsk &ask) const {
+  const ops::ExchangeBuffers lines = exchange();
+  const ops::Linear &linear = operators_.decodeLinear();
+  const ops::PrefillFfnBuffers rows = buffers.ffn();
+  uint32_t stamp = ask.stamp;
+  for (uint32_t layer = 0; layer < geometry_.layers; ++layer) {
+    if (geometry_.holds(layer)) continue;
+    const ops::SwiGluProjections ffn = sharedFfn(layer);
+    ops::RowExchange::addReceive(graph, rows.normalized, sharedValues(ask.rows), lines, stamp, false);
+    linear.addGateUp(graph, ffn, rows, ask.rows, ask.rows, ops::PreparedInput{rows.normalized, ops::LinearInput::Plain});
+    linear.addProjection(graph, rows.intermediate, *ffn.down, buffers.attentionOutput, ask.rows, rows.scratch, ask.rows);
+    ops::RowExchange::addSend(graph, buffers.attentionOutput, sharedValues(ask.rows), lines, stamp++);
+  }
 }
 
 } // namespace splash::model

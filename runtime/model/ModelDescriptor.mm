@@ -1639,6 +1639,56 @@ ModelDescriptor heldBy(ModelDescriptor model, uint32_t first, uint32_t end) {
   return model;
 }
 
+ModelDescriptor sharing(ModelDescriptor model, std::string_view share, bool shares) {
+  uint32_t channels = 0;
+  if (share != "auto" && share != "off") {
+    const auto [end, error] = std::from_chars(share.data(), share.data() + share.size(), channels);
+    if (error != std::errc() || end != share.data() + share.size() || !channels)
+      throw std::invalid_argument("requires auto, off or a channel count");
+  }
+  std::visit(
+      [&](auto &layout) {
+        using Layout = std::decay_t<decltype(layout)>;
+        layout.sharedChannels = share == "auto" && shares ? Layout::ownChannels : channels;
+        if (!channels) return;
+        if (!Layout::ownChannels)
+          throw std::invalid_argument("the Macs of a split do not share the FFNs of " + std::string(layout.family));
+        if (channels >= layout.intermediateSize || channels % Layout::kSharedChannelUnit)
+          throw std::invalid_argument("each Mac runs a multiple of " + std::to_string(Layout::kSharedChannelUnit) +
+                                      " of a shared FFN's " + std::to_string(layout.intermediateSize) + " channels");
+      },
+      model.target);
+  return model;
+}
+
+bool roomToShare(const ModelDescriptor &held, const std::filesystem::path &modelRoot, uint64_t maxMemoryBytes,
+                 uint64_t physicalMemoryBytes) {
+  uint64_t bytes = 0;
+  std::error_code error;
+  for (const auto &entry : std::filesystem::directory_iterator(modelRoot / "target", error))
+    if (entry.path().extension() == ".gguf") bytes += std::filesystem::file_size(entry.path(), error);
+  if (error || !bytes) return false;
+  const uint64_t layers = std::visit(
+      [&](const auto &layout) { return bytes / layout.layers * layout.heldLayers(); }, held.target);
+  // An engine gets some seven tenths of its Mac's memory by itself, and little
+  // more of a --max-memory past that (EngineMemoryPolicy::hardBudgetBytes).
+  const uint64_t physical = physicalMemoryBytes ? physicalMemoryBytes : NSProcessInfo.processInfo.physicalMemory;
+  const uint64_t budget = std::min(maxMemoryBytes ? maxMemoryBytes : UINT64_MAX, physical / 10 * 7);
+  return layers + bytes / 4 + (uint64_t{8} << 30) <= budget;
+}
+
+SocketRemote::Needs stageNeeds(const ModelDescriptor &model, uint32_t units) {
+  return std::visit(
+      [&](const auto &layout) {
+        return SocketRemote::Needs{.model = model.contentIdentity,
+                                   .layers = {layout.heldHi(), layout.layers},
+                                   .yarn = model.ropeScaling.stretchedContextTokens(),
+                                   .units = units,
+                                   .share = layout.sharedChannels};
+      },
+      model.target);
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);

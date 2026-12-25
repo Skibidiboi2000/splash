@@ -228,6 +228,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--stage` | Off | Hold the last layers of a split's model, as `splash stage` does. |
 | `--stage-port` | `9330` | The port a stage listens on for its head. |
 | `--split-layers` | The model's second half | The layers a stage holds, `A-B`, 0-based and inclusive. |
+| `--split-share` | `auto`: on for Muse Glimmer GGUFs on M1 and M2 with the memory for it, as 32 GB Macs have for INT4-Q4_K | Whether a split's Macs run each layer's feed-forward part together while one request writes: `auto`, `off`, or how many of its channels the Mac that holds the layer runs. Give both Macs the same. See [a model across Macs](#a-model-across-macs). |
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
@@ -516,15 +517,27 @@ The stage holds the last layers and serves no request: one sent to it gets a
   crashes the stage's engine looks like a stage that went away: it is not refused
   after two failures, as one that crashes the head's is. Nor is one the stage has
   no memory for while other programs hold it: give a stage's Mac little else to do. A Mac that loses its power or cable is noticed in about ten seconds.
+- **One request.** The Macs take turns at a prompt's rows and at several requests',
+  but a lone request would leave each idle while the other runs its layers. Of a
+  Muse Glimmer GGUF each Mac therefore also holds part of the other's feed-forward
+  weights, 3.3 GiB of an INT4-Q4_K one, and while one request writes both GPUs run every layer's together: on
+  two 14-core M1 Pros a cycle of eight rows takes 162 ms in place of 226. Answers
+  differ in the last bits from those of `--split-share off`, as each Mac rounds its
+  part. A request held to a grammar or a JSON schema runs without it. The rows
+  cross on a second connection, to a port of the stage's address that its answer to
+  the head names, for that head alone. If a Mac stands still for 20 seconds in the
+  middle of a step, the head's engine restarts as after a lost stage.
 - **Memory.** Each Mac plans its own layers, and the smaller room for KV of the
   two bounds the context. The SSD cache is off, so an idle Mac keeps its memory and
   its cached prompts unless `--idle-release` says otherwise, and a stage with a
   head connected does not sleep by itself.
 
-Its outputs are those of one Mac: rows cross as the 32-bit values the layers
-hand on. The code is in `server/stage.py` (the servers' agreement on the
+Its outputs are those of one Mac, but where both run a layer's feed-forward part
+(above): between layers rows cross as the 32-bit values the layers hand on. The
+code is in `server/stage.py` (the servers' agreement on the
 layers), `runtime/model/SplitWire.hpp` and `Remote.cpp` (the connection),
-`QwenTargetSplit.cpp` (the head's hand-off) and `Runtime::serveStage`.
+`QwenTargetSplit.cpp` (the head's hand-off and the shared layers), `ShareLink.cpp`
+(the shared layers' connection) and `Runtime::serveStage`.
 
 ### Memory and context
 

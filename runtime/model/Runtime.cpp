@@ -62,6 +62,7 @@
 #include <vector>
 
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 namespace splash::model {
@@ -330,6 +331,10 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
 }
 
 } // namespace
+
+// What a Mac says that loaded its part of the other's FFNs and shares none.
+constexpr const char *kUnusedParts =
+    " This Mac's part of the other's FFNs lies unused: --split-share off on both loads none.";
 
 struct Runtime::Impl {
   // An image by content: the fields a placement's span identifies it by.
@@ -905,6 +910,12 @@ struct Runtime::Impl {
     if (geometry.headsSplit() != (value.splitRemote != nullptr))
       throw std::invalid_argument("a split's head runs with the Mac of the other layers, and no other Mac with one");
     targetModel->setRemote(value.splitRemote);
+    if (value.splitRemote) {
+      targetModel->setShareConnection(value.splitRemote->takeShareConnection());
+      logLine(targetModel->shareLink() ? "Split: both Macs run each layer's FFN of a lone request's decode steps."
+                                       : "Split: each Mac runs its own layers whole.",
+              !targetModel->shareLink() && targetModel->exchange() ? kUnusedParts : "");
+    }
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -3344,10 +3355,7 @@ struct Runtime::Impl {
         step.lanes != entries.size())
       throw std::invalid_argument("invalid target decode step");
     const uint32_t lanes = step.lanes;
-    const TargetArena &target = decodeArena->target();
-    QwenTargetPrefillBuffers buffers = targetBuffers(target, 0);
-    buffers.linearScratch = decodeArena->linearScratch();
-    buffers.denseGateScratch = decodeArena->gateScratch();
+    QwenTargetPrefillBuffers buffers = decodeBuffers();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
     buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, lanes);
     // Each lane's cells before and after the step, their states and tapes.
@@ -3391,6 +3399,51 @@ struct Runtime::Impl {
                                  SpilledKvReads &reads) {
     encodeTargetDecodeForward(graph, entries, items, step, reads, heldLayers());
   }
+  // The buffers of a decode step's rows.
+  [[nodiscard]] QwenTargetPrefillBuffers decodeBuffers() const {
+    QwenTargetPrefillBuffers buffers = targetBuffers(decodeArena->target(), 0);
+    buffers.linearScratch = decodeArena->linearScratch();
+    buffers.denseGateScratch = decodeArena->gateScratch();
+    return buffers;
+  }
+
+  // Asks the stage for its part of the FFNs of the decode step to come, of
+  // `rows` rows, before the head builds it: its GPU is ready by the time this
+  // one's draft ends. None where the Macs do not share it.
+  [[nodiscard]] std::optional<QwenTarget::SharedStep> askShared(uint32_t rows) {
+    const QwenTarget *head = splitHead();
+    ShareLink *link = head ? head->shareLink() : nullptr;
+    if (!link || rows > QwenTarget::kMostSharedRows) return std::nullopt;
+    const uint32_t held = geometry.target.heldLayers(), others = geometry.target.layers - held;
+    const uint32_t stamp = link->stamps(held + others);
+    const QwenTarget::SharedStep step{{stamp, held, rows}, {stamp + held, others, rows}};
+    static_cast<void>(link->ask(step.own));
+    return step;
+  }
+
+  // A stage's part of the FFNs of the step its head builds, as it asks: the
+  // command waits on the GPU for each layer's rows.
+  void helpHead() {
+    ShareLink *link = targetModel->shareLink();
+    const std::optional<ShareAsk> ask = link->asked();
+    if (!ask) return;
+    if (!ask->rows || ask->rows > QwenTarget::kMostSharedRows ||
+        ask->exchanges != geometry.target.layers - geometry.target.heldLayers())
+      return link->fail("the head asked for other layers than its own");
+    try {
+      CommandGraph graph = newGraph(GraphSite::DecodeTarget);
+      ops::RowExchange::addBegin(graph, targetModel->exchange(), ask->stamp);
+      targetModel->addSharedFfns(graph, decodeBuffers(), *ask);
+      link->run(ShareLink::Side::Helper, *ask, targetModel->sharedValues(ask->rows), true);
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    } catch (...) {
+      link->fail("the stage's GPU failed its part of a decode step");
+      static_cast<void>(link->finish());
+      throw;
+    }
+    static_cast<void>(link->finish() && link->whole());
+  }
+
   [[nodiscard]] QwenPrefillLayers heldLayers() const noexcept {
     return {geometry.target.heldLo(), geometry.target.heldHi()};
   }
@@ -3651,6 +3704,17 @@ struct Runtime::Impl {
     return split ? std::make_shared<const StageState>(split->splitRemote()) : nullptr;
   }
 
+  // Gives the stage up where a decode step the Macs shared went wrong on either
+  // side: the GPU's own faults show once its command completed, which this is
+  // called after, before anything of the step is kept.
+  void settleShare() const {
+    const QwenTarget *split = splitHead();
+    ShareLink *link = split ? split->sharing() : nullptr;
+    if (!link || link->whole()) return;
+    const std::string why = "the split's Macs fell out of step: " + link->failure();
+    if (!split->splitRemote()->isLost()) logWarning(why);
+    split->splitRemote()->abandon(why);
+  }
   // Why a split head's stage can no longer answer, or nothing: a hop that
   // failed (QwenTarget::addHop) leaves its rows as they were, so a command
   // that ran one is not a result of the model.
@@ -3677,6 +3741,7 @@ struct Runtime::Impl {
       std::optional<AwakeClock::time_point> planned, bool constrained) {
     reads.end();
     std::vector<std::vector<uint64_t>> unreadable = unreadableBlocks(reads, items.size());
+    settleShare();
     const std::string stageLost = splitStageLost();
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       DecodeLaneResult &laneResult = lanes[lane];
@@ -5123,7 +5188,8 @@ struct Runtime::Impl {
   // among the rows are the wire's; the rows go in and out through the target's
   // stage hooks. The head's commit (stageCommit) then writes the accepted
   // paths.
-  void stageDecode(uint32_t rows, uint32_t lane_cap) {
+  // `stamp`, of a step its head runs its part of the FFNs of (split::kShared).
+  void stageDecode(uint32_t rows, uint32_t lane_cap, std::optional<uint32_t> stamp) {
     const auto lanes = static_cast<uint32_t>(stageLanes.size());
     if (!lanes || lanes > kLaneCount || !rows) throw std::invalid_argument("a split's stage decode step has no lanes");
     // The head's rows are bounds of this stage's arenas, which its step
@@ -5134,6 +5200,9 @@ struct Runtime::Impl {
     if (stageTree.size() != rows) throw std::logic_error("a split's stage decode step has no tree layout");
     const uint32_t cap = lane_cap ? lane_cap : rows;
     const ops::StepRows step{lanes, rows, cap};
+    ShareLink *link = stamp ? targetModel->shareLink() : nullptr;
+    if (stamp && (!link || rows > QwenTarget::kMostSharedRows))
+      throw std::runtime_error("the split's Macs do not share this decode step");
     std::array<Request *, kLaneCount> entries{};
     std::array<ModelBatchItem, kLaneCount> items{};
     std::array<uint32_t, kLaneCount> anchors{};
@@ -5186,6 +5255,20 @@ struct Runtime::Impl {
     // The GPU runs the first layer while the CPU builds the others: the head
     // waits for both.
     const QwenPrefillLayers layers = heldLayers();
+    const ShareAsk own{stamp.value_or(0), layers.end - layers.first, rows};
+    const QwenTarget::SharedSteps sharing(
+        *targetModel, link ? std::optional(QwenTarget::SharedStep{own, {}}) : std::nullopt);
+    // However the step ends, its run ends before the next message.
+    struct SharedRun final {
+      ShareLink *link;
+      bool done = false;
+      ~SharedRun() {
+        if (!link) return;
+        if (!done) link->fail("the stage gave a decode step up");
+        static_cast<void>(link->finish());
+      }
+    } sharedRun{link};
+    if (link) link->run(ShareLink::Side::Owner, own, targetModel->sharedValues(rows));
     uint32_t built = targetModel->decodesInRanges() ? layers.first + 1 : layers.end;
     encodeTargetDecodeForward(graph, requests, rowsOf, step, *reads, {layers.first, built});
     if (built < layers.end && !graph.command().events.empty()) {
@@ -5203,6 +5286,8 @@ struct Runtime::Impl {
                                     return others.command();
                                   }, {});
     static_cast<void>(command.wait());
+    sharedRun.done = true;
+    if (link && !(link->finish() && link->whole())) throw std::runtime_error(link->failure());
     targetModel->takeStageRows();
     reads->end();
     stageDecodePass.pending = true;
@@ -5271,6 +5356,7 @@ Runtime::~Runtime() = default;
 
 void Runtime::checkHealth() {
   impl_->backend.checkHealth();
+  impl_->settleShare();
   // The stage's K/V and states go with its connection: the engine starts over,
   // as after any failure, and its server gives it the requests left.
   if (const QwenTarget *split = impl_->splitHead(); split && split->splitRemote()->isLost()) {
@@ -5810,7 +5896,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
     return impl_->submitInitialSelection(items, std::move(completion));
   }
   if (std::isinf(plan.cycleBoundMilliseconds) && impl_->overlapsStage(items) &&
-      (items.size() > 1 || Impl::AheadDecodeTicket::repeats(impl_->request(items.front().requestId)))) {
+      (items.size() > 1 || (!impl_->targetModel->shareLink() &&
+                            Impl::AheadDecodeTicket::repeats(impl_->request(items.front().requestId))))) {
     impl_->dropDraftAhead();
     WorkCount count({}, impl_->model.expertStore(), impl_->decodeReads(items));
     if (items.size() == 1)
@@ -5833,6 +5920,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
   const std::array<Impl::Request *, kLaneCount> requests = cycle.requests;
   const bool constrained = cycle.constrained;
   const ops::StepRows step = cycle.step;
+  // A lone lane leaves each Mac idle while the other runs its layers; several
+  // overlap (SplitDecodeTicket), as does a lone one that copies text where the
+  // Macs share no FFN (AheadDecodeTicket: 36.7 tok/s to this one's 37.4).
+  const std::optional<QwenTarget::SharedStep> shared =
+      width == 1 && !constrained ? impl_->askShared(step.rows) : std::nullopt;
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
@@ -5879,7 +5971,19 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->encodeBatchVerifyInput(target, step, impl_->anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
-    impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
+    // The layers begin once the other Mac's GPU stands by: waited for on the
+    // CPU, as a pass is, for a Mac that wires its weights or ends the prompt
+    // chunks it has.
+    if (shared)
+      target.host([link = impl_->targetModel->sharingLink(), own = shared->own,
+                   values = impl_->targetModel->sharedValues(step.rows)] {
+        static_cast<void>(link->begun(own.stamp));
+        link->run(ShareLink::Side::Owner, own, values);
+      });
+    {
+      const QwenTarget::SharedSteps sharing(*impl_->targetModel, shared);
+      impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
+    }
     impl_->encodeVerifyCommit(target, entries, items, {maximumRetained.data(), width}, step);
     impl_->recordGraph(Impl::GraphSite::DecodeTarget, target);
     return target.command();
@@ -6163,13 +6267,16 @@ void Runtime::runStagePass(int seq, int pos, uint32_t rows) {
 }
 
 void Runtime::runStageDecode(std::span<const split::StageLane> lanes, std::span<const SplashTreeRow> tree,
-                             uint32_t rows, uint32_t lane_cap) {
+                             uint32_t rows, uint32_t lane_cap, std::optional<uint32_t> stamp) {
   for (const split::StageLane &lane : lanes)
     beginStageRequest(uint64_t{lane.seq} + 1, size_t{lane.pos} + lane.rows);
   impl_->stageLanes.assign(lanes.begin(), lanes.end());
   impl_->stageTree.assign(tree.begin(), tree.end());
-  impl_->stageDecode(rows, lane_cap);
+  impl_->stageDecode(rows, lane_cap, stamp);
 }
+
+// How long a head has to open the second connection once it was told where.
+constexpr int kShareDoorSeconds = 10;
 
 // The answer to a head's hello: whether its passes follow. A query ends with
 // its answer, and so does a head this stage's layers or files do not fit.
@@ -6197,11 +6304,26 @@ bool Runtime::answerHello(int fd) {
     refused = "its layers fill more KV pages a block than the head's in this --kv-format (give it other --split-layers)";
   else if (!hello.query() && hello.layers() != held)
     refused = "it holds layers " + run(held) + ", not " + run(hello.layers().value_or(std::pair(0U, 0U)));
-  const std::string answer = refused.empty() ? "{\"layers\":" + run(held) +
-                                                   ",\"pages\":" + std::to_string(impl_->kvPages.pageCount()) + "}"
-                                             : "{\"error\":\"" + refused + "\"}";
+  // Where both Macs run the layers' FFNs, their exchanges take a connection of
+  // their own, at a port of this one's address that the answer names.
+  const std::optional<split::ShareDoor> door =
+      refused.empty() && !hello.query() && impl_->targetModel->exchange() &&
+              hello.number("share") == impl_->geometry.target.sharedChannels
+          ? split::ShareDoor::open(fd)
+          : std::nullopt;
+  const std::string answer =
+      refused.empty() ? "{\"layers\":" + run(held) + ",\"pages\":" + std::to_string(impl_->kvPages.pageCount()) +
+                            (door ? ",\"share_port\":" + std::to_string(door->port()) +
+                                        ",\"share_key\":" + std::to_string(door->key())
+                                  : std::string()) +
+                            "}"
+                      : "{\"error\":\"" + refused + "\"}";
   h.flags = refused.empty() ? 0 : split::kFail;
-  return split::writeMessage(fd, h, answer.data(), answer.size()) && refused.empty() && !hello.query();
+  if (!split::writeMessage(fd, h, answer.data(), answer.size()) || !refused.empty() || hello.query()) return false;
+  if (door) impl_->targetModel->setShareConnection(door->accept(kShareDoorSeconds));
+  if (impl_->targetModel->exchange() && !impl_->targetModel->shareLink())
+    logLine("Split: the head runs its own layers whole.", kUnusedParts);
+  return true;
 }
 
 // A pass's rows, `payload`, through this Mac's layers: the stream of the rows
@@ -6262,7 +6384,8 @@ void Runtime::runStageMessage(const split::Header &h, std::span<const uint8_t> p
   pass.captures = out.data() + begin;
   target.setStagePass(std::move(pass));
   if (decode)
-    runStageDecode(stageLanes, tree, uint32_t(rows), uint32_t(h.a));
+    runStageDecode(stageLanes, tree, uint32_t(rows), uint32_t(h.a),
+                   h.flags & split::kShared ? std::optional(h.stamp) : std::nullopt);
   else
     runStagePass(h.seq, h.pos, uint32_t(rows));
 }
@@ -6276,14 +6399,37 @@ void Runtime::serveStage(int fd, std::mutex &turn) {
     const std::lock_guard lock(turn);
     impl_->stageReset(*this);
   }
+  // The link lives as long as its head's connection does.
+  struct Sharing final {
+    QwenTarget &target;
+    ~Sharing() { target.setShareConnection(-1); }
+  } sharing{*impl_->targetModel};
   if (!answerHello(fd)) return;
   split::tune(fd, 0);
+  // Whether the head's next message comes, after every part of a decode step
+  // it asks for before (askShared); a message that came goes first.
+  const auto messageComes = [&] {
+    while (const ShareLink *link = impl_->targetModel->shareLink()) {
+      pollfd waits[]{{fd, POLLIN, 0}, {link->descriptor(), POLLIN, 0}};
+      if (::poll(waits, 2, -1) < 0 && errno != EINTR) return false;
+      if (waits[0].revents) return true;
+      if (!waits[1].revents) continue;
+      const std::lock_guard lock(turn);
+      try {
+        impl_->helpHead();
+      } catch (const std::exception &error) {
+        logWarning("The split's stage failed its part of its head's layers: ", error.what());
+        return false;
+      }
+    }
+    return true;
+  };
   std::vector<uint8_t> payload, answer, kept;
   // Why a message failed: this Mac's K/V no longer follows the head's, which
   // hears of it with the next answer and starts over.
   std::string failed;
   split::Header h;
-  while (split::readHeader(fd, &h)) {
+  while (messageComes() && split::readHeader(fd, &h)) {
     payload.resize(size_t(h.bytes));
     if (!split::readExact(fd, payload.data(), payload.size())) return;
     answer.clear();

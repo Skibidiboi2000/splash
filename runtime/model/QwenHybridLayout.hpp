@@ -241,11 +241,25 @@ struct QwenTargetDimensions {
   // a Mac that runs alone.
   uint32_t splitLo = 0;
   uint32_t splitHi = 0;
+  // On a Mac of a split whose two Macs run each layer's dense FFN together in a
+  // decode step (model/ShareLink.hpp), the intermediate channels that the Mac
+  // that holds the layer runs, the first of them, and the other Mac the rest;
+  // 0 where each Mac runs its own layers whole.
+  uint32_t sharedChannels = 0;
+  // The channels of a layer's FFN this Mac runs: of one it holds, or of one the
+  // other Mac does.
+  struct Channels final {
+    uint32_t first = 0, count = 0;
+  };
   [[nodiscard]] constexpr uint32_t heldLo() const noexcept { return splitLo; }
   [[nodiscard]] constexpr uint32_t heldHi() const noexcept {
     return splitHi == 0 || splitHi > layers ? layers : splitHi;
   }
   [[nodiscard]] constexpr uint32_t heldLayers() const noexcept { return heldHi() - heldLo(); }
+  [[nodiscard]] constexpr bool holds(uint32_t layer) const noexcept { return layer >= heldLo() && layer < heldHi(); }
+  [[nodiscard]] constexpr Channels channels(uint32_t layer) const noexcept {
+    return holds(layer) ? Channels{0, sharedChannels} : Channels{sharedChannels, intermediateSize - sharedChannels};
+  }
   [[nodiscard]] constexpr uint32_t heldDenseLayers() const noexcept {
     return std::clamp(leadingDenseLayers, heldLo(), heldHi()) - heldLo();
   }
@@ -420,6 +434,12 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // Whether its target runs a run of its layers, the rest on another Mac
   // (heldBy, QwenTarget::splitRowBytes).
   static constexpr bool splitsAcrossMacs = false;
+  // The channels the Mac that holds a layer runs of its dense FFN by default
+  // where the split's Macs share it (sharedChannels), whole multiples of
+  // kSharedChannelUnit, the inputs of the widest quantized block; 0 for a
+  // family whose FFNs are not shared.
+  static constexpr uint32_t ownChannels = 0;
+  static constexpr uint32_t kSharedChannelUnit = 256;
 
   // The family's name, as the installer pairs its draft (install/families.py).
   std::string_view family;

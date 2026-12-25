@@ -86,7 +86,7 @@ public:
   // each lane's sequence, position and rows), `rows` rows in all, each lane
   // of at most `lane_cap`.
   void runStageDecode(std::span<const split::StageLane> lanes, std::span<const SplashTreeRow> tree, uint32_t rows,
-                      uint32_t lane_cap);
+                      uint32_t lane_cap, std::optional<uint32_t> stamp);
   // Puts the stage's part of a state the head restores into the sequence;
   // false where this Mac does not hold it.
   [[nodiscard]] bool restoreStage(int seq, uint32_t state, uint32_t tokens);

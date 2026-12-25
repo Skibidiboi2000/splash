@@ -27,6 +27,7 @@
 #include "model/MuseGlimmer.hpp"
 #include "model/QwenTarget.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -49,8 +50,17 @@ public:
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
   [[nodiscard]] size_t splitRowBytes() const noexcept override { return geometry_.hiddenSize * sizeof(float); }
+  // Of an adapter's updated FFNs the parts hold no update.
+  [[nodiscard]] ops::ExchangeBuffers exchange() const override {
+    const bool updated = std::ranges::any_of(weights_.layers, [](const MuseGlimmerLayerWeights &layer) {
+      return layer.gateProjection.lora || layer.upProjection.lora || layer.downProjection.lora;
+    });
+    return updated ? ops::ExchangeBuffers{} : weights_.exchange;
+  }
 
 private:
+  [[nodiscard]] ops::SwiGluProjections sharedFfn(uint32_t layer) const override { return weights_.parts.at(layer).ffn(); }
+
   // The shared prefill's layer loop runs the family's
   // (QwenTarget::addPrefillLayers).
   friend class QwenTarget;

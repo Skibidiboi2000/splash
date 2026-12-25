@@ -1841,6 +1841,8 @@ def _native_command(
     if args.split_run is not None:
         first, end = args.split_run
         command.extend(("--split-lo", str(first), "--split-hi", str(end)))
+        if args.split_share != "auto":
+            command.extend(("--split-share", args.split_share))
         if not args.stage:
             command.extend(("--split-peer", args.split))
     if video_format is not None:

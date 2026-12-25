@@ -175,8 +175,9 @@ struct TensorScale {
 // blocks). An image row is column window `window` of `windows` equal windows
 // of such a row, whole native blocks: its imageRowBytes() bytes from
 // window * imageRowBytes() on (a shared expert's down projection split into
-// slices of the routed experts' width, ops::MoeShape::sharedSlices). One
-// window is the whole row.
+// slices of the routed experts' width, ops::MoeShape::sharedSlices), or the
+// `windowCount` windows from `window` on (a Mac's part of a down projection,
+// QwenHybridLayout::sharedChannels). One window is the whole row.
 struct TensorRows {
   std::string name;
   uint32_t type = 0;   // ggml type, or a loader's (metal/abi/QuantFormat.h)
@@ -194,8 +195,11 @@ struct TensorRows {
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
+  uint32_t windowCount = 1;
 
-  [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
+  [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows * windowCount; }
+  // Where an image row's bytes begin in its source row.
+  [[nodiscard]] uint64_t imageRowOffset() const noexcept { return rowBytes / windows * window; }
 };
 
 // Header and descriptor bytes.
@@ -598,6 +602,9 @@ struct Section final {
   bool widened = false;
   RowOrder order{};
   double factor = 1.0;
+  // A Quantized section of the inputs [firstColumn, firstColumn + columns) of
+  // a tensor of `tensorColumns`; of every input where tensorColumns is 0.
+  uint64_t firstColumn = 0, tensorColumns = 0;
 };
 
 // The images of a target whose family lists its images' tensors: its
@@ -611,6 +618,13 @@ struct Section final {
                                                   uint32_t layerImages, PlanOptions options,
                                                   const std::function<std::vector<Section>(uint32_t)> &layer,
                                                   const std::vector<Section> &head);
+
+// Layer images of `sections`, each layer's index beside its own, laid out as
+// planTargetImages lays out a target's, whose tensors that one names: what a
+// Mac of a split keeps of the layers the other holds.
+[[nodiscard]] std::vector<Image> planPartImages(const GgufFile &file, const QwenTargetDimensions &geometry,
+                                                PlanOptions options,
+                                                const std::vector<std::pair<uint32_t, std::vector<Section>>> &sections);
 
 // Where the GGUF holds the rows of the tensor `name`, a table of `columns`
 // values a row whose image copies its rows as stored (a family's

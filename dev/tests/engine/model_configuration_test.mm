@@ -27,6 +27,7 @@
 #include <bit>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <optional>
@@ -1557,6 +1558,39 @@ void testHeldBy(const std::filesystem::path &fixtures) {
             "a run of layers " + std::to_string(first) + " to " + std::to_string(end) + " was held");
   rejects([&] { static_cast<void>(model::heldBy(inspect(mlxModel(fixtures, "qwen3.8-27b")), 0, 32)); },
           "Qwen3.8-27B does not split across Macs", "a family that does not split was split");
+  // The FFNs its Macs share: Muse Glimmer's, whole blocks on each.
+  const auto shared = [](const model::ModelDescriptor &model) {
+    return std::visit([](const auto &layout) { return layout.sharedChannels; }, model.target);
+  };
+  require(!shared(model::sharing(head, "auto", true)) && !shared(head), "a family that shares no FFN shared one");
+  rejects([&] { static_cast<void>(model::sharing(head, "1024", true)); }, "do not share the FFNs of Qwen4-35B-A3B",
+          "a family that shares no FFN took channels");
+  model::ModelDescriptor muse = head;
+  muse.target = model::MuseGlimmerLayout{};
+  require(shared(model::sharing(muse, "auto", true)) == model::MuseGlimmerLayout::ownChannels &&
+              !shared(model::sharing(muse, "auto", false)) && !shared(model::sharing(muse, "off", true)) &&
+              shared(model::sharing(muse, "9984", false)) == 9984 &&
+              model::stageNeeds(model::sharing(muse, "9984", false), 3).share == 9984,
+          "Muse Glimmer's Macs do not share the channels asked for");
+  // Half of a file of 15 GiB, a quarter and 8 GiB: 19.25; no file, no room.
+  auto &half = std::get<model::MuseGlimmerLayout>(muse.target);
+  half.splitLo = 0, half.splitHi = half.layers / 2;
+  const test::TemporaryDirectory root("splash-room");
+  const uint64_t gib = uint64_t{1} << 30;
+  require(!model::roomToShare(muse, root.path(), 64 * gib, 128 * gib), "a Mac shares the FFNs of a model it finds no GGUF of");
+  std::filesystem::create_directory(root.path() / "target");
+  std::ofstream(root.path() / "target" / "muse.gguf").close();
+  std::filesystem::resize_file(root.path() / "target" / "muse.gguf", 15 * gib);
+  require(model::roomToShare(muse, root.path(), 20 * gib, 32 * gib) && model::roomToShare(muse, root.path(), 0, 32 * gib) &&
+              !model::roomToShare(muse, root.path(), 19 * gib, 32 * gib) &&
+              !model::roomToShare(muse, root.path(), 0, 24 * gib) && !model::roomToShare(muse, root.path(), 22 * gib, 24 * gib),
+          "a Mac without the room for its parts of the other's FFNs shares them by itself");
+  for (const std::string channels : {"100", "19968", "20224"})
+    rejects([&] { static_cast<void>(model::sharing(muse, channels, true)); }, "each Mac runs a multiple of 256",
+            channels + " channels were shared");
+  for (const std::string share : {"", "0", "some", "9984x", "-256"})
+    rejects([&] { static_cast<void>(model::sharing(muse, share, true)); }, "requires auto, off or a channel count",
+            "--split-share " + share + " was taken");
 }
 
 // A family served for a context past its 262,144-token window takes YaRN by
