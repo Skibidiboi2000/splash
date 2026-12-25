@@ -3260,7 +3260,8 @@ void sizingAndStepScratch(MetalBackend &backend) {
 void verifyStagedImages(MetalBackend &backend, const std::filesystem::path &directory) {
   using splash::model::ResidentDecoder;
   if (!std::filesystem::exists(directory.parent_path() / "vision")) return;
-  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+  // Low-bit experts load whole: they do not stream.
+  const uint64_t floor = ResidentDecoder::lowBitBytes(directory) ? 0 : ResidentDecoder::minimumExpertMemoryBytes();
   ResidentDecoder decoder(backend, directory, 256, 64, 1, true, {floor, floor});
   // Two images of 2x2 merged tokens, a separator after each row.
   const uint32_t prompt[] = {1, 3, 10, 10, 12, 10, 10, 13, 2048, 10, 10, 12, 10, 10, 13, 4};
