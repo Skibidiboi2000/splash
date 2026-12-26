@@ -431,8 +431,10 @@ void ggufExperts(MetalBackend &backend) {
         const auto w0 = plane(packed.w0), w1 = plane(packed.w1), meta = plane(packed.meta);
         const uint32_t inputRows = expand ? rows : routes;
         const auto x = sharedBuffer(backend, uint64_t{inputRows} * inputs * 2);
+        // Inexact ones round in every sum, which shows where one tile's order or fused steps differ from another's.
+        std::normal_distribution<float> normal;
         for (uint32_t i = 0; i < inputRows * inputs; ++i)
-          bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
+          bits(x)[i] = roundBfloat16(exact ? float(int(rng() % 31) - 15) / 16 : normal(rng));
         const uint64_t bytes = uint64_t{routes} * outputs * 2;
         const auto one = zeros(backend, bytes), few = zeros(backend, bytes), batch = zeros(backend, bytes);
         // Apple7/8's kernels for few rows, which every GPU runs.

@@ -42,9 +42,9 @@ Temperature 0, low reasoning effort, a few prompts of each kind, December 2026.
 
 | Tokens per second | Muse Glimmer 1.5 30B, INT4-Q4_K | Mistral 5 Nano 95B-A7B, IQ2_S³ | Qwen4-35B-A3B, UD-Q6_K_XL¹ |
 | --- | ---: | ---: | ---: |
-| Chat | 21 | 31 | 43 |
-| Writing code | 36 | 42 | 71 |
-| Copying or editing code | 45 | 87 | 102 |
+| Chat | 21 | 37 | 43 |
+| Writing code | 36 | 53 | 71 |
+| Copying or editing code | 45 | 105 | 102 |
 | Two requests at once, in total | 43 | 42 | 122 |
 | Reading a prompt of 5K to 20K tokens | 213² | 485⁴ | 737 to 783 |
 
