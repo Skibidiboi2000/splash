@@ -439,7 +439,9 @@ std::vector<BFloat16Bits> cpuReference(const Case &data, bool quantized) {
       BFloat16Bits{0});
   const auto *queries =
       static_cast<const BFloat16Bits *>(data.queries.contents);
-  for (uint32_t queryHead = 0; queryHead < shape.queryHeads(); ++queryHead) {
+  BFloat16Bits *const written = output.data();
+  dispatch_apply(shape.queryHeads(), DISPATCH_APPLY_AUTO, ^(size_t head) {
+    const auto queryHead = static_cast<uint32_t>(head);
     uint32_t kvHead = queryHead / shape.queryHeadsPerKvHead;
     for (uint32_t row = 0; row < data.params.row_bound; ++row) {
       uint32_t visible = data.params.committed_tokens + row + 1;
@@ -477,11 +479,11 @@ std::vector<BFloat16Bits> cpuReference(const Case &data, bool quantized) {
                         valuePattern(data.token(token), kvHead, dimension)));
           value += weights[token] * storedValue;
         }
-        output[data.queryIndex(queryHead, row, dimension)] =
+        written[data.queryIndex(queryHead, row, dimension)] =
             floatToBFloat16(float(value / denominator));
       }
     }
-  }
+  });
   return output;
 }
 
