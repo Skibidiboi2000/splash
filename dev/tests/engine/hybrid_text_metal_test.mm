@@ -393,8 +393,9 @@ void ggufExperts(MetalBackend &backend) {
   struct GroupParams {
     uint32_t count, maxRows, expandGridX, contractGridX;
   };
-  const auto activation = [](double sum) {
-    const double x = widenBfloat16(roundBfloat16(float(sum)));
+  // Of the sum as a bf16, or as it is, which the staged kernels take.
+  const auto activation = [](double sum, bool rounds) {
+    const double x = rounds ? widenBfloat16(roundBfloat16(float(sum))) : sum;
     const double value = 16.0 * std::tanh(std::max(0.0, x) / 16.0);
     return value * value;
   };
@@ -407,6 +408,7 @@ void ggufExperts(MetalBackend &backend) {
   const auto groupedFew = sharedBuffer(backend, routes * 4), groupedBatch = sharedBuffer(backend, routes * 4);
   const auto descsFew = sharedBuffer(backend, (2 + routes + LATENT_EXPERTS) * 16);
   const auto descsBatch = sharedBuffer(backend, (2 + routes + LATENT_EXPERTS) * 16);
+  const auto descsStaged = sharedBuffer(backend, (2 + routes + LATENT_EXPERTS) * 16);
 
   for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) {
     if (!splash::ops::latentGgufFormat(format)) continue;
@@ -433,6 +435,13 @@ void ggufExperts(MetalBackend &backend) {
           bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
         const uint64_t bytes = uint64_t{routes} * outputs * 2;
         const auto one = zeros(backend, bytes), few = zeros(backend, bytes), batch = zeros(backend, bytes);
+        // Apple7/8's kernels for few rows, which every GPU runs.
+        const bool stages = format != GGUF_FMT_IQ1M;
+        const auto stagedOne = zeros(backend, bytes), stagedFew = zeros(backend, bytes);
+        // Their hidden rows are halves: an expansion's results and a contraction's inputs.
+        const auto stagedX = sharedBuffer(backend, uint64_t{inputRows} * inputs * 2);
+        for (uint32_t i = 0; i < inputRows * inputs; ++i)
+          bits(stagedX)[i] = expand ? bits(x)[i] : ref::f2h(widenBfloat16(bits(x)[i]));
         const std::string kernel = std::string("latent_gguf_") + (expand ? "expand" : "contract");
         const splash::metal::IndirectGrid gridFew{descsFew, expand ? 0u : 16u}, gridBatch{descsBatch, expand ? 0u : 16u};
         const uint32_t across = outputs / 256 * (expand ? LATENT_GGUF_EXPAND_SPLIT : LATENT_GGUF_CONTRACT_SPLIT);
@@ -447,12 +456,29 @@ void ggufExperts(MetalBackend &backend) {
         graph.add(kernel + "_one_" + f.name, {x, w0, w1, meta, ids, one}, {across, routes, 1});
         graph.add(kernel + "_few_" + f.name, {x, w0, w1, meta, groupedFew, descsFew, few}, {across, routes, 1},
                   gridFew);
+        if (stages) {
+          const uint32_t wide =
+              outputs / 256 * (expand ? LATENT_GGUF_STAGED_EXPAND_SPLIT : LATENT_GGUF_STAGED_CONTRACT_SPLIT);
+          graph.add("latent_group", {ids, groupedFew, descsStaged},
+                    GroupParams{routes, fewRows, LATENT_HIDDEN / 256u * LATENT_GGUF_STAGED_EXPAND_SPLIT,
+                                LATENT_WIDTH / 256u * LATENT_GGUF_STAGED_CONTRACT_SPLIT}, {1, 1, 1},
+                    {LATENT_EXPERTS, 1, 1});
+          graph.add(kernel + "_staged_one_" + f.name, {stagedX, w0, w1, meta, ids, stagedOne}, {wide, routes, 1});
+          graph.add(kernel + "_staged_few_" + f.name, {stagedX, w0, w1, meta, groupedFew, descsStaged, stagedFew},
+                    {wide, routes, 1}, splash::metal::IndirectGrid{descsStaged, expand ? 0u : 16u});
+        }
         // Its matrix tile: Apple7/8 has its own.
         const bool mma = splash::ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
         graph.add(kernel + (mma ? "_mma_" : "_batch_") + f.name, {x, w0, w1, meta, groupedBatch, descsBatch, batch},
                   {outputs / 64, routes / batchRows + LATENT_EXPERTS, 1}, gridBatch, {64, 1, 1});
         static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
         require(!std::memcmp(one.contents(), few.contents(), bytes), name + ": a few rows differ from one row");
+        require(!std::memcmp(stagedOne.contents(), stagedFew.contents(), bytes),
+                name + ": a few rows differ from one row, their grid staged");
+        if (stages && expand)
+          for (uint64_t i = 0; i < bytes / 2; ++i) bits(stagedOne)[i] = roundBfloat16(ref::h2f(bits(stagedOne)[i]));
+        if (exact && stages && !expand)
+          require(!std::memcmp(one.contents(), stagedOne.contents(), bytes), name + ": a staged grid gives other values");
         if (exact) require(!std::memcmp(one.contents(), batch.contents(), bytes), name + ": batch differs from one row");
         // The reference is slow: a prime stride visits every column of a plane tile over the routes.
         std::vector<float> input(inputs);
@@ -463,13 +489,16 @@ void ggufExperts(MetalBackend &backend) {
             const auto dot = ref::dot(
                 input.data(), values.data() + (size_t{routeIds[route]} * outputs + column) * inputs, inputs);
             const size_t at = size_t{route} * outputs + column;
-            for (const auto &[result, staged] : {std::pair{&one, true}, std::pair{&batch, true}}) {
+            for (const auto &[result, staged] :
+                 {std::pair{&one, true}, std::pair{&batch, true}, std::pair{stages ? &stagedOne : &one, true}}) {
               const double got = widenBfloat16(bits(*result)[at]);
               const double bound = exact ? 0.0 : ref::projectionBound(dot, staged);
               double low = dot.value - bound, high = dot.value + bound;
-              if (expand) low = activation(low), high = activation(high);
-              // One bf16 step for the output's rounding.
-              const double slack = std::ldexp(std::max(std::abs(low), std::abs(high)), -7);
+              const bool rounds = result != &stagedOne;
+              if (expand) low = activation(low, rounds), high = activation(high, rounds);
+              // One bf16 step for the output's rounding, and half the least step of a staged expansion's halves.
+              const double slack = std::ldexp(std::max(std::abs(low), std::abs(high)), -7) +
+                                   (expand && !rounds ? 0x1p-25 : 0.0);
               require(got >= low - slack && got <= high + slack, name + ": differs from the CPU reference");
             }
           }

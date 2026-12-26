@@ -161,9 +161,11 @@ public:
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   // One matrix of the routed experts in a GGUF format: `in` holds a token's
   // latent row (expand) or a route's hidden row (contract), `out` a row a route.
-  void ggufExperts(metal::CommandGraph &graph, const ExpertMatrix &matrix, bool expand, const metal::MetalBuffer &in,
+  void ggufExperts(metal::CommandGraph &graph, const LatentWeights &weights, bool expand, const metal::MetalBuffer &in,
                    const metal::MetalBuffer &routes, const metal::MetalBuffer &grouped,
                    const metal::MetalBuffer &tileDescs, const metal::MetalBuffer &out, uint32_t rows) const;
+  // Whether the experts' steps of fewer rows run the kernels that stage their grids (latent_gguf_staged.metal).
+  [[nodiscard]] bool stagesGrids(const LatentWeights &weights) const;
   // The rows from which GGUF experts run the matrix tile, and a tile's most routes there.
   static constexpr uint32_t kGgufBatchRows = 128, kGgufBatchTileRows = 32, kGgufTileRows = 4;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }

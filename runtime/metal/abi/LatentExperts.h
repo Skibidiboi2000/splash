@@ -19,6 +19,9 @@
 // is 256 threads. Fastest of 1 to 8 and 4 to 16 at 1 to 16 rows on an M5 Ultra.
 #define LATENT_GGUF_EXPAND_SPLIT 4u
 #define LATENT_GGUF_CONTRACT_SPLIT 16u
+// The same of kernels/shared/latent_gguf_staged.metal: fastest at 1 to 8 rows on an M1 Pro.
+#define LATENT_GGUF_STAGED_EXPAND_SPLIT 1u
+#define LATENT_GGUF_STAGED_CONTRACT_SPLIT 4u
 #define WIDE_WIDTH 3072u
 
 // Streamed MXFP4 routed expert slot layout (w1 codes, w1 scales, w2 codes, w2 scales).
