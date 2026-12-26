@@ -35,12 +35,6 @@ uint32_t prefillGroupChunks(uint32_t context, bool streamedExperts) noexcept {
       1u, std::min<uint32_t>(NemoChonk::streamedPrefillGroupChunks, (context + chunk - 1u) / chunk));
 }
 
-uint32_t prefillCommandRows(uint32_t context, bool streamedExperts) noexcept {
-  const uint32_t chunk = prefillChunkRows(context, streamedExperts);
-  const uint32_t groups = prefillGroupChunks(context, streamedExperts);
-  return std::max(chunk, std::min<uint32_t>(context, chunk * groups));
-}
-
 class Step final : public ModelBatchTicket {
 public:
   struct Stage final {
@@ -178,9 +172,6 @@ struct ResidentDecoder::Sequence final {
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
   double mtpAcceptEma = 0.70;
-  double dflashAccNum = 3.5;
-  double dflashAccDen = 5.0;
-  uint32_t draftCooldown = 0;
   uint32_t mtpCooldown = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
@@ -225,44 +216,9 @@ struct ResidentDecoder::Sequence final {
   // Past the sparse key limit, each target step also pays for selection.
   bool longContext() const { return prefill + generated > SPARSE_KEYS; }
 
-  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false) {
+  uint32_t targetProposals(uint32_t activeLanes, bool streamedExperts = false) {
     if (limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
-    if (externalDraft) {
-      if (!predicts(2u) || activeLanes >= 4) return 0;
-      uint32_t maxCap = activeLanes == 1 ? NemoChonk::maxExternalProposals : (activeLanes == 2 ? 3u : 1u);
-      maxCap = std::min(maxCap, remaining);
-      if (thinking && budget) {
-        if (generated + 2 >= budget->tokens) return 0;
-        maxCap = std::min(maxCap, budget->tokens - generated - 2);
-      }
-      if (!maxCap) return 0;
-      if (draftCooldown > 0) {
-        --draftCooldown;
-        if (draftCooldown > 0) return 0;
-        // Probe after cooldown so drafting recovers when output becomes predictable.
-        dflashAccNum = std::max(dflashAccNum, 0.48 * dflashAccDen);
-        return std::min<uint32_t>(2u, maxCap);
-      }
-      const double p = std::clamp(dflashAccNum / std::max(dflashAccDen, 1e-6), 0.05, 0.95);
-      const double singleMs = activeLanes == 1 ? (longContext() ? 18.0 : 14.0) : (activeLanes == 2 ? 21.5 : 29.5);
-      const double baseMs = singleMs + (streamedExperts ? 4.3 : 3.8);
-      const double rowMs = activeLanes == 1 ? (streamedExperts ? 3.8 : 2.4) : (activeLanes == 2 ? 4.0 : 4.8);
-      uint32_t bestK = longContext() ? 1u : 0u;
-      double bestRate = longContext() ? 0.0 : (1.0 / singleMs);
-      double expected = 1.0, pPow = 1.0;
-      for (uint32_t k = 1; k <= maxCap; ++k) {
-        pPow *= p;
-        expected += pPow;
-        const double rate = expected / (baseMs + rowMs * k);
-        if (rate > bestRate) {
-          bestRate = rate;
-          bestK = k;
-        }
-      }
-      if (!bestK) draftCooldown = 6u;
-      return bestK;
-    }
     if (!predicts()) return 0;
     uint32_t cap = NemoChonk::predictionDepth;
     if (activeLanes >= 4) {
@@ -287,18 +243,9 @@ struct ResidentDecoder::Sequence final {
     return std::min(cap, remaining);
   }
 
-  void noteMtpAcceptance(uint32_t drafted, uint32_t accepted, bool externalDraft = false) {
+  void noteMtpAcceptance(uint32_t drafted, uint32_t accepted) {
     if (!drafted) return;
     const uint32_t denom = std::min(drafted, accepted + 1);
-    if (externalDraft) {
-      // Ratio of decayed accepted successes to Bernoulli verification trials is
-      // an unbiased geometric acceptance estimator (avoiding Jensen's downward
-      // bias in E[accepted / min(drafted, accepted + 1)]).
-      constexpr double decay = 0.85;
-      dflashAccNum = decay * dflashAccNum + double(accepted);
-      dflashAccDen = decay * dflashAccDen + double(denom);
-      return;
-    }
     const double observed = double(accepted) / double(denom);
     mtpAcceptEma = 0.85 * mtpAcceptEma + 0.15 * observed;
     if (!longContext() && mtpAcceptEma < 0.10) {
@@ -575,25 +522,25 @@ struct ResidentDecoder::Sequence final {
 };
 
 uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
-                                        uint64_t expertMemoryBytes, bool externalDraft, uint32_t imagePatches) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, imagePatches);
+                                        uint64_t expertMemoryBytes, uint32_t imagePatches) {
+  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, imagePatches);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
-                                 std::optional<std::filesystem::path> draftDirectory,
                                  metal::AllocationAdmission admit, NemoPart part, std::shared_ptr<NemoStageLink> stage)
     : lanes_(lanes),
-      commandRows_(part.whole() ? prefillCommandRows(context, expertStreaming.memoryBytes != 0)
-                                : std::min(context, prefillChunkRows(context, false, true) * kSplitChunks)),
+      commandRows_(std::min(context, part.whole() ? prefillChunkRows(context, expertStreaming.memoryBytes != 0) *
+                                                        prefillGroupChunks(context, expertStreaming.memoryBytes != 0)
+                                                  : prefillChunkRows(context, false, true) * kSplitChunks)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       admit_(std::move(admit)),
       model_(backend, directory, context,
              prefillChunkRows(context, expertStreaming.memoryBytes != 0, !part.whole()), imagePatches,
-             lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
+             lanes, quantizeTrunk, expertStreaming,
              part.whole() ? prefillGroupChunks(context, expertStreaming.memoryBytes != 0) : kSplitChunks, part,
              std::move(stage)),
       laneOwner_(lanes) {
@@ -674,8 +621,8 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
   return {.commandRows = commandRows_,
-          .lanesPastChunk = lanes_,
           .lanes = lanes_,
+          .prefillLanes = lanes_,
           .loneRows = model_.stage() ? commandRows_ : 0,
           .streamsWeights = model_.streamsExperts()};
 }
@@ -706,9 +653,6 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
-  sequence.draftCooldown = 0;
-  sequence.dflashAccNum = 3.5;
-  sequence.dflashAccDen = 5.0;
   sequence.lookup = LookupIndex();
   sequence.lookup.append(request.prompt);
   // Always keep predictor KV and prevReadout current when a predictor is
@@ -813,9 +757,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       const uint32_t lane = *s.lane;
       step->results[i].consumedPromptTokens = item.tokenCount;
       step->results[i].capturedStates.reserve(item.stateCaptures.size());
-      workLanes.push_back({model_.length(lane), item.tokenCount, 0});
+      workLanes.push_back({model_.length(lane), item.tokenCount});
     }
-    step->timing.work = prefillWork(workLanes, 0, 1);
+    step->timing.work = prefillWork(workLanes);
 
     for (const auto &item : items) {
       const uint32_t lane = *sequences_.at(item.requestId)->lane;
@@ -942,7 +886,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     bool sampledMtp;
     uint32_t draftMask;
     bool isLookup;
-    bool isDFlash;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupTokens;
   };
   std::vector<ContinuingLane> continuing;
@@ -982,7 +925,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   batch.reserve(continuing.size());
   active.reserve(continuing.size());
   lookupBuffers.reserve(continuing.size());
-  const bool externalDraft = model_.hasExternalDraft();
   for (const auto &c : continuing) {
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
@@ -992,8 +934,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
     uint32_t count =
-        (externalDraft || model_.hasPredictor())
-            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts()), room)
+        model_.hasPredictor()
+            ? std::min(s.targetProposals(activeLanes, model_.streamsExperts()), room)
             : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
@@ -1046,7 +988,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
-                      draftOptions.allowMask, extCount > 0, externalDraft && count > 0, lookupToks});
+                      draftOptions.allowMask, extCount > 0, lookupToks});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -1071,7 +1013,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           }
           continue;
         }
-        const uint32_t verifyLimit = e.isDFlash ? model_.dflashProposalCount(e.lane) : e.count;
+        const uint32_t verifyLimit = e.count;
         r.draftedTokens = verifyLimit;
         bool copyBonusLogits = true;
         if (e.gpuArgmax) {
@@ -1157,7 +1099,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           }
         }
         if (!e.isLookup && r.failure.empty() && !r.finished)
-          s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);
+          s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens);
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
       }
     };

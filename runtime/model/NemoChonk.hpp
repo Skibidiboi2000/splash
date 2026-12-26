@@ -40,7 +40,6 @@ struct NemoFilteredLogits final {
   float maxVal = 0.0f;
   bool nonfinite = false;
   bool overflow = false;
-  double sumExp = 0.0;
   std::span<const TextCandidate> candidates;
 };
 
@@ -94,7 +93,6 @@ public:
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t maxExternalProposals = 7;
-  static constexpr std::array<uint32_t, 5> draftTapLayers = {5u, 21u, 39u, 57u, 72u};
   static constexpr bool imageRowSeparators = true;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
@@ -105,7 +103,6 @@ public:
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
                           std::optional<gguf::WeightModes> *weights = nullptr);
   static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
-  static void inspectDraft(const std::filesystem::path &configPath);
   // Of a GGUF that stores any routed expert in a low-bit format
   // (gguf::gridFormat): the experts' bytes, which load whole, and what its
   // trunk takes less than the Q8_0 trunk nonExpertBytes counts.
@@ -117,20 +114,17 @@ public:
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, uint32_t imagePatches = 0,
-                                 bool streamedExperts = false);
+                                 uint32_t imagePatches = 0, bool streamedExperts = false);
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
+                                uint64_t expertMemoryBytes = 0, uint32_t imagePatches = 0);
   // What a Mac of a split takes for its `part` of a GGUF: the weights, its K/V, its lanes and its workspace.
   static uint64_t partBytes(const std::filesystem::path &directory, const NemoPart &part, bool quantizeTrunk,
                             uint32_t context, uint32_t lanes, uint32_t imagePatches);
   // Names the target's tensors, which both Macs of a split must hold alike.
   static std::string identity(const std::filesystem::path &directory);
-  static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
-            NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
+            NemoExpertStreaming expertStreaming = {}, uint32_t prefillChunks = 1,
             NemoPart part = {}, std::shared_ptr<NemoStageLink> stage = {});
   ~NemoChonk();
   void preparePipelines();
@@ -143,7 +137,6 @@ public:
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
   [[nodiscard]] bool streamsExperts() const noexcept;
   [[nodiscard]] bool hasPredictor() const noexcept;
-  [[nodiscard]] bool hasExternalDraft() const noexcept;
   [[nodiscard]] uint32_t maxProposals() const noexcept;
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;
@@ -173,7 +166,6 @@ public:
   [[nodiscard]] metal::CommandTicket submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
                                                  Phase phase);
   [[nodiscard]] uint32_t proposal(uint32_t index, uint32_t lane = 0) const;
-  [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
   [[nodiscard]] NemoProposalDist proposalDist(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
@@ -183,7 +175,7 @@ public:
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
   // Of the blocks this Mac holds.
   [[nodiscard]] uint64_t pageBytes() const noexcept;
-  static uint64_t stateSnapshotBytes(bool externalDraft = false);
+  static uint64_t stateSnapshotBytes();
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   // The state goes to `dst`; a split's head also returns its stage's part, which goes back in with it.
   [[nodiscard]] std::shared_ptr<const NemoStageLink::State> captureState(uint32_t lane, std::span<uint8_t> dst) const;

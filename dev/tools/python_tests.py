@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""Run the Python tests a module to a process, several processes at a time.
-
-Run as ``python dev/tools/python_tests.py --jobs N [--start DIR] [--pattern
-GLOB]`` from the checkout's root, which make test-python does when
-PYTHON_TEST_JOBS is above 1. It finds the modules unittest's discovery would
-(``-s DIR -t . -p GLOB``: the files the pattern matches, in DIR and its
-packages), runs each as ``python -m unittest MODULE``, the largest first, N at
-a time, and prints a passing module's count and time on one line and a failing
-module's whole output. It fails when a module does. The modules share nothing
-but the checkout, as under discovery, where they run in one process one after
-another.
-"""
+"""Run the Python tests a module to a process, several processes at a time."""
 
 import argparse
+import itertools
 import os
 import re
 import subprocess
 import sys
 import time
+import unittest
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fnmatch import fnmatch
 from pathlib import Path
 
+# The processes the longest modules take, each with every so many-th of their tests.
+PARTS = {
+    "test_build_identity": 4,
+    "test_gguf_metadata": 3,
+    "test_installed_components": 5,
+    "test_makefile": 2,
+    "test_serving_benchmark": 4,
+    "test_upstream": 5,
+}
 # unittest's own test for a file discovery imports.
 MODULE_FILE = re.compile(r"[_a-z]\w*\.py$", re.IGNORECASE)
 RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
@@ -29,8 +30,7 @@ OUTCOME = re.compile(r"^(?:OK|FAILED)(?: \((.*)\))?$", re.MULTILINE)
 
 
 def modules(start: Path, pattern: str) -> list[Path]:
-    """The files discovery imports as test modules: those the pattern
-    matches in the start directory and in each package below it."""
+    """The files unittest's discovery would import as test modules."""
     found = []
     for directory, subdirectories, files in os.walk(start):
         here = Path(directory)
@@ -50,8 +50,7 @@ def module_name(path: Path) -> str:
 
 
 def counts(output: str) -> dict[str, int]:
-    """The tests a module ran and its failures, errors and skips, from
-    unittest's summary."""
+    """A module's tests, failures, errors and skips, from unittest's summary."""
     result = {"tests": sum(int(each) for each in RAN.findall(output))}
     for details in OUTCOME.findall(output):
         for item in filter(None, details.split(", ")):
@@ -61,10 +60,26 @@ def counts(output: str) -> dict[str, int]:
     return result
 
 
-def run(name: str) -> tuple[str, int, str, float]:
+def tests(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
+    for each in suite:
+        yield from tests(each) if isinstance(each, unittest.TestSuite) else [each]
+
+
+def run_part(name: str, part: int, parts: int) -> int:
+    sys.path[0] = os.getcwd()  # As python -m unittest has it.
+    every = tests(unittest.defaultTestLoader.loadTestsFromName(name))
+    suite = unittest.TestSuite(itertools.islice(every, part, None, parts))
+    return not unittest.TextTestRunner().run(suite).wasSuccessful()
+
+
+def run(name: str, part: int, parts: int) -> tuple[str, int, str, float]:
     started = time.monotonic()
+    command = ["-m", "unittest", name]
+    if parts > 1:
+        command = [__file__, "--part", name, str(part), str(parts)]
+        name += f" part {part + 1} of {parts}"
     result = subprocess.run(
-        [sys.executable, "-m", "unittest", name],
+        [sys.executable, *command],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -77,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, required=True)
     parser.add_argument("--start", type=Path, default=Path("dev/tests"))
     parser.add_argument("--pattern", default="test_*.py")
+    if sys.argv[1:2] == ["--part"]:
+        return run_part(sys.argv[2], *map(int, sys.argv[3:]))
     arguments = parser.parse_args(argv)
     if arguments.jobs < 1:
         parser.error("--jobs takes a count of 1 or more")
@@ -84,15 +101,19 @@ def main(argv: list[str] | None = None) -> int:
     if not paths:
         print(f"no test modules match {arguments.pattern} in {arguments.start}")
         return 1
-    # The largest first, so that none of the longest starts last.
-    paths.sort(key=lambda path: path.stat().st_size, reverse=True)
+    # Those in parts and the largest first, so that none of the longest starts last.
+    paths.sort(key=lambda path: (path.stem in PARTS, path.stat().st_size), reverse=True)
+    runs = [
+        (module_name(path), part, parts)
+        for path in paths
+        for parts in [PARTS.get(path.stem, 1)]
+        for part in range(parts)
+    ]
     started = time.monotonic()
     totals: dict[str, int] = {}
     failed = []
     with ThreadPoolExecutor(arguments.jobs) as pool:
-        for future in as_completed(
-            [pool.submit(run, module_name(each)) for each in paths]
-        ):
+        for future in as_completed([pool.submit(run, *each) for each in runs]):
             name, returncode, output, seconds = future.result()
             found = counts(output)
             for kind, number in found.items():

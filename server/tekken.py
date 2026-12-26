@@ -3,6 +3,7 @@
 import json
 from array import array
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from llguidance.tiktoken import lltokenizer_from_encoding
@@ -23,7 +24,7 @@ from tokenizers import Tokenizer, decoders, models
 from .chat_format import TEKKEN, TEKKEN_AFTER_TOOL
 from .chat_messages import media_urls
 from .errors import APIError, remaining_request_time
-from .frontend import Prompt, RenderedPrompt, _head_tokens
+from .frontend import RenderedPrompt, _head_tokens
 
 
 def _placeholder(_chunk):
@@ -174,7 +175,13 @@ class Tekken:
     def render_unthinking(self, messages, deadline):
         """The prompt of a chat request with these text messages alone and
         effort none."""
-        prompt = Prompt(messages, None, None, None, "none")
+        prompt = SimpleNamespace(
+            messages=messages,
+            tools=None,
+            reasoning_effort="none",
+            template_effort=None,
+            enable_thinking=None,
+        )
         return self.render(prompt, deadline, self._turn_openings, True, [])
 
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
@@ -239,15 +246,20 @@ class Tekken:
         if len(positions) != len(images):
             raise APIError(400, "Unexpected image placeholders", "invalid_messages")
         return RenderedPrompt(
-            text,
-            array("I", ids),
-            images,
-            media_urls(messages, "image_url"),
-            positions,
-            thinking and bool(suffix),
-            len(suffix),
-            _head_tokens(
+            text=text,
+            tokens=array("I", ids),
+            images=images,
+            image_urls=media_urls(messages, "image_url"),
+            image_positions=positions,
+            thinking=thinking and bool(suffix),
+            generation_prompt_tokens=len(suffix),
+            head_tokens=_head_tokens(
                 messages, prompt.tools, ids, self._turn_openings or turn_openings
             ),
+            videos=[],
+            video_urls=[],
+            video_positions=[],
+            answering=bool(suffix) and not thinking,
+            turn=None,
             output_format=output_format,
         )

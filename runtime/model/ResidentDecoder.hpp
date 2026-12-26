@@ -34,20 +34,18 @@ public:
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, uint32_t imagePatches = 0,
-                                 bool streamedExperts = false) {
-    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches, streamedExperts);
+                                 uint32_t imagePatches = 0, bool streamedExperts = false) {
+    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, imagePatches, streamedExperts);
   }
   static uint64_t partBytes(const std::filesystem::path &directory, const NemoPart &part, bool quantizeTrunk,
                             uint32_t context, uint32_t lanes, uint32_t imagePatches) {
     return NemoChonk::partBytes(directory, part, quantizeTrunk, context, lanes, imagePatches);
   }
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
+                                uint64_t expertMemoryBytes = 0, uint32_t imagePatches = 0);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
-                  std::optional<std::filesystem::path> draftDirectory = std::nullopt,
                   metal::AllocationAdmission admit = metal::admittedWithin, NemoPart part = {},
                   std::shared_ptr<NemoStageLink> stage = {});
   ~ResidentDecoder() override;

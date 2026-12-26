@@ -13,12 +13,11 @@ from llguidance import LLMatcher
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
-from dev.tests.tool_output import put, streamed_arguments, tool_policy
+from dev.tests.tool_output import Reader, put, streamed_arguments, tool_policy
 from server import images, output, tool_schema
 from server.chat_format import TEKKEN
 from server.dialects import scoring
 from server.errors import APIError
-from server.output import StreamingToolCallProjector
 from server.tekken import Tekken
 
 
@@ -307,10 +306,10 @@ class TekkenTest(unittest.TestCase):
         text = f"[TOOL_CALLS]weather[ARGS]{first}[TOOL_CALLS]weather[ARGS]{{}}"
         policy = tool_policy({"weather": dict(type="object")})
         for streaming in (False, True):
-            projector = StreamingToolCallProjector(
+            projector = Reader(
                 policy,
                 "0123456789abcdef",
-                syntax=TEKKEN.call_syntax,
+                chat_format=TEKKEN,
                 streaming=streaming,
             )
             events = put(projector, text, 1)
@@ -332,8 +331,8 @@ class TekkenTest(unittest.TestCase):
             function=dict(name="weather", parameters=dict(type="object")),
         )
         many_text = "[TOOL_CALLS]weather[ARGS]{}" * 11
-        projector = StreamingToolCallProjector(
-            policy, "0abcde1234567890", syntax=TEKKEN.call_syntax, streaming=False
+        projector = Reader(
+            policy, "0abcde1234567890", chat_format=TEKKEN, streaming=False
         )
         put(projector, many_text, 7)
         _, calls, _ = projector.finish(False)
@@ -360,9 +359,7 @@ class TekkenTest(unittest.TestCase):
         policy = tool_policy({"read": dict(type="object")})
         for size in (1, 7, len(text)):
             with self.subTest(size=size):
-                projector = StreamingToolCallProjector(
-                    policy, "test", syntax=TEKKEN.call_syntax, streaming=True
-                )
+                projector = Reader(policy, "test", chat_format=TEKKEN, streaming=True)
                 events = put(projector, text, size)
                 _, calls, owed = projector.finish(False)
                 self.assertEqual(
@@ -374,9 +371,7 @@ class TekkenTest(unittest.TestCase):
                 )
                 self.assertEqual(projector.rejections, ["invalid_arguments"])
                 # Not streaming, the broken call is text and the others calls.
-                projector = StreamingToolCallProjector(
-                    policy, "test", syntax=TEKKEN.call_syntax
-                )
+                projector = Reader(policy, "test", chat_format=TEKKEN)
                 put(projector, text, size)
                 content, calls, _ = projector.finish(False)
                 self.assertEqual(content, call + broken)
@@ -389,10 +384,10 @@ class TekkenTest(unittest.TestCase):
         marker = output.TagMarker(("[TOOL_CALLS]", "[ARGS]"))
         spelled = marker.put(arguments) + marker.flush()
         for size in (1, 7, len(spelled)):
-            projector = StreamingToolCallProjector(
+            projector = Reader(
                 tool_policy({"read": dict(type="object")}),
                 "test",
-                syntax=TEKKEN.call_syntax,
+                chat_format=TEKKEN,
             )
             put(projector, "[TOOL_CALLS]read[ARGS]" + spelled, size)
             _, calls, _ = projector.finish(False)
@@ -439,13 +434,11 @@ class TekkenTest(unittest.TestCase):
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'
-        for policy, syntax in [
+        for policy, chat_format in [
             (None, None),
-            (tool_policy({"weather": dict(type="object")}), TEKKEN.call_syntax),
+            (tool_policy({"weather": dict(type="object")}), TEKKEN),
         ]:
-            projector = StreamingToolCallProjector(
-                policy, "test", structured=True, syntax=syntax
-            )
+            projector = Reader(policy, "test", structured=True, chat_format=chat_format)
             put(projector, text, 1)
             self.assertEqual(projector.finish(False)[0], text)
 

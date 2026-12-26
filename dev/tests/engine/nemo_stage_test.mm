@@ -52,7 +52,7 @@ struct NemoChonk::Impl final {
 };
 
 NemoChonk::NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &, uint32_t, uint32_t, uint32_t, uint32_t,
-                     bool, NemoExpertStreaming, std::optional<std::filesystem::path>, uint32_t, NemoPart part,
+                     bool, NemoExpertStreaming, uint32_t, NemoPart part,
                      std::shared_ptr<NemoStageLink>)
     : impl_(std::make_unique<Impl>(backend, part)) {}
 NemoChonk::~NemoChonk() = default;
@@ -115,7 +115,7 @@ using splash::test::require;
 class Stage final {
 public:
   Stage(metal::MetalBackend &backend, bool lends = false)
-      : model_(backend, {}, 0, kChunkRows, 0, kLanes, false, {}, std::nullopt, 1, {20, 40, lends}) {
+      : model_(backend, {}, 0, kChunkRows, 0, kLanes, false, {}, 1, {20, 40, lends}) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

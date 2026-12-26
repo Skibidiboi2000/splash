@@ -109,7 +109,7 @@ inline void gemm(device const bfloat *input, device const bfloat *weights,
 }
 
 // Non-causal flash attention of 64 query rows of one head, as
-// dense_attention: eight simdgroups of eight rows, keys in blocks of kKeys
+// dense_attention: eight simdgroups of eight rows, keys in blocks of 32
 // staged in threadgroup memory as fp32. S^T = K Q^T leaves each lane's scores
 // in the fragment layout PV = V^T P^T takes as its B operand, so the online
 // softmax runs in registers; P is rounded to bf16 as the MPP kernel rounds

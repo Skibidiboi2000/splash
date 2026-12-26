@@ -54,10 +54,6 @@ uint64_t expertKey(uint32_t layer, uint32_t expert) noexcept {
   return (uint64_t{layer} << 16) | expert;
 }
 
-uint32_t encodeSlot(uint32_t chunk, uint32_t local) noexcept {
-  return (chunk << 24) | (local & 0xFFFFFFu);
-}
-
 struct AlignedRead final {
   const WeightSource *file = nullptr;
   const WeightSource *cachedFile = nullptr;
@@ -406,7 +402,7 @@ struct LatentExpertStore::Impl final {
 
   uint32_t encodedSlotLocked(uint32_t slot) const noexcept {
     const auto [c, local] = locateSlotLocked(slot);
-    return encodeSlot(c, local);
+    return (c << 24) | (local & 0xFFFFFFu);
   }
 
   void writeSlotTableLocked(uint32_t layer, uint32_t expert, uint32_t encoded) noexcept {
@@ -517,11 +513,8 @@ struct LatentExpertStore::Impl final {
       s.slots = liveSlots;
       s.resident = residentCount;
       if (!failed) {
-        if (liveChunkCount > plan.floorChunks) {
-          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount - 1]} * LATENT_EXPERT_SLOT_STRIDE;
-          for (uint32_t c = liveChunkCount; c > plan.floorChunks; --c)
-            s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * LATENT_EXPERT_SLOT_STRIDE);
-        }
+        for (uint32_t c = liveChunkCount; c > plan.floorChunks; --c)
+          s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * LATENT_EXPERT_SLOT_STRIDE);
         if (liveChunkCount < plan.slotsPerChunk.size()) {
           s.growUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount]} * LATENT_EXPERT_SLOT_STRIDE;
         }

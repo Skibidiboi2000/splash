@@ -141,7 +141,8 @@ void checkFractionalBlocks(const std::filesystem::path &fixtures) {
   const model::SafetensorsCheckpoint checkpoint(directory.path());
   model::gguf::TensorRows source{"m", kQuantFormats[GGUF_FMT_Q4K].ggml_type, 0, rows, 144, {},
                                  checkpoint.require("m.weight_packed").file,
-                                 {&checkpoint.require("m.weight_packed"), &checkpoint.require("m.weight_scale")}};
+                                 {&checkpoint.require("m.weight_packed"), &checkpoint.require("m.weight_scale")},
+                                 model::gguf::RowOrigin::Fractional};
   source.safetensors.offsets = &checkpoint.require("m.weight_offset");
   model::gguf::Repack repack;
   repack.format = GGUF_FMT_Q4K;
@@ -219,7 +220,11 @@ void testOqhConfig(const std::filesystem::path &fixtures) {
   refuses(source.with(&SourceModel::config, "{", R"({"omlx_oqh":{"version":2,"tensors":{}},)"),
           "omlx_oqh tensors must not be empty", "empty oQh manifest accepted");
   refuses(mlxModel(fixtures, "qwen3.8-27b").with(&SourceModel::config, "{", declaration),
-          "oQh version 2 requires Qwen4-35B-A3B", "oQh on another target accepted");
+          "oQh version 2 requires a Qwen4Exp-family target", "oQh on a non-Qwen4Exp target accepted");
+  SourceModel flash = mlxModel(fixtures, "qwen3.8-flash-next");
+  flash.config = text(fixtures / "qwen3.8-flash-next" / "mlx-config.json");
+  require(inspect(flash.with(&SourceModel::config, "{", declaration)).oqh.size() == 2,
+          "oQh on another Qwen4Exp-family target was rejected");
 }
 
 // Each family's MLX config and draft config make its descriptor, with the
@@ -459,7 +464,7 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
             "a DFlash2 draft's attention has 16 query heads over 8 KV heads; the draft kernels are built for 32 "
-            "over 8, 16 over 2 and 24 over 8"},
+            "over 8 and 16 over 2"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",

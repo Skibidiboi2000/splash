@@ -15,7 +15,7 @@ namespace splash::model {
 void QwenTarget::leaveStageRows(const PrefillStep &step, const metal::MetalBuffer &stream) const {
   // Rows the chunk was not told to capture would go back as whatever the arena
   // held, and the head's draft would only accept less.
-  if (!step.decode && !stagePass_.slots.empty() && step.sequences.front().captureCount != stagePass_.spans.size())
+  if (!step.decode && !stagePass_.slots.empty() && step.sequences.front().captures.size() != stagePass_.spans.size())
     throw std::logic_error("a split's stage captures other rows than its head asked for");
   // The captured rows are a row of every capture's hidden values: slot s of
   // row r at r * capturedHiddenSize + s * hiddenSize, a slot for every layer
@@ -58,7 +58,7 @@ bool QwenTarget::addHop(PrefillStep &step, const metal::MetalBuffer &stream) con
   if (stageCaptures && decode) captures.spans.push_back({0, 0, step.rows});
   if (stageCaptures && !decode)
     for (const QwenTargetPrefillSequence &sequence : step.sequences)
-      for (const QwenTargetPrefillCapture &capture : std::span(sequence.captures).first(sequence.captureCount))
+      for (const QwenTargetPrefillCapture &capture : sequence.captures)
         if (capture.rows) captures.spans.push_back({capture.sourceStart, capture.destinationStart, capture.rows});
   const metal::MetalBuffer captured = decode ? decode->capturedTargetHidden : step.buffers.captured;
   captures.rows = static_cast<uint8_t *>(captured.contents());

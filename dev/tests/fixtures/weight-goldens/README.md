@@ -30,9 +30,8 @@ to change them:
    `draft_preparation_test.mm` build from their sources. Each driver
    compares every image with its oracle before it reports its hash, so
    until the oracle matches it fails without one.
-2. Run the three drivers directly: in `make test-engine-cpu` and
-   `test-engine-metal` each is one line of a recipe that stops at its first
-   failing line, and the vision and draft drivers come first.
+2. Run the three drivers directly, which `make test-engine-cpu` and
+   `test-engine-metal` run among their other tests.
 
    ```sh
    make build/splash.metallib build/engine-tests/vision-preparation \

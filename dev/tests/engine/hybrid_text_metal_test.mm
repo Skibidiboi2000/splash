@@ -6,7 +6,6 @@
 #include "metal/Allocation.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "Bfloat16.hpp"
-#include "model/DFlashDraft.hpp"
 #include "model/GgufLowBit.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
@@ -22,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -780,6 +780,37 @@ void q8Prefill(MetalBackend &backend) {
   }
 }
 
+// The device's own kernel runs past a step's rows: a row's sums stay those of the CPU, whatever the rows beside it.
+void floatProjectionRows(MetalBackend &backend) {
+  using namespace splash::ops;
+  constexpr uint32_t inputs = 3072, outputs = 24, most = 70;
+  HybridText text(backend, most, 1024);
+  std::mt19937 rng(91);
+  std::normal_distribution<float> values;
+  const auto fill = [&](size_t count) {
+    auto buffer = sharedBuffer(backend, count * 2);
+    for (size_t i = 0; i < count; ++i) bits(buffer)[i] = static_cast<uint16_t>(std::bit_cast<uint32_t>(values(rng)) >> 16);
+    return buffer;
+  };
+  const auto x = fill(size_t{DenseLinear::paddedRows(most)} * inputs), w = fill(size_t{outputs} * inputs);
+  const auto out = sharedBuffer(backend, uint64_t{DenseLinear::paddedRows(most)} * outputs * 4);
+  for (const uint32_t rows : {1u, 8u, 15u, 16u, 17u, 31u, 32u, 64u, 70u})
+    for (const bool wide : {false, true}) {
+      CommandGraph graph;
+      text.project(graph, TextMatrix{w, outputs, inputs}, x, out, rows, wide);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      for (uint32_t i = 0; i < rows * outputs; ++i) {
+        double sum = 0;
+        for (uint32_t k = 0; k < inputs; ++k)
+          sum += double(widenBfloat16(bits(x)[size_t{i / outputs} * inputs + k])) *
+                 widenBfloat16(bits(w)[size_t{i % outputs} * inputs + k]);
+        const double got = wide ? static_cast<const float *>(out.contents())[i] : widenBfloat16(bits(out)[i]);
+        require(std::abs(got - sum) <= 0.01 + std::abs(sum) / 128,
+                "a bf16 projection of " + std::to_string(rows) + " rows differs from the CPU");
+      }
+    }
+}
+
 void projectionsAndArgmax(MetalBackend &backend) {
   std::mt19937 rng(991);
   // Multi-row text_project (inputs % 8 == 0 and inputs % 8 == 4) + fused argmax.
@@ -827,131 +858,13 @@ void projectionsAndArgmax(MetalBackend &backend) {
           if (gotF32[r * outputs + c] > gotF32[r * outputs + expected]) expected = c;
         require(gotW[r] == expected, "fused multi-row text_project_argmax mismatch");
       }
-      // Verify draft-only Q4_0 shadow head (both greedy argmax and written logits).
-      if (inputs % 32 == 0) {
-        const uint32_t blocks = inputs / 32;
-        const auto qCodes = sharedBuffer(backend, outputs * (inputs / 2));
-        const auto qScales = sharedBuffer(backend, outputs * blocks * 2);
-        const auto qLogits = sharedBuffer(backend, outputs * 4);
-        const auto qWinner = sharedBuffer(backend, 4);
-        for (uint32_t c = 0; c < outputs; ++c) {
-          for (uint32_t b = 0; b < blocks; ++b) {
-            float maxAbs = 0.0F;
-            for (uint32_t k = 0; k < 32; ++k)
-              maxAbs = std::max(maxAbs, std::abs(widenBfloat16(bits(w)[c * inputs + b * 32 + k])));
-            const float sc = maxAbs / 7.0F;
-            bits(qScales)[c * blocks + b] = roundBfloat16(sc);
-            const float inv = maxAbs > 0.0F ? 7.0F / maxAbs : 0.0F;
-            for (uint32_t k = 0; k < 16; ++k) {
-              const int q0 =
-                  std::clamp<int>(int(std::lround(widenBfloat16(bits(w)[c * inputs + b * 32 + 2 * k]) * inv)), -7, 7) +
-                  8;
-              const int q1 = std::clamp<int>(
-                                 int(std::lround(widenBfloat16(bits(w)[c * inputs + b * 32 + 2 * k + 1]) * inv)), -7,
-                                 7) +
-                             8;
-              static_cast<uint8_t *>(qCodes.contents())[c * (inputs / 2) + b * 16 + k] = uint8_t(q0 | (q1 << 4));
-            }
-          }
-        }
-        CommandGraph qg;
-        qg.add("text_project_q4_argmax", {x, qCodes, qScales, vals, idxs, qLogits},
-               TextArgmaxParams{inputs, outputs, 1u, TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 1u, {}}, {groups, 1, 1});
-        qg.add("prediction_argmax_pairs", {vals, idxs, qWinner}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
-        static_cast<void>(backend.submitCommandAsync(qg.dispatches()).wait());
-        const auto *ql = static_cast<const float *>(qLogits.contents());
-        uint32_t qExpected = 0;
-        for (uint32_t c = 1; c < outputs; ++c)
-          if (ql[c] > ql[qExpected]) qExpected = c;
-        require(*static_cast<const uint32_t *>(qWinner.contents()) == qExpected, "draft Q4 argmax mismatch");
-        // Verify Gumbel-max sampled Q4 draft stays strictly finite across seeds.
-        for (uint32_t s = 0; s < 8; ++s) {
-          CommandGraph sg;
-          sg.add("text_project_q4_argmax", {x, qCodes, qScales, vals, idxs, qLogits},
-                 TextArgmaxParams{inputs, outputs, 1u, TEXT_ALLOW_ALL, 1.5F, s * 1009u + 7u, s + 1u, 1u, {}},
-                 {groups, 1, 1});
-          sg.add("prediction_argmax_pairs", {vals, idxs, qWinner}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
-          static_cast<void>(backend.submitCommandAsync(sg.dispatches()).wait());
-          require(*static_cast<const uint32_t *>(qWinner.contents()) < outputs,
-                  "draft Q4 Gumbel-max produced invalid token");
-        }
-      }
     }
   }
 }
 
 void multiRequestKernels(MetalBackend &backend) {
   std::mt19937 rng(20261218);
-  // 1. Batched Q4 draft head (4 rows: mixed greedy + sampled, different allow masks) vs single-row Q4 head.
-  {
-    constexpr uint32_t rows = 4, inputs = 128, outputs = 192;
-    const uint32_t blocks = inputs / 32, groups = (outputs + 63) / 64;
-    const auto x = sharedBuffer(backend, rows * inputs * 2);
-    const auto w = sharedBuffer(backend, outputs * inputs * 2);
-    const auto qCodes = sharedBuffer(backend, outputs * (inputs / 2));
-    const auto qScales = sharedBuffer(backend, outputs * blocks * 2);
-    for (uint32_t i = 0; i < rows * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
-    for (uint32_t i = 0; i < outputs * inputs; ++i) bits(w)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
-    for (uint32_t c = 0; c < outputs; ++c) {
-      for (uint32_t b = 0; b < blocks; ++b) {
-        float maxAbs = 0.0F;
-        for (uint32_t k = 0; k < 32; ++k)
-          maxAbs = std::max(maxAbs, std::abs(widenBfloat16(bits(w)[c * inputs + b * 32 + k])));
-        bits(qScales)[c * blocks + b] = roundBfloat16(maxAbs / 7.0F);
-        const float inv = maxAbs > 0.0F ? 7.0F / maxAbs : 0.0F;
-        for (uint32_t k = 0; k < 16; ++k) {
-          const int q0 =
-              std::clamp<int>(int(std::lround(widenBfloat16(bits(w)[c * inputs + b * 32 + 2 * k]) * inv)), -7, 7) + 8;
-          const int q1 =
-              std::clamp<int>(int(std::lround(widenBfloat16(bits(w)[c * inputs + b * 32 + 2 * k + 1]) * inv)), -7, 7) +
-              8;
-          static_cast<uint8_t *>(qCodes.contents())[c * (inputs / 2) + b * 16 + k] = uint8_t(q0 | (q1 << 4));
-        }
-      }
-    }
-    const auto rowParams = sharedBuffer(backend, rows * sizeof(TextDraftRowParams));
-    auto *rp = static_cast<TextDraftRowParams *>(rowParams.contents());
-    rp[0] = {TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u, {0, 0, 0}};
-    rp[1] = {TEXT_ALLOW_ALL, 1.25F, 12345u, 6789u, 1u, {0, 0, 0}};
-    rp[2] = {TEXT_ALLOW_MASKED | TEXT_ALLOW_END, 0.0F, 0u, 0u, 0u, {0, 0, 0}};
-    rp[3] = {TEXT_ALLOW_ALL, 0.8F, 999u, 42u, 1u, {0, 0, 0}};
-    const auto vals = sharedBuffer(backend, rows * groups * 4);
-    const auto idxs = sharedBuffer(backend, rows * groups * 4);
-    const auto batchLogits = zeros(backend, rows * outputs * 4);
-    const auto batchIds = sharedBuffer(backend, rows * 4);
-    const auto singleVals = sharedBuffer(backend, groups * 4);
-    const auto singleIdxs = sharedBuffer(backend, groups * 4);
-    const auto singleLogits = zeros(backend, outputs * 4);
-    const auto singleId = sharedBuffer(backend, 4);
-    CommandGraph bg;
-    bg.add("text_project_q4_argmax_batch", {x, qCodes, qScales, vals, idxs, batchLogits, rowParams},
-           TextArgmaxParams{inputs, outputs, rows, 0u, 0.0F, 0u, 0u, 1u, {}}, {groups, 1, 1});
-    bg.add("prediction_argmax_pairs", {vals, idxs, batchIds}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
-    static_cast<void>(backend.submitCommandAsync(bg.dispatches()).wait());
-    const auto *gotIds = static_cast<const uint32_t *>(batchIds.contents());
-    const auto *gotLogits = static_cast<const float *>(batchLogits.contents());
-    for (uint32_t r = 0; r < rows; ++r) {
-      CommandGraph sg;
-      auto xRow = backend.view(x, uint64_t{r} * inputs * 2, uint64_t{inputs} * 2);
-      sg.add("text_project_q4_argmax", {xRow, qCodes, qScales, singleVals, singleIdxs, singleLogits},
-             TextArgmaxParams{inputs, outputs, 1u, rp[r].allow_mask, rp[r].inv_temperature, rp[r].seed_lo,
-                              rp[r].seed_hi, rp[r].write_logits, {}},
-             {groups, 1, 1});
-      sg.add("prediction_argmax_pairs", {singleVals, singleIdxs, singleId}, TextArgmaxReduceParams{groups, 1u},
-             {1, 1, 1});
-      static_cast<void>(backend.submitCommandAsync(sg.dispatches()).wait());
-      require(gotIds[r] == *static_cast<const uint32_t *>(singleId.contents()),
-              "batched Q4 draft argmax differs from single-row Q4 argmax");
-      if (rp[r].write_logits) {
-        const auto *refL = static_cast<const float *>(singleLogits.contents());
-        for (uint32_t c = 0; c < outputs; ++c)
-          require(std::abs(gotLogits[r * outputs + c] - refL[c]) < 1e-5F,
-                  "batched Q4 draft logits differ from single-row Q4 logits");
-      }
-    }
-  }
-
-  // 2. Per-row logits argmax (including mask + non-finite sentinel) + pack_verify_ids + pack_mtp_cache_rows.
+  // Per-row logits argmax (including mask + non-finite sentinel) + pack_verify_ids + pack_mtp_cache_rows.
   {
     constexpr uint32_t rows = 12, outputs = 2048, groups = 256;
     const auto logits = sharedBuffer(backend, rows * outputs * 4);
@@ -991,7 +904,7 @@ void multiRequestKernels(MetalBackend &backend) {
     }
   }
 
-  // 3. Register BF16/FP32 GEMV for rows 1..8, mixed-mask text_project_argmax, and GPU logit filter.
+  // Register BF16/FP32 GEMV for rows 1..8, mixed-mask text_project_argmax, and GPU logit filter.
   {
     constexpr uint32_t inputs = 128, outputs = 1088;
     const auto x = sharedBuffer(backend, 8 * inputs * 2);
@@ -1073,34 +986,6 @@ void multiRequestKernels(MetalBackend &backend) {
     fg.add("text_logits_row_filter", {yF32, fRows, fSums, fTg, fCands}, fp, {TEXT_FILTER_GROUPS, 2, 1}, {256, 1, 1});
     static_cast<void>(backend.submitCommandAsync(fg.dispatches()).wait());
     const auto *sums = static_cast<const TextLogitsSummary *>(fSums.contents());
-    // pack_dflash_verify_ids: normal pack + clamp when treeSizes[lane] < 1 + proposals.
-    {
-      constexpr uint32_t stride = SPLASH_TARGET_VERIFY_ROWS;
-      const auto treeTok = sharedBuffer(backend, 2 * stride * 4);
-      const auto treeSz = sharedBuffer(backend, 2 * 4);
-      const auto meta = sharedBuffer(backend, 2 * 16);
-      const auto outIds = sharedBuffer(backend, 16 * 4);
-      auto *tt = static_cast<uint32_t *>(treeTok.contents());
-      auto *ts = static_cast<uint32_t *>(treeSz.contents());
-      auto *mp = static_cast<uint32_t *>(meta.contents());
-      auto *oi = static_cast<uint32_t *>(outIds.contents());
-      std::memset(oi, 0x77, 16 * 4);
-      // Lane 0: anchor=101, 4 proposals available, wants 4 -> [101, 201, 202, 203, 204] at dst 0.
-      tt[0] = 101; tt[1] = 201; tt[2] = 202; tt[3] = 203; tt[4] = 204;
-      ts[0] = 5;
-      mp[0] = 0; mp[1] = 4; mp[2] = stride; mp[3] = 0;
-      // Lane 1: anchor=301, only 2 tokens in tree (anchor + 1), wants 3 -> [301, 401, 301, 301] at dst 5.
-      tt[stride + 0] = 301; tt[stride + 1] = 401; tt[stride + 2] = 999; tt[stride + 3] = 998;
-      ts[1] = 2;
-      mp[4] = 5; mp[5] = 3; mp[6] = stride; mp[7] = 0;
-      splash::ops::HybridText ht(backend, 16, 256);
-      CommandGraph pg;
-      ht.packDFlashVerifyIds(pg, treeTok, treeSz, meta, outIds, 2u);
-      static_cast<void>(backend.submitCommandAsync(pg.dispatches()).wait());
-      const std::array<uint32_t, 9> expected{101, 201, 202, 203, 204, 301, 401, 301, 301};
-      for (size_t i = 0; i < expected.size(); ++i)
-        require(oi[i] == expected[i], "pack_dflash_verify_ids mismatch");
-    }
     const auto *tg = static_cast<const float *>(fTg.contents());
     const auto *cands = static_cast<const TextCandidate *>(fCands.contents());
     for (uint32_t r = 0; r < 2; ++r) {
@@ -1405,7 +1290,7 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
       // Verify bit-for-bit row-0 parity across rows = 1..8 (single-row decode,
-      // 4-row MTP, and 5..8-row prompt lookup / DFlash2) for both Q8 and BF16.
+      // 4-row MTP, and 5..8-row prompt lookup) for both Q8 and BF16.
       std::vector<uint16_t> q8RefNone(m8Out), q8RefAdd(m8Out), q8RefRelu2(m8Out), q8AddSeed(8u * m8Out);
       for (uint32_t i = 0; i < 8u * m8Out; ++i) q8AddSeed[i] = roundBfloat16(0.25F * float(int(i % 7u) - 3));
       for (uint32_t r : {1u, 4u, 5u, 6u, 7u, 8u}) {
@@ -1635,7 +1520,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   fillBf(inRows, 1.0F);
   std::vector<uint16_t> refRow(WIDE_WIDTH);
 
-  // 1. Single-lane 1-row decode vs 4-row speculative verify across split boundaries.
+  // Single-lane 1-row decode vs 4-row speculative verify across split boundaries.
   for (const auto pass : {splash::ops::SparsePass::Target, splash::ops::SparsePass::Prediction}) {
     const auto &cache = pass == splash::ops::SparsePass::Target ? targetCache : predCache;
     for (uint32_t pos : {63u, 124u, 125u, 126u, 127u, 128u, 188u, 190u, 252u, 254u, 255u, 510u, 1022u, 2046u, 2047u}) {
@@ -1660,7 +1545,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
     }
   }
 
-  // 2. Multi-lane batched attention with ragged lengths and totalRows = 8 (previously halved mqaSplits).
+  // Multi-lane batched attention with ragged lengths and totalRows = 8 (previously halved mqaSplits).
   for (uint32_t pos0 : {126u, 255u, 2047u}) {
     std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
     const splash::ops::AttentionLane solo{0u, 1u, pos0, pages0};
@@ -2285,7 +2170,7 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   // sequential single-chunk prefill bit-exact on logits, MTP continuation, and
   // multi-lane chunk splits.
   {
-    NemoChonk grouped(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes}, std::nullopt, 3u);
+    NemoChonk grouped(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes}, 3u);
     grouped.preparePipelines();
     const uint32_t pages0[] = {0, 1, 2};
     const uint32_t pages1[] = {3, 4, 5};
@@ -2654,229 +2539,10 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   }
 }
 
-// Verify external DFlash2 draft model wired into ResidentDecoder:
-// exact greedy parity against direct 1-row NemoChonk decode, lossless sampled
-// decode with DFlash2 proposals, and hybrid prefix-cache restore parity.
-void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &nanoDir,
-                          const std::filesystem::path &draftDir) {
-  using splash::model::NemoChonk;
-  using splash::model::ResidentDecoder;
-  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
-  const std::vector<uint32_t> prompt = {1, 3, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 2055, 2056, 2057, 2058, 2059,
-                                        2060, 2061, 2062, 2063, 2064, 2065, 2066, 2067, 2068, 2069, 2070, 2071, 2072,
-                                        2073, 2074, 2075, 2076, 2077, 2078, 2079, 4, 34, 35};
-  constexpr uint32_t kGen = 24;
-  // 1. Ground-truth greedy sequence via direct 1-row ResidentDecoder (no external draft).
-  std::vector<uint32_t> refTokens;
-  {
-    ResidentDecoder ref(backend, nanoDir, 256, 0, 1, true, {floor, floor});
-    splash::ModelRequest req{};
-    req.id = 1;
-    req.prompt = prompt;
-    req.maxNewTokens = kGen;
-    req.flags = splash::RequestIgnoreEndOfSequence;
-    require(ref.begin(req).granted(), "ref begin failed");
-    const uint32_t pages[] = {0, 1, 2, 3};
-    splash::ModelBatchItem item{};
-    item.requestId = 1;
-    item.pageTable = pages;
-    item.inputTokens = prompt;
-    item.tokenCount = static_cast<uint32_t>(prompt.size());
-    splash::BatchPlan plan{};
-    plan.kind = splash::WorkKind::Prefill;
-    static_cast<void>(ref.submit(plan, {&item, 1}, {})->wait());
-    item.logicalPosition = static_cast<uint32_t>(prompt.size());
-    item.inputTokens = {};
-    item.tokenCount = 1;
-    plan.kind = splash::WorkKind::Decode;
-    while (refTokens.size() < kGen) {
-      const auto res = ref.submit(plan, {&item, 1}, {})->wait();
-      require(res[0].failure.empty() && !res[0].outputTokens.empty(), "ref decode failed");
-      refTokens.insert(refTokens.end(), res[0].outputTokens.begin(), res[0].outputTokens.end());
-      item.logicalPosition += static_cast<uint32_t>(res[0].outputTokens.size());
-    }
-    ref.end(1);
-  }
-  // 2. External DFlash2 ResidentDecoder: greedy parity + prefix snapshot/restore + sampled.
-  {
-    ResidentDecoder dec(backend, nanoDir, 256, 0, 2, true, {floor, floor}, draftDir);
-    const uint32_t pages0[] = {0, 1, 2, 3};
-    const uint32_t pages1[] = {4, 5, 6, 7};
-    // 2a. Greedy decode + snapshot at prompt boundary.
-    splash::ModelRequest req{};
-    req.id = 10;
-    req.prompt = prompt;
-    req.maxNewTokens = kGen;
-    req.flags = splash::RequestIgnoreEndOfSequence;
-    require(dec.begin(req).granted(), "dflash begin failed");
-    splash::ModelBatchItem item{};
-    item.requestId = 10;
-    item.pageTable = pages0;
-    item.inputTokens = prompt;
-    item.tokenCount = static_cast<uint32_t>(prompt.size());
-    splash::BatchPlan plan{};
-    plan.kind = splash::WorkKind::Prefill;
-    static_cast<void>(dec.submit(plan, {&item, 1}, {})->wait());
-    const auto snap = dec.snapshot(10);
-    require(snap != nullptr && snap->bytes() > NemoChonk::stateSnapshotBytes(false),
-            "dflash snapshot missing context window");
-    item.logicalPosition = static_cast<uint32_t>(prompt.size());
-    item.inputTokens = {};
-    item.tokenCount = 1;
-    plan.kind = splash::WorkKind::Decode;
-    std::vector<uint32_t> dflashTokens;
-    uint32_t totalDrafted = 0;
-    while (dflashTokens.size() < kGen) {
-      const auto res = dec.submit(plan, {&item, 1}, {})->wait();
-      require(res[0].failure.empty() && !res[0].outputTokens.empty(), "dflash greedy decode failed");
-      totalDrafted += res[0].draftedTokens;
-      dflashTokens.insert(dflashTokens.end(), res[0].outputTokens.begin(), res[0].outputTokens.end());
-      item.logicalPosition += static_cast<uint32_t>(res[0].outputTokens.size());
-    }
-    require(totalDrafted > 0, "dflash did not draft tokens");
-    require(dflashTokens == refTokens, "dflash greedy output diverged from target reference");
-
-    // 2b. Prefix restore from snapshot into a new request and verify identical continuation.
-    // Copy KV pages for the prefix boundary (first 32 tokens = page 0).
-    dec.end(10);
-    // Test sampled DFlash2 decode (temperature=0.8, topP=0.95).
-    splash::ModelRequest sreq{};
-    sreq.id = 11;
-    sreq.prompt = prompt;
-    sreq.maxNewTokens = 16;
-    sreq.flags = splash::RequestIgnoreEndOfSequence;
-    sreq.sampling.temperature = 0.8f;
-    sreq.sampling.topP = 0.95f;
-    sreq.sampling.seed = 42;
-    require(dec.begin(sreq).granted(), "dflash sampled begin failed");
-    splash::ModelBatchItem sitem{};
-    sitem.requestId = 11;
-    sitem.pageTable = pages1;
-    sitem.inputTokens = prompt;
-    sitem.tokenCount = static_cast<uint32_t>(prompt.size());
-    plan.kind = splash::WorkKind::Prefill;
-    static_cast<void>(dec.submit(plan, {&sitem, 1}, {})->wait());
-    sitem.logicalPosition = static_cast<uint32_t>(prompt.size());
-    sitem.inputTokens = {};
-    sitem.tokenCount = 1;
-    plan.kind = splash::WorkKind::Decode;
-    uint32_t sampledCount = 0, sampledDrafted = 0;
-    while (sampledCount < 16) {
-      const auto res = dec.submit(plan, {&sitem, 1}, {})->wait();
-      require(res[0].failure.empty() && !res[0].outputTokens.empty(), "dflash sampled decode failed");
-      sampledDrafted += res[0].draftedTokens;
-      sampledCount += static_cast<uint32_t>(res[0].outputTokens.size());
-      sitem.logicalPosition += static_cast<uint32_t>(res[0].outputTokens.size());
-    }
-    require(sampledDrafted > 0, "dflash sampled decode did not draft tokens");
-    dec.end(11);
-
-    // 2c. Concurrent 2-lane greedy DFlash2 decode (exercises multi-lane head RowCopy path).
-    splash::ModelRequest reqA{}, reqB{};
-    reqA.id = 20;
-    reqA.prompt = prompt;
-    reqA.maxNewTokens = kGen;
-    reqA.flags = splash::RequestIgnoreEndOfSequence;
-    reqB = reqA;
-    reqB.id = 21;
-    require(dec.begin(reqA).granted() && dec.begin(reqB).granted(), "dflash 2-lane begin failed");
-    std::array<splash::ModelBatchItem, 2> items2{};
-    items2[0].requestId = 20;
-    items2[0].pageTable = pages0;
-    items2[0].inputTokens = prompt;
-    items2[0].tokenCount = static_cast<uint32_t>(prompt.size());
-    items2[1].requestId = 21;
-    items2[1].pageTable = pages1;
-    items2[1].inputTokens = prompt;
-    items2[1].tokenCount = static_cast<uint32_t>(prompt.size());
-    plan.kind = splash::WorkKind::Prefill;
-    static_cast<void>(dec.submit(plan, items2, {})->wait());
-    for (auto &it : items2) {
-      it.logicalPosition = static_cast<uint32_t>(prompt.size());
-      it.inputTokens = {};
-      it.tokenCount = 1;
-    }
-    plan.kind = splash::WorkKind::Decode;
-    std::array<std::vector<uint32_t>, 2> toks2{};
-    uint32_t drafted2 = 0;
-    while (toks2[0].size() < kGen || toks2[1].size() < kGen) {
-      std::vector<splash::ModelBatchItem> active;
-      std::vector<size_t> activeIdx;
-      for (size_t i = 0; i < 2; ++i)
-        if (toks2[i].size() < kGen) {
-          active.push_back(items2[i]);
-          activeIdx.push_back(i);
-        }
-      const auto res = dec.submit(plan, active, {})->wait();
-      for (size_t k = 0; k < active.size(); ++k) {
-        const size_t i = activeIdx[k];
-        require(res[k].failure.empty() && !res[k].outputTokens.empty(), "dflash 2-lane decode failed");
-        drafted2 += res[k].draftedTokens;
-        toks2[i].insert(toks2[i].end(), res[k].outputTokens.begin(), res[k].outputTokens.end());
-        items2[i].logicalPosition += static_cast<uint32_t>(res[k].outputTokens.size());
-      }
-    }
-    require(drafted2 > 0, "dflash 2-lane decode did not draft tokens");
-    require(toks2[0] == refTokens && toks2[1] == refTokens, "dflash 2-lane greedy output diverged from reference");
-    dec.end(20);
-    dec.end(21);
-    std::cout << "external DFlash2 parity + sampled + 2-lane passed (drafted=" << totalDrafted << ", sampledDrafted="
-              << sampledDrafted << ", twoLaneDrafted=" << drafted2 << ")\n";
-  }
-
-  // 3. Layer-major 3-chunk prefill with external DFlash2 must match sequential
-  // single-chunk prefill bit-exact on target logits, DFlash2 proposals, and decode.
-  {
-    constexpr uint32_t kRows = 16;
-    const uint32_t pages0[] = {0, 1, 2, 3};
-    const uint32_t pages1[] = {4, 5, 6, 7};
-    NemoChonk grouped(backend, nanoDir, 256, kRows, 0, 2, true, {floor, floor}, draftDir, 3u);
-    grouped.preparePipelines();
-    std::vector<uint32_t> prompt40(40u);
-    for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = prompt[i % prompt.size()];
-    NemoChonk::DraftOptions greedyOpts{};
-    greedyOpts.allowMask = TEXT_ALLOW_ALL;
-    const uint32_t anchor[] = {2048u};
-
-    grouped.reset(false, 0);
-    for (uint32_t off = 0; off < 40u; off += kRows) {
-      const uint32_t take = std::min(kRows, 40u - off);
-      const NemoChonk::LaneSubmit sub{0, std::span(prompt40).subspan(off, take), off + take == 40u, pages0};
-      static_cast<void>(grouped.submitBatch({&sub, 1}, {}, NemoChonk::Phase::Prefill).wait());
-      grouped.finishStep(0, off + take == 40u);
-    }
-    const std::vector<float> refLogits(grouped.logits(0).begin(), grouped.logits(0).end());
-    const NemoChonk::LaneSubmit refDec{0, anchor, true, pages0, 7u, greedyOpts};
-    static_cast<void>(grouped.submitBatch({&refDec, 1}, {}, NemoChonk::Phase::Decode).wait());
-    const uint32_t refPropCount = grouped.dflashProposalCount(0);
-    require(refPropCount > 0, "dflash sequential reference produced no proposals");
-    std::vector<uint32_t> refProps(refPropCount);
-    for (uint32_t j = 0; j < refPropCount; ++j) refProps[j] = grouped.proposal(j, 0);
-    const uint32_t refVer0 = grouped.verifiedArgmax(0, 0);
-    grouped.commit(0, 0, false);
-
-    grouped.reset(false, 1);
-    const NemoChonk::LaneSubmit grpSub{1, prompt40, true, pages1};
-    static_cast<void>(grouped.submitBatch({&grpSub, 1}, {}, NemoChonk::Phase::Prefill).wait());
-    grouped.finishStep(1, true);
-    const auto grpLogits = grouped.logits(1);
-    for (size_t i = 0; i < refLogits.size(); ++i)
-      require(grpLogits[i] == refLogits[i], "dflash layer-major prefill logits diverged from sequential");
-    const NemoChonk::LaneSubmit grpDec{1, anchor, true, pages1, 7u, greedyOpts};
-    static_cast<void>(grouped.submitBatch({&grpDec, 1}, {}, NemoChonk::Phase::Decode).wait());
-    require(grouped.dflashProposalCount(1) == refPropCount, "dflash layer-major proposal count diverged");
-    for (uint32_t j = 0; j < refPropCount; ++j)
-      require(grouped.proposal(j, 1) == refProps[j], "dflash layer-major proposal token diverged");
-    require(grouped.verifiedArgmax(0, 1) == refVer0, "dflash layer-major decode verified token diverged");
-    grouped.commit(0, 1, false);
-    std::cout << "external DFlash2 layer-major 3-chunk parity passed (proposals=" << refPropCount << ")\n";
-  }
-}
-
 void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
   std::mt19937 rng(0x50726f78u);
 
-  // 1. Fused latent_routes_group parity vs unfused latent_routes + latent_group.
+  // Fused latent_routes_group parity vs unfused latent_routes + latent_group.
   {
     const auto bias = sharedBuffer(backend, LATENT_EXPERTS * 4u);
     auto *bPtr = static_cast<float *>(bias.contents());
@@ -2936,7 +2602,7 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
     }
   }
 
-  // 2. ProxyDraftHead pack + score + top-64 rescore (BF16 and Q8_0, greedy,
+  // ProxyDraftHead pack + score + top-64 rescore (BF16 and Q8_0, greedy,
   // allow_mask filtering, dynamic context arena, and sampled distribution).
   constexpr uint32_t kVocab = 4096u;
   constexpr uint32_t kBaseRows = 2048u;
@@ -3123,9 +2789,9 @@ void sizingAndStepScratch(MetalBackend &backend) {
   using splash::model::NemoChonk;
   using splash::ops::Pixtral;
   // Vision sizing must account for both Pixtral weights (~3.2 GiB) and patch arena.
-  const uint64_t noVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 0u);
-  const uint64_t smallVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 4096u);
-  const uint64_t fullVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 12100u);
+  const uint64_t noVision = NemoChonk::nonExpertBytes(400000u, 2u, true, 0u);
+  const uint64_t smallVision = NemoChonk::nonExpertBytes(400000u, 2u, true, 4096u);
+  const uint64_t fullVision = NemoChonk::nonExpertBytes(400000u, 2u, true, 12100u);
   require(smallVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(4096u),
           "nonExpertBytes small-vision delta mismatch");
   require(fullVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(12100u),
@@ -3133,24 +2799,24 @@ void sizingAndStepScratch(MetalBackend &backend) {
   require(fullVision > smallVision && fullVision - noVision > (3700ULL << 20),
           "nonExpertBytes vision budget undercounts Pixtral weights or arena");
   // Resident requiredBytes must use the same nonExpertBytes formula (including long-context scratch).
-  require(NemoChonk::requiredBytes(1048576u, 1u, false, 0u, false, 12100u) ==
-              NemoChonk::nonExpertBytes(1048576u, 1u, false, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
+  require(NemoChonk::requiredBytes(1048576u, 1u, false, 0u, 12100u) ==
+              NemoChonk::nonExpertBytes(1048576u, 1u, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
           "resident requiredBytes diverged from nonExpertBytes + totalExpertMemoryBytes");
   // Streamed prefill groups reserve (groupChunks - 1) extra FP32 wide-stream chunks.
   constexpr uint64_t kStreamChunkBytes = 4096ULL * 3ULL * WIDE_WIDTH * 4ULL;
-  require(NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, true) ==
-              NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, false),
+  require(NemoChonk::nonExpertBytes(4096u, 1u, true, 0u, true) ==
+              NemoChonk::nonExpertBytes(4096u, 1u, true, 0u, false),
           "4K context should reserve no extra streamed prefill chunk");
-  require(NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(8192u, 1u, true, 0u, true) -
+                  NemoChonk::nonExpertBytes(8192u, 1u, true, 0u, false) ==
               kStreamChunkBytes,
           "8K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(131072u, 1u, true, 0u, true) -
+                  NemoChonk::nonExpertBytes(131072u, 1u, true, 0u, false) ==
               3ULL * kStreamChunkBytes,
           "128K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::requiredBytes(131072u, 1u, true, NemoChonk::minimumExpertMemoryBytes(), false, 0u) ==
-              NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) + NemoChonk::minimumExpertMemoryBytes(),
+  require(NemoChonk::requiredBytes(131072u, 1u, true, NemoChonk::minimumExpertMemoryBytes(), 0u) ==
+              NemoChonk::nonExpertBytes(131072u, 1u, true, 0u, true) + NemoChonk::minimumExpertMemoryBytes(),
           "streamed requiredBytes diverged from nonExpertBytes(..., streamedExperts=true)");
 
   // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
@@ -3200,98 +2866,6 @@ void sizingAndStepScratch(MetalBackend &backend) {
     const float expected = widenBfloat16(roundBfloat16(v * v));
     require(std::isfinite(got) && std::abs(got - expected) <= 1.0f,
             "clamped_square returned non-finite or wrong value on large activation outlier");
-  }
-
-  // DFlash2 context prefill warmup must cover every Linear pipeline selected for
-  // any row count 1..2048 across Apple9 (M4), Apple10 (M5), and Apple11 (M6),
-  // including register-tile l4 (e.g. 29 uncached tail tokens -> gguf_decode_sg_af4g64_l4).
-  {
-    const auto dummy = sharedBuffer(backend, 96ULL << 20);
-    const splash::ops::LinearScratch scratch{dummy, dummy, dummy, dummy};
-    auto af4Projection = [&](uint32_t outSize, uint32_t inSize) {
-      return splash::ops::Projection(
-          outSize, inSize,
-          splash::ops::BlockWeights{
-              {splash::ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, outSize, inSize, dummy, {}, dummy)}});
-    };
-    const std::array<splash::ops::Projection, 3> projections{
-        af4Projection(4096u, 20480u), af4Projection(2048u, 4096u), af4Projection(1024u, 4096u)};
-    auto dispatchKey = [](const ComputeDispatch &d) {
-      std::string key = d.pipelineName;
-      for (const uint32_t c : d.constants) key += " " + std::to_string(c);
-      return key;
-    };
-    for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 5>{
-             {{9u, 10u}, {9u, 40u}, {10u, 16u}, {10u, 32u}, {11u, 12u}}}) {
-      splash::DeviceCapabilities dev;
-      dev.appleGpuFamily = family;
-      dev.gpuCoreCount = cores;
-      dev.memoryBytesPerSecond = splash::DeviceCapabilities::classMemoryBytesPerSecond(dev.gpuClass(), cores);
-      const splash::ops::ExecutionPlans plans(dev, splash::ops::Int8Activations::Off);
-      const uint32_t maxRows = splash::model::ExecutionLimits::draftContextTokens;
-      std::set<std::string> warmed;
-      for (const uint32_t rows : NemoChonk::dflashPrefillWarmupRows(dev, maxRows)) {
-        CommandGraph g;
-        g.prepareAlternates();
-        for (const auto &p : projections) plans.draftLinear().addProjection(g, dummy, p, dummy, rows, scratch);
-        for (const auto &d : g.dispatches()) warmed.insert(dispatchKey(d));
-      }
-      if (family == 9u && cores == 10u)
-        require(warmed.contains("gguf_decode_sg_af4g64_l4 0 0 0 0 0"),
-                "Apple9 M4 DFlash2 warmup missed gguf_decode_sg_af4g64_l4");
-      for (uint32_t rows = 1u; rows <= maxRows; ++rows) {
-        CommandGraph g;
-        for (const auto &p : projections) plans.draftLinear().addProjection(g, dummy, p, dummy, rows, scratch);
-        for (const auto &d : g.dispatches()) {
-          const std::string key = dispatchKey(d);
-          if (!warmed.contains(key))
-            throw std::runtime_error("DFlash2 prefill warmup missed pipeline '" + key + "' at rows=" +
-                                     std::to_string(rows) + " on Apple" + std::to_string(family) + " (" +
-                                     std::to_string(cores) + " cores)");
-        }
-      }
-    }
-    const splash::ops::ExecutionPlans hostPlans(backend.capabilities(), splash::ops::Int8Activations::Off);
-    CommandGraph hostWarm;
-    hostWarm.prepareAlternates();
-    for (const uint32_t rows : NemoChonk::dflashPrefillWarmupRows(backend.capabilities(), 2048u))
-      for (const auto &p : projections) hostPlans.draftLinear().addProjection(hostWarm, dummy, p, dummy, rows, scratch);
-    backend.preparePipelines(hostWarm.dispatches());
-  }
-
-  // DFlashDraftRing base buffer and DFlashContextWindow buffer must release
-  // and restore cleanly through StepScratch while keeping ring layer views valid.
-  {
-    auto tracker = std::make_shared<splash::model::StateAllocationTracker>();
-    const splash::model::DraftStateLayout layout{2u, 4u, 64u, 256u};
-    const uint64_t beforeDraft = backend.memoryStats().allocatedBytes;
-    splash::model::DFlashDraftRing ring(backend, tracker, layout, "test dflash ring");
-    splash::model::DFlashContextWindow window(backend, tracker, layout, "test dflash window");
-    const uint64_t withDraft = backend.memoryStats().allocatedBytes;
-    require(withDraft > beforeDraft &&
-                ring.base().allocatedBytes() + window.buffer().allocatedBytes() == withDraft - beforeDraft,
-            "DFlashDraftRing/DFlashContextWindow base buffers missed an allocation");
-    std::memset(ring.layers()[0].keys.contents(), 0x5A, ring.layers()[0].keys.sizeBytes());
-    std::memset(window.buffer().contents(), 0xA5, window.buffer().sizeBytes());
-
-    splash::model::StepScratch draftScratch(
-        backend, {ring.base(), window.buffer()}, [&] {
-          std::memset(ring.base().contents(), 0, ring.base().sizeBytes());
-          std::memset(window.buffer().contents(), 0, window.buffer().sizeBytes());
-        });
-    draftScratch.release();
-    require(draftScratch.released() && backend.memoryStats().allocatedBytes == beforeDraft &&
-                ring.base().contents() == nullptr && ring.layers()[0].keys.contents() == nullptr &&
-                window.buffer().contents() == nullptr,
-            "StepScratch release did not free DFlash ring and context window");
-    require(draftScratch.restore(splash::metal::admittedWithin), "DFlash StepScratch restore failed");
-    require(!draftScratch.released() && backend.memoryStats().allocatedBytes == withDraft &&
-                ring.layers()[0].keys.contents() != nullptr && ring.layers()[1].values.contents() != nullptr &&
-                window.buffer().contents() != nullptr,
-            "DFlash StepScratch restore did not recover ring views or context window");
-    const auto *ringBytes = static_cast<const uint8_t *>(ring.layers()[0].keys.contents());
-    const auto *winBytes = static_cast<const uint8_t *>(window.buffer().contents());
-    require(ringBytes[0] == 0 && winBytes[0] == 0, "DFlash StepScratch restore did not re-zero buffers");
   }
 
   // Single-extent KvPool + Cache idle drain/restore lifecycle (matches ResidentKvMemory
@@ -3533,9 +3107,8 @@ void verifyStagedImages(MetalBackend &backend, const std::filesystem::path &dire
 
 int main(int argc, char **argv) {
   try {
-    if (argc < 2 || argc > 5 || (argc == 4 && std::string_view(argv[3]) != "streamed") ||
-        (argc == 5 && std::string_view(argv[3]) != "dflash"))
-      throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed | dflash DRAFT_DIR]]");
+    if (argc < 2 || argc > 4 || (argc == 4 && std::string_view(argv[3]) != "streamed"))
+      throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed]]");
     MetalBackend backend(argv[1]);
     // Delta, sparse attention and the two expert projections share
     // scratch. Even a full-length score tile should fit the same arena.
@@ -3552,15 +3125,14 @@ int main(int argc, char **argv) {
     groupedExperts(backend);
     ggufExperts(backend);
     planeProjections(backend);
+    floatProjectionRows(backend);
     projectionsAndArgmax(backend);
     q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
     proxyDraftHeadAndFusedRoutes(backend);
     sizingAndStepScratch(backend);
-    if (argc == 5) {
-      verifyExternalDFlash(backend, argv[2], argv[4]);
-    } else if (argc >= 3) {
+    if (argc >= 3) {
       verifyMixedBatch(backend, argv[2], argc == 4 ? splash::model::NemoChonk::minimumExpertMemoryBytes() : 0);
       verifyThinkingBudget(backend, argv[2]);
       verifyStagedImages(backend, argv[2]);

@@ -123,6 +123,22 @@ void decodeGroup(uint32_t type, const uint8_t *block, uint32_t j, float *values)
   }
 }
 
+// gguf_xxs_word of kernels/shared/gguf_repack.metal.
+void packXxsWord(const uint8_t *from, uint8_t *to) {
+  uint32_t native, word = 0;
+  std::memcpy(&native, from, 4);
+  for (uint32_t l = 0; l < 4; ++l) {
+    const uint32_t signs = signs7(native >> (7 * l) & 127);
+    uint32_t bit = native >> (28 + l) & 1;
+    word |= bit << l;
+    for (uint32_t step = 1; step < 8; ++step) {
+      bit ^= signs >> (step < 4 ? 2 * step : 2 * step - 7) & 1;
+      word |= bit << (4 * step + l);
+    }
+  }
+  std::memcpy(to, &word, 4);
+}
+
 } // namespace
 
 bool lowBitType(uint32_t type) noexcept { return type == kQ4K || type == kIQ4XS || gridFormat(type).has_value(); }
@@ -200,7 +216,10 @@ void packRow(uint32_t format, const uint8_t *row, uint32_t index, uint32_t colum
         std::memcpy(p0, block + 4 * j, 4);
         std::memcpy(p1, block + 32 + 2 * j, 2);
         break;
-      case GGUF_FMT_IQ2XXS: std::memcpy(p0, block + 2 + 8 * j, 8); break;
+      case GGUF_FMT_IQ2XXS:
+        for (uint32_t h = 0; h < 2; ++h) p0[2 * h] = block[2 + 8 * j + h], p0[2 * h + 1] = block[4 + 8 * j + h];
+        packXxsWord(block + 6 + 8 * j, p0 + 4);
+        break;
       case GGUF_FMT_IQ2XS:
         std::memcpy(p0, block + 2 + 8 * j, 8);
         p1[0] = block[66 + j];
@@ -212,8 +231,8 @@ void packRow(uint32_t format, const uint8_t *row, uint32_t index, uint32_t colum
         p1[1] = block[74 + j];
         break;
       case GGUF_FMT_IQ3XXS:
-        std::memcpy(p0, block + 2 + 8 * j, 8);
-        std::memcpy(p1, block + 66 + 4 * j, 4);
+        for (uint32_t c = 0; c < 4; ++c) p0[2 * c] = block[2 + 8 * j + c], p0[2 * c + 1] = block[6 + 8 * j + c];
+        packXxsWord(block + 66 + 4 * j, p0 + 8);
         break;
       case GGUF_FMT_IQ3S: {
         // Word c: the grid indices of elements 4c.. and 16 + 4c.., the signs of the two, their ninth bits, the scale.

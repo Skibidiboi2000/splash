@@ -247,7 +247,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
       graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
     } else if (rows <= 8) {
-      // Keep rows 5..8 (prompt lookup / DFlash2 verify) on the exact FP32
+      // Keep rows 5..8 (prompt lookup / MTP verify) on the exact FP32
       // scalar Q8 path so greedy decode stays bit-identical to rows 1..4.
       static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7",
                                                  "text_project_q8_r8"};
@@ -306,10 +306,10 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                        : (epilogue == TextEpilogue::Add ? kSingleAdd : kSingleBf16));
     graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
-  } else if (rows >= 16 && m.inputs % 32 == 0) {
-    const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}, 0};
-    graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
-              {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
+  } else if (rows >= 16 && m.inputs % 32 == 0 && m.outputs % 8 == 0) {
+    const auto weights = QuantizedSegment::rows(GGUF_FMT_BF16, m.outputs, m.inputs, m.values);
+    addGgufFloat(graph, x, weights, out, rows, m.outputs, 0, floatOutput ? FloatOutput::Float32 : FloatOutput::BFloat16,
+                 planeLinear_.floatPlan(rows, weights));
   } else if (!floatOutput && rows >= 9 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
              x.sizeBytes() >= uint64_t{(rows + 7) / 8 * 8} * m.inputs * 2) {
     graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
@@ -405,18 +405,6 @@ void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const Tex
   requireBytes(table.values, uint64_t{262144} * WIDE_WIDTH, "Q8 token table codes");
   requireBytes(table.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 token table scales");
   graph.add(table.fp16Scales ? "wide_embed_q8_f16" : "wide_embed_q8", {tokens, table.values, table.scales, streams},
-            {WIDE_WIDTH / 256, rows, 1});
-}
-
-void HybridText::embedRowsQ8(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table,
-                             const MetalBuffer &out, uint32_t rows) const {
-  if (!rows) throw std::invalid_argument("invalid embedding rows");
-  if (!table.isQ8()) throw std::invalid_argument("expected Q8 embedding table");
-  requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
-  requireBytes(table.values, uint64_t{262144} * WIDE_WIDTH, "Q8 token table codes");
-  requireBytes(table.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 token table scales");
-  requireBytes(out, uint64_t{rows} * WIDE_WIDTH * 2, "BF16 embedding rows");
-  graph.add(table.fp16Scales ? "embed_rows_q8_f16" : "embed_rows_q8", {tokens, table.values, table.scales, out},
             {WIDE_WIDTH / 256, rows, 1});
 }
 
@@ -969,54 +957,6 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   norm(w.outputNorm, prediction);
 }
 
-void HybridText::propose(CommandGraph &graph, const DraftHeadMatrix &head, const MetalBuffer &id, uint32_t allowMask,
-                         float invTemperature, uint64_t seed, const MetalBuffer &draftLogits) const {
-  requireBytes(id, 4, "proposal token");
-  requireBytes(head.codes, uint64_t{head.outputs} * (head.inputs / 2), "draft head codes");
-  requireBytes(head.scales, uint64_t{head.outputs} * (head.inputs / 32) * 2, "draft head scales");
-  const bool writeLogits = static_cast<bool>(draftLogits);
-  if (writeLogits) requireBytes(draftLogits, uint64_t{head.outputs} * 4, "draft logits");
-  const uint32_t groups = (head.outputs + 63) / 64;
-  const uint64_t bytes = uint64_t{groups} * 4;
-  requireBytes(streams, bytes * 2, "proposal argmax scratch");
-  auto values = backend_.view(streams, 0, bytes);
-  auto indices = backend_.view(streams, bytes, bytes);
-  const TextArgmaxParams p{head.inputs,
-                           head.outputs,
-                           1u,
-                           allowMask,
-                           invTemperature,
-                           static_cast<uint32_t>(seed & 0xffffffffULL),
-                           static_cast<uint32_t>(seed >> 32),
-                           writeLogits ? 1u : 0u,
-                           {}};
-  graph.add("text_project_q4_argmax",
-            {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values}, p,
-            {groups, 1, 1});
-  graph.add("prediction_argmax_pairs", {values, indices, id}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
-}
-
-void HybridText::proposeBatch(CommandGraph &graph, const DraftHeadMatrix &head, const MetalBuffer &idsOut,
-                              const MetalBuffer &rowParams, uint32_t rows, const MetalBuffer &draftLogits) const {
-  if (!rows || rows > 8) throw std::invalid_argument("invalid proposal batch size");
-  requireBytes(idsOut, uint64_t{rows} * 4, "proposal tokens");
-  requireBytes(rowParams, uint64_t{rows} * sizeof(TextDraftRowParams), "proposal row params");
-  requireBytes(head.codes, uint64_t{head.outputs} * (head.inputs / 2), "draft head codes");
-  requireBytes(head.scales, uint64_t{head.outputs} * (head.inputs / 32) * 2, "draft head scales");
-  const bool writeLogits = static_cast<bool>(draftLogits);
-  if (writeLogits) requireBytes(draftLogits, uint64_t{rows} * head.outputs * 4, "batch draft logits");
-  const uint32_t groups = (head.outputs + 63) / 64;
-  const uint64_t bytes = uint64_t{rows} * groups * 4;
-  requireBytes(streams, bytes * 2, "proposal batch argmax scratch");
-  auto values = backend_.view(streams, 0, bytes);
-  auto indices = backend_.view(streams, bytes, bytes);
-  const TextArgmaxParams p{head.inputs, head.outputs, rows, 0u, 0.0f, 0u, 0u, writeLogits ? 1u : 0u, {}};
-  graph.add("text_project_q4_argmax_batch",
-            {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values, rowParams}, p,
-            {groups, 1, 1});
-  graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
-}
-
 void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                                const MetalBuffer &pairs, uint32_t count, bool sequential, uint32_t baseRow) const {
   if (!count || head.inputs != WIDE_WIDTH || !proxy.capacityRows || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)
@@ -1158,12 +1098,6 @@ void HybridText::packVerifyIds(CommandGraph &graph, const MetalBuffer &anchorIds
                                const MetalBuffer &meta, const MetalBuffer &targetIds, uint32_t lanes) const {
   if (!lanes || lanes > 8) throw std::invalid_argument("invalid verify pack lanes");
   graph.add("pack_verify_ids", {anchorIds, draftIds, meta, targetIds}, lanes, {1, 1, 1}, {32, 1, 1});
-}
-
-void HybridText::packDFlashVerifyIds(CommandGraph &graph, const MetalBuffer &treeTokens, const MetalBuffer &treeSizes,
-                                     const MetalBuffer &meta, const MetalBuffer &targetIds, uint32_t lanes) const {
-  if (!lanes || lanes > 8) throw std::invalid_argument("invalid DFlash verify pack lanes");
-  graph.add("pack_dflash_verify_ids", {treeTokens, treeSizes, meta, targetIds}, lanes, {1, 1, 1}, {32, 1, 1});
 }
 
 void HybridText::packMtpCacheRows(CommandGraph &graph, const MetalBuffer &targetIds, const MetalBuffer &batchReadout,

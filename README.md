@@ -11,7 +11,7 @@ APIs, a chat page and coding agents, as one server.
 
 It is a fork of [paperniuk/splash](https://github.com/paperniuk/splash), the
 M1 and M2 port of [Inco's Splash](https://github.com/incoai/splash), version
-1.9.1. It is an independent project: neither Inco nor paperniuk makes or
+1.9.2-m1. It is an independent project: neither Inco nor paperniuk makes or
 supports it, so please report problems in
 [this repository's issues](https://github.com/Skibidiboi2000/splash-cluster/issues).
 [Credits](#credits) says who wrote what.
