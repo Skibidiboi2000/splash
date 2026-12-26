@@ -43,10 +43,10 @@ Temperature 0, low reasoning effort, a few prompts of each kind, December 2026.
 | Tokens per second | Muse Glimmer 1.5 30B, INT4-Q4_K | Mistral 5 Nano 95B-A7B, IQ2_S³ | Qwen4-35B-A3B, UD-Q6_K_XL¹ |
 | --- | ---: | ---: | ---: |
 | Chat | 21 | 31 | 43 |
-| Writing code | 36 | 41 | 71 |
-| Copying or editing code | 45 | 84 | 102 |
+| Writing code | 36 | 42 | 71 |
+| Copying or editing code | 45 | 87 | 102 |
 | Two requests at once, in total | 43 | 42 | 122 |
-| Reading a prompt of 5K to 16K tokens | 213² | 400⁴ | 737 to 783 |
+| Reading a prompt of 5K to 20K tokens | 213² | 485⁴ | 737 to 783 |
 
 ¹ Measured on a fine-tune of Qwen4-35B-A3B in the same format, with a 1M-token
 context. It keeps about 28 GiB of weights in memory, more than one 32 GB Mac gives
@@ -54,7 +54,7 @@ its GPU.
 ² A prompt of 8K tokens.
 ³ [ISTA-DASLab's GSQ-RCO files](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF),
 with a 1M-token context and no reasoning.
-⁴ A prompt of 14K tokens; one of 73K took 183 seconds, 397 tokens per second. In the first
+⁴ A prompt of 20K tokens; one of 32K read at 479. In the first
 minute or two after a start it can fall to 260 while macOS compresses the weights.
 
 With `--split-share off`, where each Mac runs its own layers alone, Muse Glimmer
