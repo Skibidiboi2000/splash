@@ -14,7 +14,7 @@ bool awaitingAdmission(Phase phase) noexcept {
 }
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
-constexpr double kLoneMilliseconds = 12'000.0;  // the most the only request's chunks past the first add up to
+constexpr double kLoneMilliseconds = 25'000.0;  // the most the only request's chunks past the first add up to
 // The most rows past a multiple of the tail alignment that a prompt's last
 // command leaves to one of their own: the decode tiles' rows, unless that
 // takes the command below the model's least rows (the Neural Engine FFN
@@ -712,7 +712,7 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
   const double pairs = double(layerPairs({&probe, 1})), reached = double(measured_->layerPairs);
   const double rate = measured_->rows / measured_->milliseconds, deeper = reached > 0.0 && pairs > reached ? reached / pairs : 1.0;
   const double fitting = rate * config_.isolatedBoundMilliseconds * config_.isolatedBuffers * deeper;
-  // The only request's chunks end before a stop, which waits for them, would kill the engine (supervision::kStop).
+  // The only request's chunks end well before a stop, which waits for them, would kill the engine (server/supervision.py LONG_STOP).
   if (fitting >= kChunk)
     return std::max(most, uint32_t(std::min(double(limits_.loneRows), rate * kLoneMilliseconds)) / kChunk * kChunk);
   // With tail alignment the bound keeps the most whole multiples of it that

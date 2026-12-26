@@ -1694,8 +1694,9 @@ void testASplitHeadsLastCommandHoldsWhatItsDraftReads() {
 
 // The only request there is gives a command up to loneRows of its prompt, in
 // one pass and with the odd rows last: a chunk until a command was measured,
-// then the chunks that end within 12 s at that one's time a row, one at least,
-// so that a stop, which waits for the command, ends within supervision::kStop.
+// then the chunks that end within 25 s at that one's time a row, one at least,
+// so that a stop, which waits for the command, ends well within the minute the
+// server gives it (server/supervision.py LONG_STOP).
 // With another there, whatever it does, a chunk each.
 void testTheOnlyRequestsCommandsHoldLoneRows() {
   constexpr uint32_t kLone = 4 * kChunk;
@@ -1706,7 +1707,7 @@ void testTheOnlyRequestsCommandsHoldLoneRows() {
     double millisecondsARow;
     uint32_t chunks;
   };
-  for (const auto [milliseconds, chunks] : {Case{0.5, 4}, Case{1.4, 4}, Case{1.9, 3}, Case{2.5, 2}, Case{5.0, 1}, Case{9.0, 1}}) {
+  for (const auto [milliseconds, chunks] : {Case{0.5, 4}, Case{3.0, 4}, Case{3.5, 3}, Case{5.0, 2}, Case{7.0, 1}, Case{13.0, 1}}) {
     for (const uint32_t prompt : {100u, 2049u, 8192u, 8193u, 30'229u}) {
       Sim sim(test::kDense27B, split, kDecodeShare);
       sim.lane(1, 0, prompt);

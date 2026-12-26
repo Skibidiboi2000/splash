@@ -40,6 +40,7 @@ from . import (
     serve_options,
     serve_record,
     stage,
+    supervision,
     unix_socket,
 )
 from . import router as routing
@@ -2020,6 +2021,13 @@ def _advertises(args):
     )
 
 
+def _stop_grace(family, split_run):
+    """The engine's seconds from SIGTERM to SIGKILL, None for the usual: only a
+    NemoChonk split runs commands longer than those."""
+    long = family.chat_format == TEKKEN and split_run is not None
+    return supervision.LONG_STOP if long else None
+
+
 def _split_run(args, server, model_root):
     """The layers [first, end) this Mac holds of a model split across two, or
     None: a stage's as its head assigns them, whose address of this Mac the
@@ -2257,6 +2265,7 @@ def main():
                 video_format,
             ),
             pending_limit=admitted,
+            stop_grace=_stop_grace(family, args.split_run),
         )
         runtime.on_warming = warming
         if serve_options.apple7_or_8():

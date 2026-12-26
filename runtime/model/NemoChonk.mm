@@ -2127,6 +2127,11 @@ struct NemoChonk::Impl final {
         weights =
             GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk)
                 .load(&hasPredictor, hasExternalDraft, part);
+        // Loading leaves some 2.6 GB of the files in the file cache, which macOS keeps up to a floor of its own
+        // (vm.vm_page_filecache_min, 5 GB on a 32 GB M1 Pro) while it compresses other memory, these weights too:
+        // 1 GB/s all through a prompt, at half its speed.
+        for (const auto &files : {ggufTarget, ggufMtp, ggufVision})
+          if (files) files->dropCached();
       }
     }
 

@@ -268,6 +268,14 @@ class SplitStartTests(HarnessTestCase):
             api._split_run(main_args(), SimpleNamespace(instance_id="x"), "/model")
         )
 
+    def test_only_a_nemochonk_splits_engines_get_the_long_stop(self):
+        nemo = SimpleNamespace(chat_format=api.TEKKEN)
+        other = SimpleNamespace(chat_format=object())
+        for run in ((0, 20), (20, 40)):
+            self.assertEqual(api._stop_grace(nemo, run), api.supervision.LONG_STOP)
+            self.assertIsNone(api._stop_grace(other, run))
+        self.assertIsNone(api._stop_grace(nemo, None))
+
 
 if __name__ == "__main__":
     unittest.main()

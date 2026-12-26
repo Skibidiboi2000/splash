@@ -3030,6 +3030,33 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(order, ["old exited", "spawn"])
         self.assertEqual(len(factory.made), 2)
 
+    def test_an_engine_of_long_commands_gets_its_own_stop_grace(self):
+        """A NemoChonk split's engine exits once a command of up to 25 s ends:
+        the server kills it past that grace, not past the usual one."""
+        usual = engine_runtime.supervision.THRESHOLDS.stop_grace
+        self.assertGreater(engine_runtime.supervision.LONG_STOP, 2 * 25)
+        with thresholds(stop_grace=0.05):
+            runtime = engine_runtime.MultiplexedRuntime(
+                process_factory=FakeProcess, stop_grace=0.4
+            )
+        self.addCleanup(runtime.close)
+        self.assertEqual(runtime._thresholds.stop_grace, 0.4)
+        engine = FakeProcess(initial_output=b"")
+        killed = []
+
+        def kill():
+            killed.append(time.monotonic())
+            FakeProcess.kill(engine)
+
+        with (
+            mock.patch.object(engine, "terminate"),
+            mock.patch.object(engine, "kill", side_effect=kill),
+        ):
+            asked = time.monotonic()
+            self.assertTrue(runtime._stop_process(engine, None))
+        self.assertGreaterEqual(killed[0], asked + 0.4)
+        self.assertEqual(engine_runtime.supervision.THRESHOLDS.stop_grace, usual)
+
     def test_stop_process_reports_whether_the_engine_exits_by_the_deadline(self):
         patcher = thresholds(stop_grace=0.05)
         patcher.start()

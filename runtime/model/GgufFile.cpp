@@ -455,4 +455,8 @@ void OpenGguf::checkUnchanged() const {
   for (const WeightSource &source : sources_) source.checkUnchanged();
 }
 
+void OpenGguf::dropCached() const noexcept {
+  for (const WeightSource &source : sources_) source.dropCached(0, source.bytes());
+}
+
 } // namespace splash::model

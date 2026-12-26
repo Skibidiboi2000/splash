@@ -324,6 +324,16 @@ void readsAsTheHostAllows(const std::filesystem::path &path) {
   require(!unmapped.cached() && unmapped.stats().samples == 1 && !unmapped.stats().drops,
           "a drop that could not map its span was counted");
 
+  // A source gives back the pages of the bytes asked for, whoever read them.
+  for (const uint64_t page : {1, 4, 6}) cached->readFile(page * kPage + 8, piece);
+  require(uncached.dropCached(4 * kPage + 100, 2 * kPage + 8), "a source's cached pages were not given back");
+  pages = cachedPages(path, false);
+  require(pages[1] && !pages[4] && !pages[6], "a source gave back other pages than those asked for");
+  require(uncached.dropCached(0, uncached.bytes()) &&
+              std::ranges::none_of(cachedPages(path, false), std::identity{}),
+          "a source left pages of its file in the cache");
+  require(!uncached.dropCached(0, uint64_t{1} << 62), "bytes that cannot be mapped were given back");
+
   const uint32_t before = samples;
   CachedSpans paced({{cached.get(), 0, kPage}}, TableFileCache::Auto,
                     [&] { return std::optional<FileCacheSample>{host}; }, std::chrono::hours(1));

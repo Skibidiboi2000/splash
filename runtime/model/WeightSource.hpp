@@ -88,6 +88,10 @@ public:
   // Bytes [offset, offset + size) of the file, from its start.
   void readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRead read = SourceRead::Plain) const;
   void checkUnchanged() const;
+  // Gives back the file cache's pages of bytes [offset, offset + size) of the
+  // file, from its start; false where they could not be mapped or given back.
+  // Uncached reads leave some there (SourceRead).
+  bool dropCached(uint64_t offset, uint64_t size) const noexcept;
 
 private:
   struct Impl;

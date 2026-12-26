@@ -137,6 +137,16 @@ void WeightSource::setDataOffset(uint64_t offset) {
   impl_->dataOffset = offset;
 }
 uint64_t WeightSource::dataOffset() const noexcept { return impl_->dataOffset; }
+bool WeightSource::dropCached(uint64_t offset, uint64_t size) const noexcept {
+  const uint64_t page = static_cast<uint64_t>(getpagesize()), first = offset / page * page;
+  const uint64_t length = offset + size - first;
+  void *mapped = mmap(nullptr, length, PROT_READ, MAP_SHARED, impl_->file, static_cast<off_t>(first));
+  if (mapped == MAP_FAILED) return false;
+  const bool dropped = msync(mapped, length, MS_INVALIDATE) == 0;
+  munmap(mapped, length);
+  return dropped;
+}
+
 void WeightSource::readData(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
   if (offset > std::numeric_limits<uint64_t>::max() - impl_->dataOffset)
     throw std::overflow_error("weight read offset overflow");
@@ -257,20 +267,9 @@ CachedSpansStats CachedSpans::stats() const noexcept {
 }
 
 bool CachedSpans::drop() const noexcept {
-  const uint64_t page = static_cast<uint64_t>(getpagesize());
   bool dropped = true;
-  for (const Span &span : spans_) {
-    if (!span.file || !span.bytes) continue;
-    const uint64_t first = span.offset / page * page;
-    const uint64_t length = span.offset + span.bytes - first;
-    void *mapped = mmap(nullptr, length, PROT_READ, MAP_SHARED, span.file->descriptor(), static_cast<off_t>(first));
-    if (mapped == MAP_FAILED) {
-      dropped = false;
-      continue;
-    }
-    dropped = msync(mapped, length, MS_INVALIDATE) == 0 && dropped;
-    munmap(mapped, length);
-  }
+  for (const Span &span : spans_)
+    if (span.file && span.bytes) dropped = span.file->dropCached(span.offset, span.bytes) && dropped;
   return dropped;
 }
 

@@ -171,6 +171,8 @@ public:
   // Throws once a file was written since it was opened
   // (WeightSource::checkUnchanged).
   void checkUnchanged() const;
+  // Gives back what the file cache holds of the files (WeightSource::dropCached).
+  void dropCached() const noexcept;
 
 private:
   std::deque<WeightSource> sources_;

@@ -68,6 +68,13 @@ class Thresholds:
 
 THRESHOLDS = Thresholds.of(wire.SUPERVISION)
 
+# The stop grace of an engine whose commands run up to 25 s, more where the Mac
+# is short of memory: a NemoChonk split's (Scheduler.cpp kLoneMilliseconds). An
+# engine exits once its command ends. Killed in the middle of one, it can take
+# macOS down with it: an M1 Pro on macOS 26.4 panicked in its GPU driver
+# (IOGPUGroupMemory::remove_memory_object() memory object not found).
+LONG_STOP = 60.0
+
 # Start failures a relaunch would meet again whatever this Mac's memory or
 # disk: a setting the engine refuses, a Mac that cannot run Splash, model
 # files it cannot serve, which every relaunch reads again, and a start whose

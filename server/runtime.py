@@ -599,6 +599,8 @@ class MultiplexedRuntime:
         eager_start: bool = False,
         # CPU token-mask workers; None lets the executor choose.
         mask_workers: int | None = None,
+        # An engine's seconds from SIGTERM to SIGKILL; None for the usual.
+        stop_grace: float | None = None,
     ):
         if process_factory is None and not command:
             raise ValueError("command or process_factory is required")
@@ -610,6 +612,8 @@ class MultiplexedRuntime:
         self._command = tuple(command) if command else None
         # Read at construction, where a test that patched the module's sees it.
         self._thresholds = supervision.THRESHOLDS
+        if stop_grace is not None:
+            self._thresholds = replace(self._thresholds, stop_grace=stop_grace)
         self._relaunch_command = relaunch_command
         self._process_factory = process_factory
         self._startup_timeout = startup_timeout
